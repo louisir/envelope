@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "run_id": "PUBLIC-FIXTURE-SELFTEST",
+  "case_instance": "TOOL-ONLY",
+  "source_id": "signed-fixture",
+  "fixture_not_device_evidence": true,
+  "scope": {
+    "cluster_id": "test-cluster"
+  },
+  "records": [
+    {
+      "binding": {
+        "envelope_id": "envelope-1",
+        "envelope_sha256": "4bAzYPOjxr1StFEbwCefB7OKGxu3qyCdMYM_dhfidi8",
+        "not_after": "1790000060000",
+        "operation_id": "op-1",
+        "recipient_key_id": "d9abbf012133a8b5f6235dfbde3c901a",
+        "sender_key_id": "ea1bd7fd065ee6efbc92ee82b1cefa4f"
+      },
+      "logical_message_id": "fixture-logical-1",
+      "result": {
+        "envelope_id": "envelope-1",
+        "envelope_sha256": "4bAzYPOjxr1StFEbwCefB7OKGxu3qyCdMYM_dhfidi8",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1790000001000",
+        "recipient_key_id": "d9abbf012133a8b5f6235dfbde3c901a",
+        "result_id": "result-1",
+        "result_sequence": "1",
+        "sender_key_id": "ea1bd7fd065ee6efbc92ee82b1cefa4f",
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "version": 2
+      },
+      "contact": {
+        "agreement_public": "Dw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8",
+        "display_name": "test-5",
+        "key_id": "d9abbf012133a8b5f6235dfbde3c901a",
+        "signing_public": "bnoc3Smwt4_ROvTFWY_v9O8qlxZuPKby5Pv8zYBQW_E",
+        "version": 1
+      },
+      "receipt": {
+        "cluster_id": "test-cluster",
+        "commit_index": "42",
+        "config_epoch": "1",
+        "control_generation": "1",
+        "delivery_state": "pending",
+        "envelope_id": "envelope-1",
+        "envelope_sha256": "4bAzYPOjxr1StFEbwCefB7OKGxu3qyCdMYM_dhfidi8",
+        "expiry_evidence": null,
+        "issuer_config_epoch": "1",
+        "issuer_control_generation": "1",
+        "leader_term": "9007199254740993",
+        "node_id": "S1",
+        "node_signature": "RJEkbbzWvhyjFNN5yP9aaRkSWaZPyVJ_usHzpH0G0Q1-zHPaGoujjiHGg8rtpJgjOyMII0bVi0fmeSr6PPeGCg",
+        "not_after": "1790000060000",
+        "operation_id": "op-1",
+        "proof_config": null,
+        "protocol_version": 2,
+        "recipient_key_id": "d9abbf012133a8b5f6235dfbde3c901a",
+        "replica_evidence": [
+          {
+            "actor_id": "ea1bd7fd065ee6efbc92ee82b1cefa4f",
+            "attempt_id": "attempt-1",
+            "cluster_id": "test-cluster",
+            "config_epoch": "1",
+            "control_generation": "1",
+            "leader_term": "9007199254740993",
+            "logical_hash": "8CZo_idGoS8IOj_idV-8KTHsLvbUkOA0rEICPeSL0is",
+            "node_id": "S1",
+            "node_incarnation": "S1-disk-1",
+            "operation_id": "op-1",
+            "payload_hash": "EnSxQ8c2edqROVVH9Lz_9vsPxGy0xXPr_OEX-ioLHos",
+            "protocol_version": 2,
+            "signature": "z5T3DYwKYZKzRmpkSBdge5GzxGir9m5DHGCC9wlK72dWIMW3_cDtO8unG_EQkIGTPl5W9zuGrqOgkXRIKMdHBg"
+          },
+          {
+            "actor_id": "ea1bd7fd065ee6efbc92ee82b1cefa4f",
+            "attempt_id": "attempt-1",
+            "cluster_id": "test-cluster",
+            "config_epoch": "1",
+            "control_generation": "1",
+            "leader_term": "9007199254740993",
+            "logical_hash": "8CZo_idGoS8IOj_idV-8KTHsLvbUkOA0rEICPeSL0is",
+            "node_id": "S2",
+            "node_incarnation": "S2-disk-1",
+            "operation_id": "op-1",
+            "payload_hash": "EnSxQ8c2edqROVVH9Lz_9vsPxGy0xXPr_OEX-ioLHos",
+            "protocol_version": 2,
+            "signature": "ym5YmI49nJSB9_gffrgxq-OMATuo8hbl7Xj9zd397yNh6WiQQM_l7RijNnn5qiTmCRqddKECtTlw9dtAfZXPBw"
+          }
+        ],
+        "sender_key_id": "ea1bd7fd065ee6efbc92ee82b1cefa4f",
+        "staged_guard_revision": null,
+        "storage_state": "replicated"
+      }
+    }
+  ]
+}

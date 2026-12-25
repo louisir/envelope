@@ -19,7 +19,8 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 version: 1.0.1+1
 
 environment:
-  sdk: ^3.12.0
+  sdk: ^3.14.0
+  flutter: '>=3.50.3'
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -30,8 +31,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  flutter_localizations:
-    sdk: flutter
+  material_ui: ^1.8.0
 
   cupertino_icons: ^1.0.8
   path: ^1.9.1
@@ -39,7 +39,7 @@ dependencies:
   crypto: ^3.0.6
   sqflite_sqlcipher: ^3.4.0
   qr_flutter: ^4.1.0
-  mobile_scanner: ^7.2.0
+  mobile_scanner: ^7.5.1
   webview_flutter: ^4.14.0
 
 dev_dependencies:

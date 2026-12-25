@@ -1,0 +1,28 @@
+test_android_snapshot_adapter_redacts_ciphertext_and_preserves_proofs (test_acceptance_tools.EvidenceTests.test_android_snapshot_adapter_redacts_ciphertext_and_preserves_proofs) ... ok
+test_baseline_delta_preserves_unexpected_new_rows_and_reports_removal (test_acceptance_tools.EvidenceTests.test_baseline_delta_preserves_unexpected_new_rows_and_reports_removal) ... ok
+test_ciphertext_and_deadline_conflicts_fail (test_acceptance_tools.EvidenceTests.test_ciphertext_and_deadline_conflicts_fail) ... ok
+test_cross_run_case_cluster_and_duplicate_sources_rejected (test_acceptance_tools.EvidenceTests.test_cross_run_case_cluster_and_duplicate_sources_rejected) ... ok
+test_duplicate_in_one_source_fails_but_same_evidence_across_nodes_is_allowed (test_acceptance_tools.EvidenceTests.test_duplicate_in_one_source_fails_but_same_evidence_across_nodes_is_allowed) ... ok
+test_duplicate_json_fields_rejected (test_acceptance_tools.EvidenceTests.test_duplicate_json_fields_rejected) ... ok
+test_empty_and_duplicate_expected_sets_rejected (test_acceptance_tools.EvidenceTests.test_empty_and_duplicate_expected_sets_rejected) ... ok
+test_late_upload_of_signed_pre_expiry_delivery_wins_over_expiry (test_acceptance_tools.EvidenceTests.test_late_upload_of_signed_pre_expiry_delivery_wins_over_expiry) ... ok
+test_local_database_state_cannot_manufacture_replication (test_acceptance_tools.EvidenceTests.test_local_database_state_cannot_manufacture_replication) ... ok
+test_nested_secret_fields_cannot_be_exported_as_public_receipts (test_acceptance_tools.EvidenceTests.test_nested_secret_fields_cannot_be_exported_as_public_receipts) ... ok
+test_one_device_result_cannot_cover_other_device (test_acceptance_tools.EvidenceTests.test_one_device_result_cannot_cover_other_device) ... ok
+test_plain_delivered_label_is_not_a_proof (test_acceptance_tools.EvidenceTests.test_plain_delivered_label_is_not_a_proof) ... ok
+test_real_signatures_and_exact_device_binding_pass_but_never_formal_case (test_acceptance_tools.EvidenceTests.test_real_signatures_and_exact_device_binding_pass_but_never_formal_case) ... ok
+test_required_observer_missing_and_unexpected_rows_fail (test_acceptance_tools.EvidenceTests.test_required_observer_missing_and_unexpected_rows_fail) ... ok
+test_server_collection_is_read_only_redacted_and_real_signature_verifiable (test_acceptance_tools.EvidenceTests.test_server_collection_is_read_only_redacted_and_real_signature_verifiable) ... ok
+test_skeleton_has_40_unexecuted_parents_and_no_fabricated_instances (test_acceptance_tools.EvidenceTests.test_skeleton_has_40_unexecuted_parents_and_no_fabricated_instances) ... ok
+test_staged_expiry_proof_is_not_replicated_body (test_acceptance_tools.EvidenceTests.test_staged_expiry_proof_is_not_replicated_body) ... ok
+test_tampered_result_does_not_pass_even_with_good_storage_receipt (test_acceptance_tools.EvidenceTests.test_tampered_result_does_not_pass_even_with_good_storage_receipt) ... ok
+test_wrong_pinned_administrator_rejected (test_acceptance_tools.EvidenceTests.test_wrong_pinned_administrator_rejected) ... ok
+test_archive_tampering_is_rejected (test_acceptance_tools.SourceTests.test_archive_tampering_is_rejected) ... ok
+test_complete_worktree_archive_includes_modified_untracked_and_deletion (test_acceptance_tools.SourceTests.test_complete_worktree_archive_includes_modified_untracked_and_deletion) ... ok
+test_secret_inputs_and_overwriting_are_rejected (test_acceptance_tools.SourceTests.test_secret_inputs_and_overwriting_are_rejected) ... ok
+test_unsafe_paths_are_rejected (test_acceptance_tools.SourceTests.test_unsafe_paths_are_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 23 tests in 1.931s
+
+OK

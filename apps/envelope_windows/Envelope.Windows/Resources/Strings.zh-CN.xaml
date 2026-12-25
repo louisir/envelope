@@ -105,6 +105,7 @@
     <sys:String x:Key="Chat.AcceptInvitation">接受邀请</sys:String>
     <sys:String x:Key="Chat.DeclineInvitation">拒绝</sys:String>
     <sys:String x:Key="Chat.Send">发送</sys:String>
+    <sys:String x:Key="Chat.Sending">发送中…</sys:String>
     <sys:String x:Key="Chat.NoMessages">还没有消息</sys:String>
     <sys:String x:Key="Chat.NoMessagesText">发送第一条端到端加密消息。</sys:String>
     <sys:String x:Key="Chat.EncryptedNotice">此会话中的消息和文件采用端到端加密</sys:String>
@@ -139,6 +140,12 @@
 
     <sys:String x:Key="Settings.Title">设置</sys:String>
     <sys:String x:Key="Settings.Subtitle">身份、安全、同步、备份和诊断</sys:String>
+    <sys:String x:Key="Settings.Devices">同账户设备</sys:String>
+    <sys:String x:Key="Settings.DevicesHelp">Windows 使用独立设备密钥；绑定后可在手机关机时独立收发私聊文本。当前同步联系人和文本，群组、文件和历史导入尚未接入。</sys:String>
+    <sys:String x:Key="Settings.LinkRequest">生成本机绑定请求</sys:String>
+    <sys:String x:Key="Settings.LinkComplete">导入绑定完成包</sys:String>
+    <sys:String x:Key="Settings.LinkApprove">批准另一台设备</sys:String>
+    <sys:String x:Key="Settings.DeviceRevoke">查看并撤销设备</sys:String>
     <sys:String x:Key="Settings.IdentitySection">我的身份</sys:String>
     <sys:String x:Key="Settings.IdentityReady">身份已就绪</sys:String>
     <sys:String x:Key="Settings.IdentityMissing">尚未保存本机身份</sys:String>
@@ -152,6 +159,8 @@
     <sys:String x:Key="Settings.ClearIdentity">清除本机身份</sys:String>
     <sys:String x:Key="Settings.CopyKeyId">复制 Key ID</sys:String>
     <sys:String x:Key="Settings.BackupSection">本地备份</sys:String>
+    <sys:String x:Key="Settings.MultiDeviceBackup">多设备账户暂不支持本地备份。请离线保存 24 词恢复词。恢复会添加一台新设备，不会恢复本机聊天记录。</sys:String>
+    <sys:String x:Key="Settings.ManagedRelay">使用应用随附的高可用中继配置。</sys:String>
     <sys:String x:Key="Settings.BackupText">备份显示名、联系人、群组、同步入口和自动备份策略；不保存恢复词和聊天记录。</sys:String>
     <sys:String x:Key="Settings.ExportBackup">导出本地备份</sys:String>
     <sys:String x:Key="Settings.RestoreBackup">用恢复词和本地备份恢复</sys:String>

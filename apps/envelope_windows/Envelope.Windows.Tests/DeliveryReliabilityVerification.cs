@@ -42,6 +42,7 @@ internal static class DeliveryReliabilityVerification
 
             await VerifyDurableOutboxAndPartialFanoutAsync(root, native, alice, bob);
             await VerifySignedP2pBusinessResultsAsync(root, native, alice, bob);
+            await VerifyP2pBundleFinalityAsync(root, native, alice, bob);
             await VerifyPendingRecipientUnionAsync(root, native, alice, bob, carol);
             await VerifyMailboxPoisonPolicyAndPruningAsync(root);
             await VerifyUnknownMailboxSenderAcknowledgedAsync(root, native, alice);
@@ -213,6 +214,161 @@ internal static class DeliveryReliabilityVerification
             .All(item => item.Ha is { DeliveryState: HaDeliveryState.Delivered }), "no file child remains at unsigned transport success");
     }
 
+    private static async Task VerifyP2pBundleFinalityAsync(string root, EnvelopeNativeClient native,
+        IdentitySummary alice, IdentitySummary bob)
+    {
+        var protocol = new EnvelopeHaProtocol(native);
+        var contact = new StoredContact(bob.KeyId, bob.DisplayName, native.ContactFromIdentity(bob.IdentityJson));
+        string Sign(PendingEnvelopeRecord child, bool reject = false) =>
+            protocol.SignResult(bob.IdentityJson, new HaRecipientResult(2, alice.KeyId, bob.KeyId,
+                child.EnvelopeId, child.Ha!.EnvelopeSha256, reject ? "rejected" : "delivered", reject ? "REFUSED" : "",
+                EnvelopeHaProtocol.Decimal(child.CreatedAtUnixMs), Guid.NewGuid().ToString("N"), "1", ""));
+
+        await using var recipient = new EnvelopeP2pTransport();
+        var attempts = 0;
+        Func<string, EnvelopeP2pAck> reply = _ => throw new InvalidOperationException("unexpected P2P send");
+        var status = await recipient.StartAsync("bob-bundle", (payload, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            return Task.FromResult(reply(EncodeBase64Url(payload.Span)));
+        });
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var ticket = new EnvelopeP2pTicket("bob-bundle", [IPAddress.Loopback.ToString()], status.Port,
+            now, now + 60_000).Encode();
+        var reachable = contact with { DeviceId = "bob-bundle", P2pTicket = ticket };
+        var update = native.CreateDeviceEndpointUpdate(bob.IdentityJson, "bob-bundle", ticket, Guid.NewGuid().ToString("N"));
+        await using var route = new MailboxTestServer
+        {
+            Route = JsonSerializer.Deserialize<DeviceEndpointUpdateDto>(update.EndpointJson),
+        };
+        foreach (var scenario in new[] { "bundle-only", "rejected", "bad-tail", "bad-primary", "wrong-proof",
+                     "save-failure", "routed", "route-fallback" })
+        {
+            var state = StateFor(alice);
+            var routed = scenario is "routed" or "route-fallback";
+            if (routed) state.Settings = state.Settings with { SyncServiceUrl = route.BaseUrl };
+            state.Contacts.Add(routed ? reachable with { P2pTicket = null } : reachable);
+            var store = new MemoryStateStore(state);
+            await using var sender = Engine(native, store, Paths(root, "bundle-" + scenario));
+            await sender.InitializeAsync();
+            reply = encoded =>
+            {
+                var child = store.Snapshot.PendingEnvelopes.Single(item => item.EnvelopeBase64 == encoded);
+                var signed = Sign(child, scenario == "rejected");
+                var invalid = Sign(child with { Ha = child.Ha! with { EnvelopeSha256 = HaOutboundState.Hash("AQID") } });
+                if (scenario == "save-failure") store.FailNextSave();
+                var ack = EnvelopeP2pAck.Ok(child.EnvelopeId, "received");
+                return scenario switch
+                {
+                    "bad-tail" => ack with { RecipientResultsJson = [signed, invalid] },
+                    "bad-primary" => ack with { RecipientResultsJson = [signed], RecipientResultJson = invalid },
+                    "wrong-proof" or "route-fallback" => ack with { RecipientResultsJson = [invalid] },
+                    _ => ack with { RecipientResultsJson = [signed] },
+                };
+            };
+            var connections = Volatile.Read(ref attempts);
+            var sent = await sender.SendTextAsync(bob.KeyId, scenario);
+            Equal(1, Volatile.Read(ref attempts) - connections, $"{scenario} makes one P2P attempt");
+            var saved = store.Snapshot.PendingEnvelopes.Single();
+            if (scenario == "route-fallback")
+            {
+                Require(route.Submission is { } request && request.EnvelopeId == saved.EnvelopeId &&
+                    request.RecipientKeyId == bob.KeyId && request.EnvelopeBase64 == saved.EnvelopeBase64 &&
+                    saved.EnvelopeBase64.Length > 0 && saved.DeliveryState == DeliveryState.ServerMailbox &&
+                    saved.Ha is { DeliveryState: HaDeliveryState.Pending, RecipientResultJson: null },
+                    "mismatched routed proof falls back to mailbox with the original ciphertext and ID");
+                continue;
+            }
+            Require(route.Submission is null, $"{scenario} has no redundant mailbox submission");
+            if (scenario is "wrong-proof" or "save-failure")
+            {
+                Require(saved.Ha is { DeliveryState: HaDeliveryState.Pending, RecipientResultJson: null } &&
+                    saved.DeliveryState == DeliveryState.Pending && saved.EnvelopeBase64.Length > 0,
+                    $"{scenario} cannot release the only recoverable ciphertext");
+                continue;
+            }
+            var expected = scenario == "rejected" ? DeliveryState.Failed : DeliveryState.Delivered;
+            Equal(expected, saved.DeliveryState, $"{scenario} signed terminal state survives transport completion");
+            Equal(expected, sent.DeliveryState, $"{scenario} sender observes the durable state");
+            Require(saved.Ha?.RecipientResultJson is not null && saved.EnvelopeBase64.Length == 0,
+                $"{scenario} releases ciphertext only with a durable signature");
+            if (scenario == "rejected") Equal("REFUSED", saved.LastError, "preserve signed rejection reason");
+        }
+
+        // A receiver can return proof for multiple previously attempted children on the first retry.
+        var offline = StateFor(alice);
+        offline.Contacts.Add(contact);
+        var source = new MemoryStateStore(offline);
+        await using (var sender = Engine(native, source, Paths(root, "bundle-offline")))
+        {
+            await sender.InitializeAsync();
+            await sender.SendTextAsync(bob.KeyId, "first");
+            await sender.SendTextAsync(bob.KeyId, "second");
+        }
+        var retry = source.Snapshot;
+        retry.Contacts[0] = reachable;
+        for (var i = 0; i < retry.PendingEnvelopes.Count; i++)
+            retry.PendingEnvelopes[i] = retry.PendingEnvelopes[i] with { NextAttemptAtUnixMs = null };
+        var children = retry.PendingEnvelopes;
+        var first = Sign(children[0]);
+        var second = Sign(children[1]);
+        var before = Volatile.Read(ref attempts);
+        reply = encoded => encoded == children[0].EnvelopeBase64
+            ? EnvelopeP2pAck.Ok(children[0].EnvelopeId, "both") with
+                { RecipientResultJson = first, RecipientResultsJson = [second] }
+            : EnvelopeP2pAck.Ok(children[1].EnvelopeId, "redundant");
+        var restored = new MemoryStateStore(retry);
+        await using var engine = Engine(native, restored, Paths(root, "bundle-retry"));
+        await engine.InitializeAsync();
+        await engine.RetryPendingAsync();
+        Equal(1, Volatile.Read(ref attempts) - before, "do not retry a sibling confirmed earlier in this pass");
+        Require(restored.Snapshot.PendingEnvelopes.All(item => item.DeliveryState == DeliveryState.Delivered &&
+            item.Ha?.RecipientResultJson is not null && item.EnvelopeBase64.Length == 0),
+            "retry keeps both signed results durable");
+
+        foreach (var scenario in new[] { "other-id", "failed", "other-version", "missing-expiry", "other-owner", "other-device" })
+        {
+            var mismatchedRoute = scenario is "other-owner" or "other-device";
+            await using var relay = new MailboxTestServer
+            {
+                Route = route.Route,
+                RewriteRoute = response => scenario switch
+                {
+                    "other-owner" => response with { OwnerIdentityKeyId = alice.KeyId },
+                    "other-device" => response with { Endpoint = response.Endpoint! with { DeviceId = "other" } },
+                    _ => response,
+                },
+                RewriteSubmission = response => scenario switch
+                {
+                    "other-id" => response with { EnvelopeId = children[0].EnvelopeId },
+                    "failed" => response with { Status = "error" },
+                    "other-version" => response with { Version = 2 },
+                    "missing-expiry" => response with { StoredUntilUnixMs = 0 },
+                    _ => response,
+                },
+            };
+            var state = StateFor(alice);
+            state.Contacts.Add(mismatchedRoute ? reachable with { P2pTicket = null } : contact);
+            state.Settings = state.Settings with { SyncServiceUrl = relay.BaseUrl };
+            var store = new MemoryStateStore(state);
+            await using var sender = Engine(native, store, Paths(root, "fallback-" + scenario));
+            await sender.InitializeAsync();
+            var connections = Volatile.Read(ref attempts);
+            var sent = await sender.SendTextAsync(bob.KeyId, scenario);
+            var saved = store.Snapshot.PendingEnvelopes.Single();
+            Equal(connections, Volatile.Read(ref attempts), $"{scenario} cannot redirect the P2P payload");
+            Require(relay.Submission is { } submitted && submitted.RecipientKeyId == bob.KeyId &&
+                submitted.EnvelopeId == sent.EnvelopeId && submitted.EnvelopeBase64 == saved.EnvelopeBase64 &&
+                saved.EnvelopeBase64.Length > 0, $"{scenario} preserves the sealed recipient, ID and ciphertext");
+            var expected = mismatchedRoute ? DeliveryState.ServerMailbox : DeliveryState.Pending;
+            Equal(expected, sent.DeliveryState, $"{scenario} requires a matching successful mailbox response");
+            Equal(expected, saved.DeliveryState, $"{scenario} preserves the durable delivery state");
+            if (!mismatchedRoute)
+                Require(saved.NextAttemptAtUnixMs > now && saved.Ha is { LegacyTransportObserved: false },
+                    $"{scenario} leaves the original envelope eligible for retry with backoff");
+        }
+    }
+
     private static async Task VerifyPendingRecipientUnionAsync(
         string root,
         EnvelopeNativeClient native,
@@ -272,6 +428,8 @@ internal static class DeliveryReliabilityVerification
         Require(missing.LastError?.Contains("outbox 已保留", StringComparison.Ordinal) == true,
             "unresolved recipient remains auditable and is never silently dropped");
         Equal(3, engine.State.PendingEnvelopes.Count, "retry preserves all pending children");
+        store.FailNextSave();
+        Equal(0, await engine.RetryPendingAsync(), "an idle retry pass respects backoff without writing the encrypted state");
     }
 
     private static async Task VerifyMailboxPoisonPolicyAndPruningAsync(string root)
@@ -1504,6 +1662,10 @@ internal static class DeliveryReliabilityVerification
         }
 
         public string BaseUrl { get; }
+        public DeviceEndpointUpdateDto? Route { get; init; }
+        public Func<RouteLookupResponseDto, RouteLookupResponseDto>? RewriteRoute { get; init; }
+        public Func<EnvelopeSubmitResponseDto, EnvelopeSubmitResponseDto>? RewriteSubmission { get; init; }
+        public EnvelopeSubmitRequestDto? Submission { get; private set; }
 
         public IReadOnlySet<string> AcknowledgedEnvelopeIds
         {
@@ -1564,6 +1726,20 @@ internal static class DeliveryReliabilityVerification
 
         private (string Status, string Body) HandleRequest(string path, string body)
         {
+            if (Route is { } endpoint && path == $"/v1/routes/{endpoint.OwnerIdentityKeyId}/{endpoint.DeviceId}")
+            {
+                var response = new RouteLookupResponseDto(EnvelopeProtocol.Version,
+                    endpoint.OwnerIdentityKeyId, endpoint.DeviceId, endpoint);
+                return ("200 OK", JsonSerializer.Serialize(RewriteRoute?.Invoke(response) ?? response));
+            }
+            if (Route is not null && path == "/v1/envelopes")
+            {
+                Submission = JsonSerializer.Deserialize<EnvelopeSubmitRequestDto>(body)
+                    ?? throw new InvalidDataException("test submission is empty");
+                var response = new EnvelopeSubmitResponseDto(EnvelopeProtocol.Version,
+                    EnvelopeProtocol.StatusOk, Submission.EnvelopeId, DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeMilliseconds());
+                return ("200 OK", JsonSerializer.Serialize(RewriteSubmission?.Invoke(response) ?? response));
+            }
             if (path == "/v1/nodes/manifest")
                 return ("503 Service Unavailable", "{\"version\":1,\"error\":\"test discovery unavailable\"}");
             if (path == "/v1/devices/register")

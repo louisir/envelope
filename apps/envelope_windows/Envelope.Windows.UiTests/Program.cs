@@ -148,6 +148,7 @@ internal static partial class Program
             window.Show(); Pump();
             VerifySidebarNavigation(window, model);
             Render(window, Path.Combine(output, "windows-chat-light.png"));
+            VerifyChatTimestamps(window);
             model.Chat.MessageText = "刷新时保留的草稿";
             model.ApplySnapshot(service.Snapshot); Pump();
             Check(model.Chat.SelectedConversation?.Id == "lin" && model.Chat.MessageText == "刷新时保留的草稿", "bound list refresh retains selected conversation and draft");
@@ -160,6 +161,7 @@ internal static partial class Program
             Check(window.IsVisible && !closed, "same window can be restored");
             window.Width = 960; window.Height = 640; Pump();
             Render(window, Path.Combine(output, "windows-chat-compact.png"));
+            VerifyChatTimestamps(window);
             Check(Find<TextBox>(window, box => box.Name == "Composer") is { ActualWidth: > 450, ActualHeight: > 75 }, "composer fits minimum window size");
             VerifyComposerToolbar(window);
             window.Width = 1200; window.Height = 800;
@@ -530,7 +532,7 @@ internal static partial class Program
         }
         private static UiWorkspaceSnapshot CreateSnapshot()
         {
-            var now = new DateTimeOffset(2026, 9, 21, 14, 32, 0, TimeSpan.FromHours(8));
+            var now = new DateTimeOffset(2026, 9, 21, 14, 32, 0, 978, TimeSpan.FromHours(8)).ToUniversalTime();
             var messages = new MessageUiModel[] {
                 new("m1", MessageDirection.Incoming, "新版 Windows 客户端，就按即时通信的方式来做吧。", now.AddMinutes(-6), MessageDeliveryState.Delivered),
                 new("m2", MessageDirection.Outgoing, "可以，打开就是最近会话，关闭窗口后继续在托盘接收消息。", now.AddMinutes(-4), MessageDeliveryState.Delivered),

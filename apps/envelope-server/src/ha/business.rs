@@ -21,6 +21,24 @@ pub struct MailRecord {
     pub expiry_operation_id: Option<String>,
 }
 
+/// The prepared index can be internally consistent while a restored mailbox
+/// row points at a different valid attempt. Use the same binding checks for
+/// the single-row reader and the small-message fast path, before returning
+/// any ciphertext. The store separately checks the immutable payload hash.
+impl MailRecord {
+    pub(super) fn prepared_body(&self, prepared: &PreparedOperation) -> Result<StoreEnvelopeBody> {
+        let submitted: StoreEnvelopeBody = serde_json::from_slice(&prepared.request_body)?;
+        self.binding.check_retry(&submitted.binding)?;
+        ensure!(prepared.attempt_id == self.attempt_id
+            && prepared.actor_id == self.binding.sender_key_id
+            && prepared.operation_id == self.binding.operation_id
+            && prepared.logical_hash == self.binding.logical_hash()?
+            && submitted.sender_contact.key_id == self.binding.sender_key_id
+            && submitted.created_at == self.created_at, "ID_CONFLICT: mailbox payload binding");
+        Ok(submitted)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteRecord {
@@ -33,6 +51,35 @@ pub struct RouteRecord {
 pub struct ResultRecord {
     pub result: RecipientResult,
     pub recipient_contact: Contact,
+}
+
+pub(super) fn delivery_state(mail: Option<&MailRecord>, last: Option<&RecipientResult>) -> DeliveryState {
+    let state = last.map(|r| r.outcome.into()).unwrap_or(DeliveryState::Pending);
+    // Preserve the historical expiry proof after a valid late delivery, but
+    // do not let a second, different Delivered result replace that terminal.
+    if !state.is_terminal() && mail.is_some_and(|m| m.expired) {
+        DeliveryState::Expired
+    } else {
+        state
+    }
+}
+
+/// The mailbox can be newer than the detached result after a maintenance
+/// decision adopts a quorum proof. Source order must not decide state.
+pub(super) fn merge_results(
+    a: Option<RecipientResult>, b: Option<RecipientResult>,
+) -> Result<Option<RecipientResult>> {
+    let (a,b)=match (a,b) {
+        (None,r)|(r,None)=>return Ok(r),
+        (Some(a),Some(b)) if a==b=>return Ok(Some(a)),
+        (Some(a),Some(b))=>(a,b),
+    };
+    let (earlier,later)=if a.result_sequence<b.result_sequence {(a,b)} else {(b,a)};
+    ensure!(earlier.result_sequence!=later.result_sequence && earlier.result_id!=later.result_id
+        && earlier.sender_key_id==later.sender_key_id && earlier.recipient_key_id==later.recipient_key_id
+        && earlier.envelope_id==later.envelope_id && earlier.envelope_sha256==later.envelope_sha256
+        && earlier.outcome==RecipientOutcome::Deferred,"ID_CONFLICT: stored recipient results disagree");
+    Ok(Some(later))
 }
 
 pub fn detached_result_key(mail_key: &str) -> String { format!("result/{mail_key}") }
@@ -63,24 +110,37 @@ pub fn result_key(result: &RecipientResult) -> Result<String> {
 }
 
 pub async fn contact(store: &V2Store, actor: &str) -> Result<Contact> {
-    let object = store.object(&contact_key(actor)).await?.ok_or_else(|| anyhow::anyhow!("AUTH_FAILED: actor route is not registered"))?;
-    let contact: Contact = serde_json::from_slice(&object.value)?;
+    let contact: Contact = if let Some(object) = store.object(&contact_key(actor)).await? {
+        serde_json::from_slice(&object.value)?
+    } else {
+        super::multi_device::registered_device_contact(store, actor).await?
+            .ok_or_else(|| anyhow::anyhow!("AUTH_FAILED: actor route is not registered"))?
+    };
     contact.validate()?;
     ensure!(contact.key_id == actor, "AUTH_FAILED: contact identity mismatch");
     Ok(contact)
 }
 
 pub async fn request_contact(store: &V2Store, auth: &RequestAuth, body: &[u8]) -> Result<Contact> {
+    request_contact_at(store, auth, body, super::coordinator::now_ms()).await
+}
+
+async fn request_contact_at(store: &V2Store, auth: &RequestAuth, body: &[u8], now: u64) -> Result<Contact> {
     let actor = match auth.request_kind {
         RequestKind::StoreEnvelope => serde_json::from_slice::<StoreEnvelopeBody>(body)?.sender_contact,
-        RequestKind::RegisterRoute => serde_json::from_slice::<RegisterRouteBody>(body)?.owner_contact,
+        RequestKind::RegisterRoute => return super::multi_device::route_actor(
+            store, &auth.actor_id, serde_json::from_slice(body)?, now).await,
         RequestKind::RecordResult => serde_json::from_slice::<RecordResultBody>(body)?.recipient_contact,
         RequestKind::IntroPublish => serde_json::from_slice::<IntroPublishBody>(body)?.owner_bundle.contact,
         RequestKind::IntroRespond => serde_json::from_slice::<IntroRespondBody>(body)?.responder_bundle.contact,
+        RequestKind::PublishDeviceRoster => serde_json::from_slice::<PublishDeviceRosterBody>(body)?.roster.root_contact,
         _ => contact(store, &auth.actor_id).await?,
     };
     actor.validate()?;
     ensure!(actor.key_id == auth.actor_id, "AUTH_FAILED: request identity mismatch");
+    if let Some(device) = super::multi_device::device_contact(store, &actor.key_id, now).await? {
+        ensure!(device == actor, "AUTH_FAILED: registered device contact mismatch");
+    }
     Ok(actor)
 }
 
@@ -99,7 +159,7 @@ async fn remember_contact(store: &V2Store, actor: &Contact, changes: &mut Vec<Ob
 
 pub async fn prepare_changes(store: &V2Store, config: &ClusterConfigV2, auth: &RequestAuth, body: &[u8],
     attempt_id: &str, now: u64) -> Result<(String,Vec<ObjectChange>)> {
-    let actor = request_contact(store,auth,body).await?;
+    let actor = request_contact_at(store,auth,body,now).await?;
     auth.verify(&actor,config,auth.request_kind,body,now,300_000)?;
     let limits = AntiAbuseLimits::default();
     let logical_hash = digest(&serde_json::to_vec(&(auth.request_kind,auth.actor_id.as_str(),auth.operation_id.as_str(),auth.body_sha256.as_str()))?);
@@ -107,6 +167,9 @@ pub async fn prepare_changes(store: &V2Store, config: &ClusterConfigV2, auth: &R
         RequestKind::StoreEnvelope => {
             let request: StoreEnvelopeBody = serde_json::from_slice(body)?;
             request.binding.validate()?;
+            // A stale device roster must not deliver new ciphertext to a key
+            // that has already been revoked in the committed directory.
+            super::multi_device::device_contact(store, &request.binding.recipient_key_id, now).await?;
             ensure!(auth.operation_id == request.binding.operation_id && auth.actor_id == request.binding.sender_key_id, "ID_CONFLICT: envelope binding");
             ensure!(request.created_at.0 <= now.saturating_add(300_000) && request.created_at.0 < request.binding.not_after.0
                 && request.binding.not_after.0 - request.created_at.0 <= RETENTION_MS, "invalid fixed retention");
@@ -148,10 +211,11 @@ pub async fn prepare_changes(store: &V2Store, config: &ClusterConfigV2, auth: &R
             let prior=store.object(&detached_result_key(&key)).await?.map(|o|serde_json::from_slice::<ResultRecord>(&o.value)).transpose()?;
             let binding=record.as_ref().map(|r|r.binding.clone()).unwrap_or_else(||unbound_result_binding(&request.result));
             request.result.verify(&actor,&binding)?;
+            if let Some(proof)=&prior {proof.result.verify(&proof.recipient_contact,&binding)?;}
             ensure!(request.result.received_at.0 <= now.saturating_add(300_000), "invalid future result");
-            let last=prior.map(|r|r.result).or_else(||record.as_ref().and_then(|r|r.result.clone()));
+            let last=merge_results(prior.map(|r|r.result),record.as_ref().and_then(|r|r.result.clone()))?;
             let mut state = MessageState { storage_state:StorageState::Replicated,
-                delivery_state:if record.as_ref().is_some_and(|r|r.expired) {DeliveryState::Expired} else {last.as_ref().map(|r|r.outcome.into()).unwrap_or(DeliveryState::Pending)},
+                delivery_state:delivery_state(record.as_ref(),last.as_ref()),
                 last_result:last };
             state.apply_recipient_result(&request.result,&actor,&binding)?;
             let terminal = state.delivery_state.is_terminal();
@@ -188,6 +252,11 @@ pub async fn prepare_changes(store: &V2Store, config: &ClusterConfigV2, auth: &R
             let mut changes=vec![change(store,key,"intro",&record,false).await?];
             remember_contact(store,&actor,&mut changes).await?;
             Ok((logical_hash,changes))
+        }
+        RequestKind::PublishDeviceRoster => {
+            let request: PublishDeviceRosterBody = serde_json::from_slice(body)?;
+            let changes = super::multi_device::prepare_roster(store, &request, &actor, now).await?;
+            Ok((logical_hash, changes))
         }
         _ => bail!("read request cannot prepare a mutation"),
     }

@@ -145,8 +145,9 @@ typedef _DartCreateDeliveryStatusRequest =
     Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, int);
 
 class EnvelopeNative {
-  EnvelopeNative._(DynamicLibrary library)
-    : _free = library.lookupFunction<_NativeFree, _DartFree>(
+  EnvelopeNative.fromLibrary(DynamicLibrary library)
+    : _library = library,
+      _free = library.lookupFunction<_NativeFree, _DartFree>(
         'envelope_ffi_free_string',
       ),
       _protocolInfo = library.lookupFunction<_NativeNoArg, _DartNoArg>(
@@ -248,6 +249,11 @@ class EnvelopeNative {
       );
 
   final _DartFree _free;
+  final DynamicLibrary _library;
+  late final _DartParseContact _multiDeviceCommand = _library
+      .lookupFunction<_NativeParseContact, _DartParseContact>(
+        'envelope_ffi_multidevice_command',
+      );
   final _DartNoArg _protocolInfo;
   final _DartNoArg _generateRecoveryPhrase;
   final _DartRecover _recoverIdentity;
@@ -274,7 +280,9 @@ class EnvelopeNative {
 
   static EnvelopeNative load(Directory repoRoot) {
     if (Platform.isAndroid) {
-      return EnvelopeNative._(DynamicLibrary.open('libenvelope_ffi.so'));
+      return EnvelopeNative.fromLibrary(
+        DynamicLibrary.open('libenvelope_ffi.so'),
+      );
     }
 
     final libraryName = _libraryName();
@@ -290,7 +298,7 @@ class EnvelopeNative {
 
     for (final candidate in candidates) {
       if (File(candidate).existsSync()) {
-        return EnvelopeNative._(DynamicLibrary.open(candidate));
+        return EnvelopeNative.fromLibrary(DynamicLibrary.open(candidate));
       }
     }
     throw EnvelopeNativeException(
@@ -840,6 +848,21 @@ class EnvelopeNative {
 
   /// Shared Rust HA v2 signing and policy verification. A missing export is a
   /// package incompatibility; it must never fall back to v1 verification.
+  Map<String, Object?> multiDevice(Map<String, Object?> request) {
+    final pointer = jsonEncode(request).toNativeUtf8();
+    try {
+      final value = _decodeResponse(_takeString(_multiDeviceCommand(pointer)));
+      if (value is! Map) {
+        throw const EnvelopeNativeException(
+          'Multi-device result must be an object',
+        );
+      }
+      return value.cast<String, Object?>();
+    } finally {
+      malloc.free(pointer);
+    }
+  }
+
   Map<String, Object?> haV2(Map<String, Object?> request) {
     final pointer = jsonEncode(request).toNativeUtf8();
     try {

@@ -9,6 +9,7 @@ using Envelope.Windows.Models;
 namespace Envelope.Windows.Services;
 
 internal sealed record GroupDialogResult(string Name, GroupPolicy Policy, IReadOnlyList<string> ContactIds);
+internal sealed record AccountDeviceDialogItem(string DeviceId, string Name, string Fingerprint, bool IsCurrent);
 internal enum GroupManagementAction { Rename, UpdateAvatar, Invite, Remove, Endorse, SetLocalTrust }
 internal sealed record GroupManagementResult(
     GroupManagementAction Action,
@@ -17,6 +18,53 @@ internal sealed record GroupManagementResult(
 
 internal static class DialogService
 {
+    public static string? ManageAccountDevices(IReadOnlyList<AccountDeviceDialogItem> devices, bool canManage)
+    {
+        var window = BaseWindow("账户设备", 650, 480);
+        var panel = new Grid { Margin = new Thickness(22) };
+        panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        panel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        panel.Children.Add(new TextBlock { Text = canManage ? "选择另一台设备进行撤销。名单中的账户授权签名已经验证。" :
+            "本机是绑定设备，可查看账户设备；请在保存恢复凭据的设备上批准或撤销设备。", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) });
+        var list = new ListBox();
+        foreach (var device in devices)
+            list.Items.Add(new ListBoxItem { Tag = device, Content = new TextBlock { Text = $"{device.Name}{(device.IsCurrent ? "（本机）" : "")}\n设备 ID：{device.DeviceId}\n指纹：{device.Fingerprint}",
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(5) } });
+        Grid.SetRow(list, 1); panel.Children.Add(list);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 0, 0) };
+        var revoke = new Button { Content = "撤销选中设备", IsEnabled = false, MinWidth = 130, Margin = new Thickness(0, 0, 8, 0) };
+        list.SelectionChanged += (_, _) => revoke.IsEnabled = canManage && (list.SelectedItem as ListBoxItem)?.Tag is AccountDeviceDialogItem { IsCurrent: false };
+        string? selected = null;
+        revoke.Click += (_, _) => { selected = ((AccountDeviceDialogItem)((ListBoxItem)list.SelectedItem).Tag).DeviceId; window.DialogResult = true; };
+        var close = new Button { Content = "关闭", MinWidth = 90 }; close.Click += (_, _) => window.Close();
+        buttons.Children.Add(revoke); buttons.Children.Add(close); Grid.SetRow(buttons, 2); panel.Children.Add(buttons);
+        window.Content = panel; window.ShowDialog(); return selected;
+    }
+
+    public static void ShowPublicPayload(string title, string message, string value, bool showQr = false)
+    {
+        var window = BaseWindow(title, 660, showQr ? 740 : 450);
+        var panel = new StackPanel { Margin = new Thickness(22) };
+        panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) });
+        if (showQr) panel.Children.Add(new Image { Source = QrCodeService.Encode(value), Height = 320, Width = 320 });
+        panel.Children.Add(new TextBox { Text = value, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+            Height = 160, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 10, 0, 10) });
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var copy = new Button { Content = "复制", MinWidth = 90, Margin = new Thickness(0, 0, 8, 0) };
+        copy.Click += (_, _) => Clipboard.SetText(value);
+        var save = new Button { Content = "保存 JSON", MinWidth = 110, Margin = new Thickness(0, 0, 8, 0) };
+        save.Click += (_, _) =>
+        {
+            var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "JSON (*.json)|*.json", FileName = "envelope-device-link.json" };
+            if (dialog.ShowDialog(window) == true) System.IO.File.WriteAllText(dialog.FileName, value);
+        };
+        var close = new Button { Content = "关闭", MinWidth = 90 };
+        close.Click += (_, _) => window.Close();
+        buttons.Children.Add(copy); buttons.Children.Add(save); buttons.Children.Add(close);
+        panel.Children.Add(buttons); window.Content = panel; window.ShowDialog();
+    }
+
     public static string? Prompt(string title, string message, string initial = "", bool multiline = false)
     {
         var window = BaseWindow(title, multiline ? 520 : 430, multiline ? 360 : 230);

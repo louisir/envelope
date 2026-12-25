@@ -36,8 +36,10 @@ recovery completes.
 
 The window opens on Messages with a 68 px navigation rail, a 280 px conversation
 list, and a persistent composer. Light mode uses Android's orange/cream palette
-and gray-green outgoing bubbles. The application icon embeds the original Android
-launcher PNGs; `scripts/sync-windows-brand-assets.ps1` regenerates the PNG/ICO assets.
+and gray-green outgoing bubbles. The application icon uses the Android launcher
+artwork with transparent outer corners and antialiased edges for Windows.
+`scripts/sync-windows-brand-assets.ps1` regenerates every PNG/ICO frame, removing
+only the corner-connected white matte while preserving the envelope and lock.
 
 Closing the window hides it to the Windows notification area while background
 sync continues. The tray menu provides Open, temporary Do not disturb, Lock,
@@ -45,6 +47,15 @@ Settings, and Quit. Notifications show only unread counts. Reading requires the
 selected chat to be visible and active; hidden windows and other pages preserve
 unread messages. Manual Lock requires the app's six-digit unlock code when reopened.
 Quit stops background reception. Windows notification settings can suppress popups.
+
+With automatic sync enabled, multi-device accounts send a signed
+`POST /v2/mailbox/{device-key-id}/wait` after a successful HA sync. The server
+can wake the next sync when mail or results change. The wait uses a 4.5 second
+server timeout and a 5 second client deadline, without holding the client state
+lock. The revision is an in-memory hint for one device and leader. The normal
+pull and signature checks still establish receipt and delivery. Clients keep
+polling if a relay lacks the wait endpoint. Large result queues continue in
+batches of 20 without waiting for new mail.
 
 `Envelope.Windows.UiTests` checks these UI boundaries and renders all pages using
 isolated example data; this does not exercise real peer delivery. Local unlock uses
@@ -81,13 +92,31 @@ use `-SelfContained` to create a package that includes the .NET runtime:
 .\scripts\build-windows-wpf.ps1 -SelfContained
 ```
 
-`build-windows-wpf.ps1` accepts the same `-AppVersion` and `-BuildName`
-arguments as the Android build. To guard the shared FFI and wire constants and
-produce both packages with exactly one version value, run:
+Use the build scripts for numbered APK/EXE packages. Both platforms display
+`0.<build_times>.<yyMMdd.HHmmss.fff>`, for example `0.13.261009.114119.037`.
+The timestamp is the build reservation time in Asia/Shanghai, including three
+millisecond digits. Independent platform counters are stored in
+`.build/client-version.json` and protected by an exclusive lock. The first Windows
+count is 13 and the first Android count is 113. Each build reserves the next count
+for its platform; a paired build shares one timestamp and reserves one count per
+platform (for example `0.13.261009.114119.037` / `0.113.261009.114119.037`).
+Failed builds consume their reservation. Preserve this file when moving the
+build workspace; it is not reset by `cargo clean` and is excluded from Git.
+
+Android uses the full string for `versionName` and a separate monotonically
+increasing integer `versionCode`, retaining the old release code floor for upgrades.
+Windows uses the full string for the product/informational version and About UI;
+its constrained numeric assembly/file version encodes the count as
+`0.<count / 65535>.<count % 65535>.0`. Each Windows package includes
+`build-version.json`. Package names include the full version by default.
+
+To guard the shared FFI and wire constants and produce both packages with their
+platform counts and a shared timestamp, run:
 
 ```powershell
 .\scripts\verify-client-parity.ps1
-.\scripts\build-client-pair.ps1 -AppVersion v1.0.1.202609210001 -BuildName 1.0.1
+.\scripts\verify-client-build-version.ps1
+.\scripts\build-client-pair.ps1
 ```
 
 For an ordinary development build:
@@ -108,5 +137,18 @@ outside the repository build script.
   mailbox/P2P orchestration, files, and diagnostics.
 - Diagnostics must never contain message plaintext, file contents, private identity
   JSON, the recovery phrase, or the local master key.
-- One Envelope identity remains a single active messaging endpoint. Restoring it on
-  Windows is an explicit endpoint migration, not multi-device synchronization.
+- Development accounts now use a stable root identity authorizing independent
+  Android/Windows device keys. Each device has its own HA mailbox and can send
+  and receive while the other device is offline. Linked devices do not hold the
+  root secret. See [multi-device scope and validation](../../docs/multi-device-implementation.md).
+- This development protocol uses fresh account state without legacy migration.
+  Text messages and contacts are integrated first; groups, files, read state,
+  and full history synchronization remain outside this phase.
+
+## Offscreen acceptance host
+
+The [Windows test host](Envelope.Windows.Acceptance/README.md) uses the real
+chat controls, encrypted store, device keys, automatic sync and HA client, with
+an isolated loopback transport and offscreen rendering. Build it separately
+from the release package. Keep the test host, VM relay, fixtures and command
+directories out of end-user distributions.

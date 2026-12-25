@@ -44,6 +44,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("群组");
             var identity = RequireIdentity();
             var invitees = inviteeKeyIds.Distinct(StringComparer.Ordinal)
                 .Where(key => key != identity.KeyId)
@@ -169,7 +170,7 @@ public sealed partial class EnvelopeClientEngine
             var group = _state.RequireGroup(groupId);
             if (!group.IsActive) throw new InvalidOperationException("群组已解散。");
             var members = _state.GroupMembers.Where(item => item.GroupId == groupId).ToArray();
-            var recipients = GroupRules.MessageRecipients(group, members, identity.KeyId);
+            var recipients = CheckedGroupRecipients(group, members, identity.KeyId);
             if (recipients.Count == 0) throw new InvalidOperationException("该群没有可投递的活跃成员。");
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var payload = CreateSignedGroupPayload(
@@ -932,6 +933,12 @@ public sealed partial class EnvelopeClientEngine
         long now,
         IReadOnlyDictionary<string, object?>? extra = null)
     {
+        EnsureMultiDeviceFeatureAvailable("群组");
+        // ParseGroup accepts legacy defaults when reading old history. Never
+        // silently apply those defaults to a newly signed local event.
+        if (!Enum.IsDefined(group.Policy) || members.Any(m => !Enum.IsDefined(m.Role) ||
+                !Enum.IsDefined(m.Status) || !Enum.IsDefined(m.TrustState)))
+            throw new InvalidDataException("群组策略或成员状态无效。");
         var identity = RequireIdentity();
         var payload = new Dictionary<string, object?>
         {
@@ -969,13 +976,75 @@ public sealed partial class EnvelopeClientEngine
         CancellationToken cancellationToken)
     {
         var identity = RequireIdentity();
-        var uniqueRecipients = recipients
-            .GroupBy(item => item.KeyId, StringComparer.Ordinal)
-            .Select(item => item.First())
-            .ToArray();
+        var wire = JsonSerializer.SerializeToElement(payload);
+        var type = wire.GetProperty("type").GetString()!;
+        var eventId = wire.GetProperty("event_id").GetString()!;
+        var group = ParseGroup(wire.GetProperty("group"));
+        var members = wire.GetProperty("members").EnumerateArray().Select(ParseGroupMember).ToArray();
+        var earlier = _state.Groups.SingleOrDefault(g => g.GroupId == group.GroupId);
+        var priorMembers = _state.GroupMembers.Where(m => m.GroupId == group.GroupId).ToArray();
+        var history = _state.GroupEvents.Where(e => e.GroupId == group.GroupId).ToArray();
+        var uniqueRecipients = recipients.ToArray();
+
+        if (GetJsonString(wire, "actor_key_id") != identity.KeyId ||
+            group.Epoch < 1 ||
+            members.Any(m => m.GroupId != group.GroupId || string.IsNullOrWhiteSpace(m.KeyId)) ||
+            members.Select(m => m.KeyId).Distinct(StringComparer.Ordinal).Count() != members.Length ||
+            priorMembers.Select(m => m.KeyId).Distinct(StringComparer.Ordinal).Count() != priorMembers.Length ||
+            history.Any(e => e.Type != "group_message" && (earlier is null || e.GroupEpoch > earlier.Epoch)) ||
+            (earlier is null && priorMembers.Length != 0))
+            throw new InvalidDataException("群组状态或成员名单已冲突，请同步后重试。");
+
+        // Validate local control deltas with the same rules as a remote peer.
+        // Keep local trust filtering for ordinary messages in GroupRules.
+        GroupMemberRecord[] targets;
+        if (type == "group_message")
+        {
+            if (earlier != group || !priorMembers.SequenceEqual(members))
+                throw new InvalidDataException("发送前群成员已经变化。");
+            targets = GroupRules.MessageRecipients(group, members, identity.KeyId).ToArray();
+        }
+        else
+        {
+            var actor = members.SingleOrDefault(m => m.KeyId == identity.KeyId)
+                ?? throw new InvalidDataException("本机不在群成员名单中。");
+            if (earlier is { IsActive: false } && type != "member_left")
+                throw new InvalidDataException("群组已解散。");
+            if (type == "member_removed" &&
+                priorMembers.Any(m => m.KeyId == GetJsonString(wire, "target_key_id") &&
+                    m.Status is GroupMemberStatus.Left or GroupMemberStatus.Removed))
+                throw new InvalidDataException("不能重复移除成员。");
+
+            ValidateIncomingGroupAuthorization(type, group, members, earlier, priorMembers,
+                new StoredContact(actor.KeyId, actor.DisplayName, actor.ContactJson), wire,
+                concurrentMembershipFork: false);
+            targets = members.Where(m => m.KeyId != identity.KeyId &&
+                (m.Status is not (GroupMemberStatus.Left or GroupMemberStatus.Removed) ||
+                    type == "member_removed" && m.KeyId == GetJsonString(wire, "target_key_id"))).ToArray();
+        }
+
+        var contacts = targets.ToDictionary(m => m.KeyId, StringComparer.Ordinal);
+        foreach (var target in targets) ValidateMemberContactIdentity(target);
+        foreach (var recipient in uniqueRecipients)
+            if (!contacts.Remove(recipient.KeyId, out var target) || target.ContactJson != recipient.ContactJson)
+                throw new InvalidDataException("群组投递目标重复或不匹配。");
+        if (contacts.Count != 0) throw new InvalidDataException("群组投递遗漏成员。");
+
+        void CheckSnapshot()
+        {
+            if (_state.Identity != identity || _state.Groups.SingleOrDefault(g => g.GroupId == group.GroupId) != earlier ||
+                !_state.GroupMembers.Where(m => m.GroupId == group.GroupId).SequenceEqual(priorMembers) ||
+                !_state.GroupEvents.Where(e => e.GroupId == group.GroupId).SequenceEqual(history) ||
+                _state.GroupEvents.Any(e => e.EventId == eventId))
+                throw new InvalidDataException("签名或加密期间群组状态已变化。");
+        }
+
+        CheckSnapshot();
         if (uniqueRecipients.Length == 0) return [];
         var counters = await ReserveMessageCountersCoreAsync(uniqueRecipients.Length, cancellationToken)
             .ConfigureAwait(false);
+        CheckSnapshot();
+        var envelopeIds = new HashSet<string>(StringComparer.Ordinal);
         var bytes = Encoding.UTF8.GetBytes(SerializeDartCompatibleJson(payload));
         var children = new List<PreparedGroupBroadcastChild>(uniqueRecipients.Length);
         for (var index = 0; index < uniqueRecipients.Length; index++)
@@ -988,6 +1057,10 @@ public sealed partial class EnvelopeClientEngine
                 GroupControlMime,
                 bytes,
                 counters[index]);
+            if (outbound.SenderKeyId != identity.KeyId || outbound.RecipientKeyId != contact.KeyId ||
+                outbound.MessageCounter != counters[index] || string.IsNullOrWhiteSpace(outbound.EnvelopeId) ||
+                !envelopeIds.Add(outbound.EnvelopeId))
+                throw new InvalidDataException("群组信封和原投递目标不匹配。");
             children.Add(new PreparedGroupBroadcastChild(
                 new OutboundWorkItem(
                     contact,
@@ -999,6 +1072,9 @@ public sealed partial class EnvelopeClientEngine
                 contact.DisplayLabel,
                 counters[index]));
         }
+        CheckSnapshot();
+        if (_state.PendingEnvelopes.Any(item => envelopeIds.Contains(item.EnvelopeId)))
+            throw new InvalidDataException("群组信封编号已被占用。");
         return children;
     }
 
@@ -1735,6 +1811,14 @@ public sealed partial class EnvelopeClientEngine
                 return false;
             }
         });
+    }
+
+    private IReadOnlyList<GroupMemberRecord> CheckedGroupRecipients(
+        GroupRecord group, IEnumerable<GroupMemberRecord> members, string selfKeyId)
+    {
+        var recipients = GroupRules.MessageRecipients(group, members, selfKeyId);
+        foreach (var member in recipients) ValidateMemberContactIdentity(member);
+        return recipients;
     }
 
     private void ValidateMemberContactIdentity(GroupMemberRecord member)

@@ -59,10 +59,10 @@ The current protocol is not an implementation of Signal Protocol, Double Ratchet
 
 - 旧版 v1 mailbox 与节点同步仍为 best-effort，不是基于仲裁的跨节点强一致存储。 / Legacy v1 mailbox and node sync remain best-effort, not quorum-based strongly consistent replication.
 - HA v2 与旧版 v1 分开部署；已完成部分隔离测试与公网进程故障验证，完整双端 UI、网络分区、容量和长期运行验收尚未完成，详见 [验证记录](docs/ha-v1.0.1-verification.md)。 / HA v2 is deployed separately from legacy v1. Selected isolated tests and public-server process-failure checks have passed; full dual-client UI, network-partition, capacity, and endurance acceptance remain open. See the [verification record](docs/ha-v1.0.1-verification.md).
-- Android 与 Windows 客户端采用单 active messaging endpoint 模型；恢复到另一平台是显式迁移，不是多端同步。 / Android and Windows clients use a single-active-messaging-endpoint model; recovery onto another platform is an explicit migration, not multi-device sync.
+- 当前开发分支已接入根账户授权的独立 A/W 设备、文本多端投递和联系人同步；首阶段范围、协议与验证见 [多设备实现记录](docs/multi-device-implementation.md)。该阶段使用新开发数据，不兼容旧客户端或旧本地状态。 / The development branch implements root-authorized independent Android/Windows devices, text fan-out, and contact synchronization. See the [implementation record](docs/multi-device-implementation.md) for scope and validation. This stage uses fresh development state without legacy-client or local-state compatibility.
 - 群消息不是 MLS，也不使用共享群密钥。 / Group messaging is not MLS and does not use shared group keys.
 - 群组离线密封会随成员数放大密文文件，不使用共享群密钥。 / Group offline sealing expands the ciphertext file with recipient count and does not use a shared group key.
-- WebSocket relay、TURN、音视频和多设备同步尚未实现。 / WebSocket relay, TURN, audio/video, and multi-device sync are not implemented.
+- 多设备群聊、文件、已读和历史归档尚未接入；WebSocket relay、TURN 和音视频尚未实现。 / Multi-device groups, files, read state, and history archives are not integrated yet; WebSocket relay, TURN, and audio/video are not implemented.
 
 ## 仓库结构 / Repository Layout
 
@@ -99,8 +99,12 @@ Download the Windows portable ZIP or Android release APK from [GitHub Releases](
 运行 CLI 演示 / Run the CLI demo:
 
 ```powershell
-cargo run -p envelope-cli -- demo --out-dir target/envelope-demo
+cargo run -p envelope-cli -- demo --out-dir "target/envelope-demo-$([guid]::NewGuid().ToString('N'))"
 ```
+
+命令行创建身份、导出联系人和写入信封时要求目标文件不存在，避免覆盖已有私钥。再次运行示例请使用新目录。
+
+CLI identity, contact and envelope outputs require new files. Use a fresh directory for each demo.
 
 运行 Rust 测试 / Run Rust tests:
 
@@ -120,6 +124,10 @@ cargo run -p envelope-server -- --bind 127.0.0.1:19093 --database target/envelop
 .\scripts\build-android-ffi.ps1
 ```
 
+Android 端使用 Flutter 3.50.3 和 JDK 21 验证。构建脚本按 `-FlutterSdkRoot`、`FLUTTER_ROOT`、项目内 `.build\toolchains\flutter`、系统 PATH 的顺序查找 SDK。指定 SDK 时传根目录。默认生成 ARM64 包，单独构建 x86_64 调试包可加 `-TargetPlatform android-x64`。两种包都会检查原生库与架构。
+
+Android builds use Flutter 3.50.3 and JDK 21. The standalone and paired build scripts accept `-FlutterSdkRoot` pointing to the SDK root. They also support `FLUTTER_ROOT` and a project-local `.build\toolchains\flutter` before falling back to PATH. ARM64 is the default. Use `-TargetPlatform android-x64` for a separate x86_64 build.
+
 构建 Android APK / Build Android APK:
 
 ```powershell
@@ -132,11 +140,11 @@ cargo run -p envelope-server -- --bind 127.0.0.1:19093 --database target/envelop
 .\scripts\build-android-apk.ps1 -Mode release
 ```
 
-校验 Android / Windows 共享契约并用同一版本号构建两端发布包 / Verify the shared Android / Windows contracts and build both packages with one version:
+校验 Android / Windows 共享契约并按独立构建次数、同一时间戳构建两端发布包 / Verify the shared Android / Windows contracts and build packages with independent build counts and one timestamp:
 
 ```powershell
 .\scripts\verify-client-parity.ps1
-.\scripts\build-client-pair.ps1 -AppVersion v1.0.1.202609210001 -BuildName 1.0.1
+.\scripts\build-client-pair.ps1
 ```
 
 构建带 ADB bridge 的测试 release APK / Build a test release APK with ADB bridge:
@@ -206,6 +214,7 @@ HA v2 uses the separate `envelope-server-ha` entry point. Before deployment, rea
 - [Android 用户手册 / Android User Manual](docs/android-user-manual.html)
 - [Windows 用户手册 / Windows User Manual](docs/windows-user-manual.html)
 - [Android / Windows 产品验收计划 / Product Acceptance Plan](docs/acceptance-plan.md)
+- [四端自动验收工具 / Four-client acceptance tools](docs/acceptance-lab.md) · [消息性能标准](docs/acceptance-latency.md) · [用例与证据](docs/acceptance-cases.md)
 - [产品验收清单 / Acceptance Checklist](docs/acceptance-checklist.md)
 - [验收执行与签署模板 / Acceptance Run Template](docs/acceptance-run-template.md)
 - [集群验证与验收执行分工 / Cluster Verification and Acceptance Guide](docs/acceptance-execution-guide.md)

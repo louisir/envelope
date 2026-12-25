@@ -1,0 +1,239 @@
+PASS background snapshots preserve a partially typed relay address
+PASS background snapshots preserve relay caret and selection
+PASS cleared relay draft stays empty during refresh
+PASS background snapshots preserve other unsaved settings
+PASS navigation retains the settings draft
+PASS failed save retains the relay draft for correction
+PASS save submits the current draft and settings
+PASS successful save displays the persisted normalized relay address
+PASS clean settings accept authoritative refreshes
+PASS save completion does not overwrite edits made while saving
+PASS a later save commits the newer draft
+PASS failed post-save readback keeps the draft without crashing the command
+PASS explicit same-identity backup restore replaces the old settings draft
+PASS identity changes discard the previous identity's settings draft
+PASS start on conversations
+PASS three primary destinations
+PASS background snapshot never marks read
+PASS draft does not leak into another conversation
+PASS draft restored by conversation
+PASS background refresh preserves draft
+PASS group filter
+PASS unread filter
+PASS search combines with filter
+PASS notification target clears list filters
+PASS active visible conversation marks read
+PASS another page must not consume unread messages
+PASS tray-hidden refresh retains unread
+PASS no startup backlog notification
+PASS notify arrival even when total unread is unchanged
+PASS no duplicate notification on unchanged snapshot
+PASS do not disturb suppresses notification
+PASS quiet arrivals do not replay after expiry
+PASS new arrival after quiet expiry notifies
+PASS Light: right press guards activation before menu opens, attempt 1
+PASS Light: first and subsequent right menus do not invoke open-window action
+PASS Light: menu has actual rounded corners
+PASS Light: tray menu follows theme
+PASS Light: quiet submenu also uses rounded corners
+PASS closing the tray menu releases activation guard
+PASS Light: right press guards activation before menu opens, attempt 2
+PASS Light: first and subsequent right menus do not invoke open-window action
+PASS Light: menu has actual rounded corners
+PASS Light: tray menu follows theme
+PASS closing the tray menu releases activation guard
+PASS Dark: right press guards activation before menu opens, attempt 1
+PASS Dark: first and subsequent right menus do not invoke open-window action
+PASS Dark: menu has actual rounded corners
+PASS Dark: tray menu follows theme
+PASS Dark: quiet submenu also uses rounded corners
+PASS closing the tray menu releases activation guard
+PASS Dark: right press guards activation before menu opens, attempt 2
+PASS Dark: first and subsequent right menus do not invoke open-window action
+PASS Dark: menu has actual rounded corners
+PASS Dark: tray menu follows theme
+PASS closing the tray menu releases activation guard
+PASS native tray menu routes open/settings/lock/quit
+PASS locked tray exposes unlock entry routed through guarded open callback
+PASS unlocked tray restores normal open label
+PASS sidebar Chat: Nav.Settings button opens its page
+PASS sidebar Chat: selecting the previous icon returns from Nav.Settings
+PASS sidebar Chat: selection matches the displayed page
+PASS sidebar Chat: Nav.About button opens its page
+PASS sidebar Chat: selecting the previous icon returns from Nav.About
+PASS sidebar Chat: selection matches the displayed page
+PASS sidebar Chat: Settings.IdentitySection button opens its page
+PASS sidebar Chat: selecting the previous icon returns from Settings.IdentitySection
+PASS sidebar Chat: selection matches the displayed page
+PASS sidebar Contacts: Nav.Settings button opens its page
+PASS sidebar Contacts: selecting the previous icon returns from Nav.Settings
+PASS sidebar Contacts: selection matches the displayed page
+PASS sidebar Contacts: Nav.About button opens its page
+PASS sidebar Contacts: selecting the previous icon returns from Nav.About
+PASS sidebar Contacts: selection matches the displayed page
+PASS sidebar Contacts: Settings.IdentitySection button opens its page
+PASS sidebar Contacts: selecting the previous icon returns from Settings.IdentitySection
+PASS sidebar Contacts: selection matches the displayed page
+PASS sidebar Unseal: Nav.Settings button opens its page
+PASS sidebar Unseal: selecting the previous icon returns from Nav.Settings
+PASS sidebar Unseal: selection matches the displayed page
+PASS sidebar Unseal: Nav.About button opens its page
+PASS sidebar Unseal: selecting the previous icon returns from Nav.About
+PASS sidebar Unseal: selection matches the displayed page
+PASS sidebar Unseal: Settings.IdentitySection button opens its page
+PASS sidebar Unseal: selecting the previous icon returns from Settings.IdentitySection
+PASS sidebar Unseal: selection matches the displayed page
+PASS settings clears primary sidebar selection
+PASS background refresh keeps settings and the sidebar selection consistent
+PASS messages remains reachable after settings refresh
+PASS UTC message converts to local time and retains milliseconds
+PASS already-local message is not shifted twice
+PASS earlier date matches Android month-day label
+PASS earlier year matches Android full-date label
+PASS today is determined after local midnight conversion
+PASS missing timestamp stays empty as on Android
+PASS English locale retains 24-hour millisecond format
+PASS both actual chat timestamp templates are rendered
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-21 14:32:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-21 14:28:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-21 13:50:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-20 14:32:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-20 14:32:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:26:00.978, allocated 77, needed 77
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:28:00.978, allocated 77, needed 77
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:30:00.978, allocated 77, needed 77
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:32:00.978, allocated 77, needed 77
+PASS bound list refresh retains selected conversation and draft
+PASS close hides window without destroying process UI
+PASS hidden window does not mark messages read
+PASS same window can be restored
+PASS UTC message converts to local time and retains milliseconds
+PASS already-local message is not shifted twice
+PASS earlier date matches Android month-day label
+PASS earlier year matches Android full-date label
+PASS today is determined after local midnight conversion
+PASS missing timestamp stays empty as on Android
+PASS English locale retains 24-hour millisecond format
+PASS both actual chat timestamp templates are rendered
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-21 14:32:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-21 14:28:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-21 13:50:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-20 14:32:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: ConversationTime, 09-20 14:32:00.978, allocated 78, needed 78
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:26:00.978, allocated 77, needed 77
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:28:00.978, allocated 77, needed 77
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:30:00.978, allocated 77, needed 77
+PASS actual XAML uses local millisecond label
+PASS millisecond timestamp fits without clipping: MessageTime, 09-21 14:32:00.978, allocated 77, needed 77
+PASS composer fits minimum window size
+PASS composer toolbar button and its hover border fit entirely above the input with spacing
+PASS composer toolbar button and its hover border fit entirely above the input with spacing
+PASS composer toolbar button and its hover border fit entirely above the input with spacing
+PASS composer toolbar button and its hover border fit entirely above the input with spacing
+PASS dark theme message contrast
+PASS verify all four settings dropdowns
+PASS Dark dropdown 0: opened popup uses theme surface
+PASS Dark dropdown 0 item 0: readable normal text
+PASS Dark dropdown 0 item 1: readable normal text
+PASS Dark dropdown 0 item 2: readable normal text
+PASS Dark dropdown 0 item 3: readable selected text
+PASS Dark dropdown 0 item 4: readable normal text
+PASS Dark dropdown 1: opened popup uses theme surface
+PASS Dark dropdown 1 item 0: readable normal text
+PASS Dark dropdown 1 item 1: readable selected text
+PASS Dark dropdown 1 item 2: readable normal text
+PASS Dark dropdown 1 item 3: readable normal text
+PASS Dark dropdown 2: opened popup uses theme surface
+PASS Dark dropdown 2 item 0: readable selected text
+PASS Dark dropdown 2 item 1: readable normal text
+PASS Dark dropdown 3: opened popup uses theme surface
+PASS Dark dropdown 3 item 0: readable normal text
+PASS Dark dropdown 3 item 1: readable selected text
+PASS Dark dropdown 3 item 2: readable normal text
+PASS open dropdown reacts to theme changes
+PASS Light dropdown 0: opened popup uses theme surface
+PASS Light dropdown 0 item 0: readable normal text
+PASS Light dropdown 0 item 1: readable normal text
+PASS Light dropdown 0 item 2: readable normal text
+PASS Light dropdown 0 item 3: readable selected text
+PASS Light dropdown 0 item 4: readable normal text
+PASS Light dropdown 1: opened popup uses theme surface
+PASS Light dropdown 1 item 0: readable normal text
+PASS Light dropdown 1 item 1: readable selected text
+PASS Light dropdown 1 item 2: readable normal text
+PASS Light dropdown 1 item 3: readable normal text
+PASS Light dropdown 2: opened popup uses theme surface
+PASS Light dropdown 2 item 0: readable selected text
+PASS Light dropdown 2 item 1: readable normal text
+PASS Light dropdown 3: opened popup uses theme surface
+PASS Light dropdown 3 item 0: readable normal text
+PASS Light dropdown 3 item 1: readable selected text
+PASS Light dropdown 3 item 2: readable normal text
+Input geometry: caret=15,10.5,0,17; hint=15,10.5; host margin=0,0,0,0; host padding=12,8,12,8
+PASS empty relay input caret aligns with placeholder start
+PASS empty relay input caret and placeholder share vertical alignment
+PASS focusing relay input does not shift content
+PASS typing starts at the same origin as the empty caret
+Input geometry: caret=15,10.5,0,17; hint=15,10.5; host margin=0,0,0,0; host padding=12,8,12,8
+PASS cleared relay input caret aligns with placeholder start
+PASS cleared relay input caret and placeholder share vertical alignment
+Input geometry: caret=15,10.5,0,17; hint=15,10.5; host margin=0,0,0,0; host padding=12,8,12,8
+PASS light relay input caret aligns with placeholder start
+PASS light relay input caret and placeholder share vertical alignment
+Input geometry: caret=41,11.5,0,17; hint=41,11.5; host margin=0,0,0,0; host padding=38,8,12,8
+PASS search input with icon padding caret aligns with placeholder start
+PASS search input with icon padding caret and placeholder share vertical alignment
+Input geometry: caret=15,9,0,17; hint=15,9; host margin=0,0,0,0; host padding=12,8,12,8
+PASS top-aligned multiline composer caret aligns with placeholder start
+PASS top-aligned multiline composer caret and placeholder share vertical alignment
+PASS Light: slim scrollbar with usable thumb (width=10, thumb height=378.75816122584945)
+PASS Light: no arrow buttons
+PASS Light: scrollbar follows current palette
+PASS Light: track page-down scrolls content
+PASS Light: thumb dragging scrolls content
+PASS Light: bottom of settings remains reachable
+PASS Dark: slim scrollbar with usable thumb (width=10, thumb height=378.75816122584945)
+PASS Dark: no arrow buttons
+PASS Dark: scrollbar follows current palette
+PASS Dark: track page-down scrolls content
+PASS Dark: thumb dragging scrolls content
+PASS Dark: bottom of settings remains reachable
+PASS maximized content fits monitor work area: 0,0 to 1920,1032, work area {X=0,Y=0,Width=1920,Height=1032}
+PASS maximized workspace retains visible bottom spacing
+PASS restoring clears maximized frame compensation
+PASS all pages load without WPF binding errors: 
+PASS explicit exit closes window
+PASS wrong app code keeps dialog locked
+PASS Light: program code unlocks without Windows credential APIs: 
+PASS wrong app code keeps dialog locked
+PASS Dark: program code unlocks without Windows credential APIs: 
+PASS mismatched new codes are rejected
+PASS change-code dialog saves new code
+PASS canceling code prompt cannot unlock
+PASS hidden-window activation does not consume resume state or reveal window
+PASS right tray activation does not enter main-window resume/unlock path
+PASS normal visible-window activation still enters existing resume path
+PASS real App lock hides main window and persists lock state
+PASS real tray-open path reports unlock/cancel correctly
+PASS real tray-open path reveals content only after app code verification
+PASS real tray-open path reports unlock/cancel correctly
+PASS real tray-open path reveals content only after app code verification
+PASS application tray activation regression: 
+UI verification: 225 passed

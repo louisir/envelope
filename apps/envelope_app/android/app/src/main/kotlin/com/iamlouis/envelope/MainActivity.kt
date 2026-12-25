@@ -7,6 +7,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -25,10 +26,14 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import android.util.Size
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -52,6 +57,8 @@ class MainActivity : FlutterFragmentActivity() {
     private val legacyEnvelopeMimeType = "application/envelope"
     private val prefsName = "envelope_secure_store"
     private val identityKey = "identity_v1"
+    private val multiDeviceStateKey = "multi_device_state_v1"
+    private val accountRecoveryKey = "account_recovery_v1"
     private val chatStoreKey = "chat_store_v1"
     private val localLockEnabledKey = "local_lock_enabled_v1"
     private val syncServiceUrlKey = "sync_service_url_v1"
@@ -61,10 +68,18 @@ class MainActivity : FlutterFragmentActivity() {
     private val primaryKeyAlias = "envelope_android_store_master_key_v1"
     private val fallbackKeyAlias = "envelope_android_store_master_key_aes128_v1"
     private val cbcFallbackKeyAlias = "envelope_android_store_master_key_cbc128_v1"
-    private val offlineEnvelopePickRequestCode = 6118
-    private val fileForSealingPickRequestCode = 6119
-    private val folderTreeAccessRequestCode = 6120
-    private val localBackupPickRequestCode = 6121
+    private val offlineEnvelopePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        handleOfflineEnvelopePickResult(it.resultCode, it.data)
+    }
+    private val fileForSealingPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        handleFileForSealingPickResult(it.resultCode, it.data)
+    }
+    private val folderTreePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        handleFolderTreeAccessResult(it.resultCode, it.data)
+    }
+    private val localBackupPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        handleLocalBackupPickResult(it.resultCode, it.data)
+    }
     private var adbBridgeChannel: MethodChannel? = null
     private var externalOpenChannel: MethodChannel? = null
     private var pendingExternalOpen: Map<String, Any?>? = null
@@ -78,6 +93,26 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        if (BuildConfig.ENVELOPE_PRIVATE_LAB && isDebuggable() &&
+            packageName in setOf(
+                "com.iamlouis.envelope.lab",
+                "com.iamlouis.envelope.lab2",
+                "com.iamlouis.envelope.lab3",
+                "com.iamlouis.envelope.lab4",
+                "com.iamlouis.envelope.lab5",
+                "com.iamlouis.envelope.lab6",
+                "com.iamlouis.envelope.lab7",
+                "com.iamlouis.envelope.lab8",
+                "com.iamlouis.envelope.lab9"
+            )) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            }
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
@@ -85,6 +120,29 @@ class MainActivity : FlutterFragmentActivity() {
                     when (call.method) {
                         "hasIdentity" -> result.success(hasIdentity())
                         "readIdentity" -> result.success(readIdentityRecord())
+                        "readIdentitySnapshot" -> result.success(
+                            readIdentitySnapshot(
+                                BuildConfig.ENVELOPE_PRIVATE_LAB && isDebuggable() &&
+                                    call.argument<Boolean>("measure") == true,
+                            ),
+                        )
+                        "readAccountRecovery" -> result.success(readEncryptedString(accountRecoveryKey))
+                        "writeAccountRecovery" -> {
+                            val journalJson = call.argument<String>("journalJson") ?: error("journalJson is required")
+                            writeEncryptedString(accountRecoveryKey, journalJson)
+                            result.success(null)
+                        }
+                        "clearAccountRecovery" -> {
+                            clearEncryptedString(accountRecoveryKey)
+                            result.success(null)
+                        }
+                        "readMultiDeviceState" -> result.success(readEncryptedString(multiDeviceStateKey))
+                        "writeMultiDeviceState" -> {
+                            val stateJson = call.argument<String>("stateJson")
+                                ?: error("stateJson is required")
+                            writeEncryptedString(multiDeviceStateKey, stateJson)
+                            result.success(null)
+                        }
                         "writeIdentity" -> {
                             val identityJson = call.argument<String>("identityJson")
                                 ?: error("identityJson is required")
@@ -92,7 +150,7 @@ class MainActivity : FlutterFragmentActivity() {
                             result.success(identityRecord(identityJson))
                         }
                         "clearIdentity" -> {
-                            clearIdentity()
+                            clearIdentity(call.argument<Boolean>("preserveRecovery") == true)
                             result.success(null)
                         }
                         "readChatStore" -> result.success(readEncryptedString(chatStoreKey))
@@ -233,6 +291,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun handleExternalOpenIntent(intent: Intent?, notifyFlutter: Boolean) {
+        if (BuildConfig.ENVELOPE_PRIVATE_LAB) return
         val payload = externalOpenPayload(intent) ?: return
         pendingExternalOpen = payload
         if (notifyFlutter) {
@@ -289,27 +348,6 @@ class MainActivity : FlutterFragmentActivity() {
         )
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == offlineEnvelopePickRequestCode) {
-            handleOfflineEnvelopePickResult(resultCode, data)
-            return
-        }
-        if (requestCode == fileForSealingPickRequestCode) {
-            handleFileForSealingPickResult(resultCode, data)
-            return
-        }
-        if (requestCode == localBackupPickRequestCode) {
-            handleLocalBackupPickResult(resultCode, data)
-            return
-        }
-        if (requestCode == folderTreeAccessRequestCode) {
-            handleFolderTreeAccessResult(resultCode, data)
-            return
-        }
-        super.onActivityResult(requestCode, resultCode, data)
-    }
-
     override fun onDestroy() {
         pendingOfflineEnvelopePickResult?.success(null)
         pendingOfflineEnvelopePickResult = null
@@ -329,6 +367,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun handleAdbIntent(intent: Intent?) {
+        if (BuildConfig.ENVELOPE_PRIVATE_LAB) return
         if (!isDebuggable() && !BuildConfig.ENVELOPE_ADB_BRIDGE) {
             return
         }
@@ -420,12 +459,47 @@ class MainActivity : FlutterFragmentActivity() {
         return identityRecord(identityJson)
     }
 
+    private fun readIdentitySnapshot(measure: Boolean): Map<String, Any?> {
+        val start = if (measure) System.nanoTime() else 0L
+        var identityDone = 0L
+        var lookupNanos = 0L
+        val (identity, state) = readIdentityPair(
+            loadKey = { spec ->
+                val before = if (measure) System.nanoTime() else 0L
+                val key = readStoreKey(spec)
+                if (measure) lookupNanos += System.nanoTime() - before
+                key
+            },
+            readIdentity = { resolve ->
+                val record = readEncryptedString(identityKey, resolve)?.let(::identityRecord)
+                if (measure) identityDone = System.nanoTime()
+                record
+            },
+            readState = { resolve -> readEncryptedString(multiDeviceStateKey, resolve) },
+        )
+        val completed = if (measure) System.nanoTime() else 0L
+        return buildMap {
+            put("identity", identity)
+            put("multiDeviceState", state)
+            if (measure) {
+                put("identity_slot_us", (identityDone - start) / 1000)
+                put("identity_state_slot_us", (completed - identityDone) / 1000)
+                put("identity_key_lookup_us", lookupNanos / 1000)
+            }
+        }
+    }
+
     private fun writeIdentity(identityJson: String) {
         writeEncryptedString(identityKey, identityJson)
     }
 
-    private fun clearIdentity() {
-        clearEncryptedString(identityKey)
+    private fun clearIdentity(preserveRecovery: Boolean) {
+        // A partial clear can reinstall the deleted device on the next startup.
+        commitSecureChange {
+            remove(identityKey)
+            remove(multiDeviceStateKey)
+            if (!preserveRecovery) remove(accountRecoveryKey)
+        }
     }
 
     private fun readAutoBackupSettings(): Map<String, Any?> =
@@ -451,21 +525,32 @@ class MainActivity : FlutterFragmentActivity() {
         )
     }
 
-    private fun readEncryptedString(key: String): String? {
+    private fun readEncryptedString(
+        key: String,
+        resolve: StoreReadKey = ::readStoreKey,
+    ): String? {
         val payload = securePrefs().getString(key, null) ?: return null
-        return decrypt(payload)
+        return decrypt(payload, resolve)
     }
 
     private fun writeEncryptedString(key: String, plainText: String) {
         val record = encrypt(plainText)
-        securePrefs()
-            .edit()
-            .putString(key, record)
-            .apply()
+        commitSecureChange { putString(key, record) }
     }
 
     private fun clearEncryptedString(key: String) {
-        securePrefs().edit().remove(key).apply()
+        commitSecureChange { remove(key) }
+    }
+
+    private inline fun commitSecureChange(
+        openEditor: () -> SharedPreferences.Editor = securePrefs()::edit,
+        change: SharedPreferences.Editor.() -> Unit,
+    ) {
+        // The KTX edit block returns Unit. Keep the disk write result so that
+        // callers never proceed with a device key that was not persisted.
+        val editor = openEditor()
+        editor.change()
+        check(editor.commit()) { "Encrypted state could not be persisted" }
     }
 
     private fun encrypt(plainText: String): String {
@@ -539,7 +624,10 @@ class MainActivity : FlutterFragmentActivity() {
             .toString()
     }
 
-    private fun decrypt(payload: String): String {
+    private fun readStoreKey(spec: StoreReadSpec): SecretKey =
+        getOrCreateStoreKey(spec.alias, spec.keySize, spec.blockMode, spec.padding)
+
+    private fun decrypt(payload: String, resolve: StoreReadKey): String {
         val record = JSONObject(payload)
         val version = record.optInt("version")
         if (version != 1) {
@@ -551,27 +639,20 @@ class MainActivity : FlutterFragmentActivity() {
         val alg = record.optString("alg", "AES-256-GCM")
         val alias = record.optString("key_alias", primaryKeyAlias)
         val keySize = if (alias == fallbackKeyAlias || alias == cbcFallbackKeyAlias) 128 else 256
-        val cipher = if (alg == "AES-128-CBC-PKCS7") {
+        val cbc = alg == "AES-128-CBC-PKCS7"
+        val cipher = if (cbc) {
             Cipher.getInstance("AES/CBC/PKCS7Padding")
         } else {
             Cipher.getInstance("AES/GCM/NoPadding")
         }
-        val key = if (alg == "AES-128-CBC-PKCS7") {
-            getOrCreateStoreKey(
-                alias,
-                keySize,
-                KeyProperties.BLOCK_MODE_CBC,
-                KeyProperties.ENCRYPTION_PADDING_PKCS7,
-            )
-        } else {
-            getOrCreateStoreKey(
-                alias,
-                keySize,
-                KeyProperties.BLOCK_MODE_GCM,
-                KeyProperties.ENCRYPTION_PADDING_NONE,
-            )
-        }
-        if (alg == "AES-128-CBC-PKCS7") {
+        val key = resolve(
+            StoreReadSpec(
+                alias, alg, keySize,
+                if (cbc) KeyProperties.BLOCK_MODE_CBC else KeyProperties.BLOCK_MODE_GCM,
+                if (cbc) KeyProperties.ENCRYPTION_PADDING_PKCS7 else KeyProperties.ENCRYPTION_PADDING_NONE,
+            ),
+        )
+        if (cbc) {
             cipher.init(Cipher.DECRYPT_MODE, key, IvParameterSpec(iv))
         } else {
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
@@ -665,8 +746,14 @@ class MainActivity : FlutterFragmentActivity() {
             },
         )
 
+        val info = promptBuilder.build()
         pendingLocalAuthResult = result
-        prompt.authenticate(promptBuilder.build())
+        try {
+            prompt.authenticate(info)
+        } catch (error: RuntimeException) {
+            pendingLocalAuthResult = null
+            throw error
+        }
     }
 
     private fun finishLocalAuthentication(success: Boolean) {
@@ -757,9 +844,6 @@ class MainActivity : FlutterFragmentActivity() {
         if (tryOpenDocumentFolder(folder, savedFileUri)) {
             return openFolderResult("openedDirectly", "documentsView", folder)
         }
-        if (tryOpenFileFolder(folder, savedFileUri)) {
-            return openFolderResult("openedDirectly", "resourceFolder", folder)
-        }
         return null
     }
 
@@ -795,16 +879,18 @@ class MainActivity : FlutterFragmentActivity() {
             return true
         }
         val treeIntent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-            .putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             .addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             .addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            treeIntent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
+        }
         return try {
             pendingFolderTreeAccessResult = result
             pendingFolderTreeAccessFolder = folder
             pendingFolderTreeAccessSavedFileUri = savedFileUri
-            startActivityForResult(treeIntent, folderTreeAccessRequestCode)
+            folderTreePicker.launch(treeIntent)
             true
         } catch (error: Throwable) {
             pendingFolderTreeAccessResult = null
@@ -919,18 +1005,6 @@ class MainActivity : FlutterFragmentActivity() {
         return tryStartActivity(intent)
     }
 
-    private fun tryOpenFileFolder(folder: File, savedFileUri: Uri? = null): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            return false
-        }
-        val uri = Uri.fromFile(folder)
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "resource/folder")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            .also { addSavedFileReadGrant(it, savedFileUri) }
-        return tryStartActivity(intent)
-    }
-
     private fun addSavedFileReadGrant(intent: Intent, savedFileUri: Uri?) {
         if (savedFileUri == null || savedFileUri.scheme != "content") {
             return
@@ -958,7 +1032,7 @@ class MainActivity : FlutterFragmentActivity() {
     private fun openExternalUrl(arguments: Any?, result: MethodChannel.Result) {
         val args = arguments as? Map<*, *> ?: error("arguments are required")
         val rawUrl = args["url"] as? String ?: error("url is required")
-        val uri = Uri.parse(rawUrl.trim())
+        val uri = rawUrl.trim().toUri()
         val scheme = uri.scheme?.lowercase()
         if (scheme != "http" && scheme != "https") {
             error("only http and https URLs are supported")
@@ -976,7 +1050,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
         pendingOfflineEnvelopePickResult = result
         val started = launchFilePicker(
-            requestCode = offlineEnvelopePickRequestCode,
+            launcher = offlineEnvelopePicker,
             result = result,
             mimeTypes = arrayOf(
                 envelopeMimeType,
@@ -998,7 +1072,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
         pendingLocalBackupPickResult = result
         val started = launchFilePicker(
-            requestCode = localBackupPickRequestCode,
+            launcher = localBackupPicker,
             result = result,
             mimeTypes = arrayOf(
                 "application/vnd.envelope.local-backup+json",
@@ -1021,7 +1095,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
         pendingFileForSealingPickResult = result
         val started = launchFilePicker(
-            requestCode = fileForSealingPickRequestCode,
+            launcher = fileForSealingPicker,
             result = result,
             mimeTypes = null,
             unavailableMessage = "未找到可用的系统文件选择器。请启用/安装文件管理器后重试。",
@@ -1032,7 +1106,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun launchFilePicker(
-        requestCode: Int,
+        launcher: ActivityResultLauncher<Intent>,
         result: MethodChannel.Result,
         mimeTypes: Array<String>?,
         unavailableMessage: String,
@@ -1040,7 +1114,7 @@ class MainActivity : FlutterFragmentActivity() {
         var lastError: Throwable? = null
         for (intent in filePickerIntents(mimeTypes)) {
             try {
-                startActivityForResult(intent, requestCode)
+                launcher.launch(intent)
                 return true
             } catch (error: Throwable) {
                 lastError = error
@@ -1159,7 +1233,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun readPickedFileChunk(arguments: Any?, result: MethodChannel.Result) {
         val args = arguments as? Map<*, *> ?: error("readPickedFileChunk arguments are required")
-        val uri = Uri.parse(args["uri"]?.toString() ?: error("uri is required"))
+        val uri = (args["uri"]?.toString() ?: error("uri is required")).toUri()
         val offset = (args["offset"] as? Number)?.toLong() ?: error("offset is required")
         val length = (args["length"] as? Number)?.toInt() ?: error("length is required")
         if (offset < 0) {
@@ -1360,7 +1434,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun appendSavedFileBytes(arguments: Any?, result: MethodChannel.Result) {
         val args = arguments as? Map<*, *> ?: error("appendSavedFileBytes arguments are required")
-        val uri = Uri.parse(args["uri"]?.toString() ?: error("uri is required"))
+        val uri = (args["uri"]?.toString() ?: error("uri is required")).toUri()
         val bytes = args["bytes"] as? ByteArray ?: error("bytes are required")
         try {
             when (uri.scheme) {
@@ -1386,7 +1460,7 @@ class MainActivity : FlutterFragmentActivity() {
     private fun finishSavedFile(arguments: Any?, result: MethodChannel.Result) {
         val args = arguments as? Map<*, *> ?: error("finishSavedFile arguments are required")
         val uriText = args["uri"]?.toString() ?: error("uri is required")
-        val uri = Uri.parse(uriText)
+        val uri = uriText.toUri()
         val name = args["name"]?.toString() ?: "file"
         val mime = args["mime"]?.toString() ?: "application/octet-stream"
         val displayPath = args["displayPath"]?.toString() ?: ""
@@ -1752,12 +1826,12 @@ class MainActivity : FlutterFragmentActivity() {
     private fun resolveSavedFileUri(rawUri: String?, rawPath: String?): Uri? {
         val uriText = rawUri?.trim()?.takeIf { it.isNotEmpty() }
         if (uriText != null && (uriText.startsWith("content://") || uriText.startsWith("file://"))) {
-            return Uri.parse(uriText)
+            return uriText.toUri()
         }
 
         val path = rawPath?.trim()?.takeIf { it.isNotEmpty() } ?: uriText ?: return null
         if (path.startsWith("content://") || path.startsWith("file://")) {
-            return Uri.parse(path)
+            return path.toUri()
         }
 
         resolveDownloadDisplayPath(path)?.let { return it }
@@ -1778,11 +1852,11 @@ class MainActivity : FlutterFragmentActivity() {
 
         val uriText = rawUri?.trim()?.takeIf { it.isNotEmpty() } ?: path ?: return null
         if (uriText.startsWith("file://")) {
-            val file = File(Uri.parse(uriText).path ?: return null)
+            val file = File(uriText.toUri().path ?: return null)
             return if (file.isDirectory) file else file.parentFile
         }
         if (uriText.startsWith("content://")) {
-            val uri = Uri.parse(uriText)
+            val uri = uriText.toUri()
             return resolveExternalStorageDocumentFolder(uri) ?: resolveMediaStoreFolder(uri)
         }
         return null
@@ -2054,7 +2128,7 @@ class MainActivity : FlutterFragmentActivity() {
             return
         }
         try {
-            contentResolver.takePersistableUriPermission(uri, readFlags)
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: Throwable) {
             // Some providers grant temporary read access only. The immediate send path can still use it.
         }
@@ -2062,22 +2136,26 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun persistTreePermission(data: Intent?, uri: Uri) {
         val flags = data?.flags ?: return
-        val persistableFlags = flags and (
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        )
-        if (persistableFlags == 0) {
-            return
-        }
+        val canRead = flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0
+        val canWrite = flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0
         try {
-            contentResolver.takePersistableUriPermission(uri, persistableFlags)
+            when {
+                canRead && canWrite -> contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+                canRead -> contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                canWrite -> contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            }
         } catch (error: Throwable) {
-            val readFlags = persistableFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION
-            if (readFlags != 0) {
+            if (canRead && canWrite) {
                 try {
-                    contentResolver.takePersistableUriPermission(uri, readFlags)
+                    contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 } catch (_: Throwable) {
                     Log.w("EnvelopeSecureStore", "Persist folder tree permission failed: $uri", error)
                 }
+            } else {
+                Log.w("EnvelopeSecureStore", "Persist folder tree permission failed: $uri", error)
             }
         }
     }

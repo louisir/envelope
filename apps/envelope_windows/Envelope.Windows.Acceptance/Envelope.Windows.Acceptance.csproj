@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefineConstants Condition="'$(VerifyOffscreen)' == 'true'">$(DefineConstants);VERIFY_OFFSCREEN</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Envelope.Windows/Envelope.Windows.csproj" />
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
+  </ItemGroup>
+  <!-- The test client owns its isolated trust input and never loads the
+       bundled product bootstrap. Do not distribute the product entry point. -->
+  <Target Name="RemoveProductEntrypoint" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.RelativePath)' == 'envelope-ha.json' or '%(ResolvedFileToPublish.RelativePath)' == 'Envelope.Windows.exe'" />
+    </ItemGroup>
+  </Target>
+</Project>

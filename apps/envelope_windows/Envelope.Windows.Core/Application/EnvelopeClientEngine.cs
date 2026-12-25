@@ -21,8 +21,17 @@ public sealed record MailboxSyncResult(
     int Duplicates,
     int Acknowledged,
     int DeliveredUpdated,
-    int Quarantined = 0);
-public sealed record EnvelopeImportResult(ChatMessageRecord Message, bool Duplicate);
+    int Quarantined = 0)
+{
+    public bool YieldedForSend { get; init; }
+}
+public sealed record EnvelopeImportResult(ChatMessageRecord Message, bool Duplicate)
+{
+    internal ReadSyncObservation? ReadObservation { get; init; }
+}
+
+internal sealed record ReadSyncObservation(string type, string envelope_id, string logical_message_id,
+    int read_count, string read_set_sha256);
 
 public sealed partial class EnvelopeClientEngine : IAsyncDisposable
 {
@@ -32,7 +41,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         string EnvelopeBase64,
         string LogicalMessageId,
         int ChildIndex,
-        int ChildCount);
+        int ChildCount,
+        string? RecipientAccountKeyId = null, EnvelopeDevicePair? DevicePair = null);
 
     private sealed class EnvelopeCiphertextRejectedException(
         string message,
@@ -67,11 +77,16 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
     private readonly EnvelopeP2pTransport _p2p;
     private readonly EnvelopeP2pCooldownTracker _p2pCooldown = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private int _queuedTextSends;
+    private bool TextSendQueued => Volatile.Read(ref _queuedTextSends) > 0;
     private WindowsClientState _state = new();
     private bool _initialized;
     private bool _disposed;
     private readonly HaDeploymentTrust? _haTrust;
+    private readonly HttpClient? _haTransport;
     private EnvelopeHaServerClient? _haServer;
+    internal Action<string, int, int>? TimingForVerification { get; init; }
+    private void Timing(string stage) => TimingForVerification?.Invoke(stage, 0, 0);
 
     public EnvelopeClientEngine(
         IEnvelopeNativeClient native,
@@ -79,16 +94,28 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         EnvelopePaths paths,
         DiagnosticLogService diagnostics,
         EnvelopeP2pTransport? p2p = null)
+        : this(native, stateStore, paths, diagnostics, p2p, HaDeploymentTrust.LoadBundled(), null)
+    {
+    }
+
+    internal EnvelopeClientEngine(IEnvelopeNativeClient native, IClientStateStore stateStore,
+        EnvelopePaths paths, DiagnosticLogService diagnostics, EnvelopeP2pTransport? p2p,
+        HaDeploymentTrust? trust, HttpClient? transport)
     {
         _native = native;
         _stateStore = stateStore;
         _paths = paths;
         _diagnostics = diagnostics;
         _p2p = p2p ?? new EnvelopeP2pTransport();
-        _haTrust = HaDeploymentTrust.LoadBundled();
+        _haTrust = trust;
+        _haTransport = transport;
     }
 
     public event EventHandler? StateChanged;
+    // Runs under _gate after durable import. Subscribers may only project
+    // current state synchronously and post the result to their UI thread.
+    public event EventHandler? InboxCommitted;
+    private long? _lastInboxNoticeMs;
 
     public WindowsClientState State => _state;
     public bool IsInitialized => _initialized;
@@ -120,7 +147,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
             _gate.Release();
         }
 
-        if (_state.Identity is not null)
+        if (_state.Identity is not null && !HasMultiDeviceAccount)
         {
             await EnsureP2pListeningAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -139,7 +166,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
     {
         var phrase = _native.GenerateRecoveryPhrase();
         var summary = _native.RecoverIdentity(NormalizeDisplayName(displayName), phrase);
-        await ReplaceIdentityAsync(summary, cancellationToken).ConfigureAwait(false);
+        await ReplaceIdentityAsync(summary, false, cancellationToken).ConfigureAwait(false);
         return new IdentityCreationResult(summary, phrase);
     }
 
@@ -150,21 +177,33 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var phrase = RecoveryPhrase.Parse(recoveryPhrase);
+        EnsureMultiDeviceFeatureAvailable("恢复词迁移；添加设备请使用绑定请求");
         var summary = _native.RecoverIdentity(NormalizeDisplayName(displayName), phrase);
-        if (_state.Identity is not null && !replaceExisting)
-        {
-            throw new InvalidOperationException("当前已有身份；恢复将替换联系人、消息、群组和缓存，必须明确确认。");
-        }
-        await ReplaceIdentityAsync(summary, cancellationToken).ConfigureAwait(false);
+        await ReplaceIdentityAsync(summary, replaceExisting, cancellationToken).ConfigureAwait(false);
         return summary;
     }
 
-    private async Task ReplaceIdentityAsync(IdentitySummary summary, CancellationToken cancellationToken)
+    private void ResetLegacyIdentitySessionCore(bool sameIdentity)
+    {
+        _state.PendingDeviceLink = null;
+        _state.PendingAccountRecovery = null;
+        if (sameIdentity) return;
+        _state.RecipientResultOutbox.Clear();
+        _state.HaMailboxCursor = null;
+        _state.HaDeliveryPollCursor = null;
+        _haRegisteredRouteTicket = null;
+        _haRegisteredRouteRenewAfterUnixMs = 0;
+    }
+
+    private async Task ReplaceIdentityAsync(IdentitySummary summary, bool replaceExisting, CancellationToken cancellationToken)
     {
         EnsureInitialized();
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("恢复词迁移；添加设备请使用绑定请求");
+            if (_state.Identity is not null && !replaceExisting)
+                throw new InvalidOperationException("当前已有身份；恢复将替换联系人、消息、群组和缓存，必须明确确认。");
             var previousState = CloneClientStateCore(_state);
             ManagedPlaintextQuarantine? quarantine = null;
             try
@@ -202,7 +241,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 _state.GroupEvents.Clear();
                 _state.PendingEnvelopes.Clear();
                 _state.PendingEnvelopes.AddRange(preservedPending);
-                if (!sameIdentity) { _state.RecipientResultOutbox.Clear(); _state.HaMailboxCursor = null; }
+                ResetLegacyIdentitySessionCore(sameIdentity);
                 _state.SealedEnvelopes.Clear();
                 _state.ReceivedCounters.Clear();
                 _state.ReceivedCounters.AddRange(preservedReceivedCounters);
@@ -252,6 +291,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
 
     public string ExportOwnContactJson()
     {
+        if (_state.MultiDeviceAccount is { } account) return account.AccountContactJson;
         var identity = RequireIdentity();
         return _native.ContactFromIdentity(identity.IdentityJson);
     }
@@ -262,22 +302,9 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         EnsureInitialized();
-        ContactSummary summary;
-        string? deviceId = null;
-        string? p2pTicket = null;
-        try
-        {
-            summary = _native.ParseContact(contactOrIntroJson);
-        }
-        catch (EnvelopeNativeException)
-        {
-            var bundle = _native.VerifyIntroBundle(contactOrIntroJson);
-            summary = _native.ParseContact(bundle.ContactJson);
-            deviceId = bundle.DeviceId;
-            p2pTicket = bundle.P2pTicket;
-        }
+        var (summary, deviceId, p2pTicket) = ParseContactOrIntro(contactOrIntroJson);
 
-        if (summary.KeyId == RequireIdentity().KeyId)
+        if (summary.KeyId == (_state.MultiDeviceAccount?.AccountKeyId ?? RequireIdentity().KeyId))
         {
             throw new InvalidOperationException("不能把本机身份添加为联系人。");
         }
@@ -293,9 +320,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            _state.Contacts.RemoveAll(item => item.KeyId == contact.KeyId);
-            _state.Contacts.Add(contact);
-            await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
+            await SaveContactChangeCoreAsync(contact, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -314,9 +339,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         try
         {
             var contact = _state.RequireContact(keyId);
-            _state.Contacts.Remove(contact);
-            _state.Contacts.Add(contact with { Remark = string.IsNullOrWhiteSpace(remark) ? null : remark.Trim() });
-            await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
+            await SaveContactChangeCoreAsync(contact with { Remark = string.IsNullOrWhiteSpace(remark) ? null : remark.Trim() },
+                cancellationToken).ConfigureAwait(false);
         }
         finally { _gate.Release(); }
         RaiseStateChanged();
@@ -327,6 +351,13 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (_state.MultiDeviceAccount is not null)
+            {
+                await SaveContactChangeCoreAsync(_state.RequireContact(keyId), cancellationToken, delete: true)
+                    .ConfigureAwait(false);
+                RaiseStateChanged();
+                return;
+            }
             var identity = RequireIdentity();
             var contact = _state.RequireContact(keyId);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -362,10 +393,24 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(text)) throw new ArgumentException("消息不能为空。", nameof(text));
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Timing("send_wait");
+        Interlocked.Increment(ref _queuedTextSends);
+        try { await _gate.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        finally { Interlocked.Decrement(ref _queuedTextSends); }
         ChatMessageRecord message;
         try
         {
+            Timing("send_gate");
+            // A completed gate wait leaves us on the WPF dispatcher. Move
+            // synchronous native signing and storage setup to the thread pool.
+            if (SynchronizationContext.Current is not null)
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            if (_state.MultiDeviceAccount is not null)
+            {
+                message = await SendMultiDeviceTextCoreAsync(recipientKeyId, text, cancellationToken).ConfigureAwait(false);
+                RaiseStateChanged();
+                return message;
+            }
             var identity = RequireIdentity();
             var contact = _state.RequireContact(recipientKeyId);
             var messageCounter = await ReserveMessageCounterCoreAsync(cancellationToken).ConfigureAwait(false);
@@ -412,21 +457,30 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
             _state.Messages.Add(message);
             await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
         }
-        finally { _gate.Release(); }
+        finally { _gate.Release(); Timing("send_released"); }
         RaiseStateChanged();
         return message;
     }
 
-    public async Task<MailboxSyncResult> SynchronizeAsync(CancellationToken cancellationToken = default)
+    public Task<MailboxSyncResult> SynchronizeAsync(CancellationToken cancellationToken = default) =>
+        SynchronizeCoreAsync(false, cancellationToken);
+
+    public Task<MailboxSyncResult> SynchronizeAutomaticallyAsync(CancellationToken cancellationToken = default) =>
+        SynchronizeCoreAsync(true, cancellationToken);
+
+    private async Task<MailboxSyncResult> SynchronizeCoreAsync(bool allowSendYield, CancellationToken cancellationToken)
     {
-        await EnsureP2pListeningAsync(cancellationToken).ConfigureAwait(false);
+        if (!HasMultiDeviceAccount) await EnsureP2pListeningAsync(cancellationToken).ConfigureAwait(false);
+        Timing("sync_wait");
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            Timing("sync_gate");
             var identity = RequireIdentity();
             var syncStartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (_haTrust is not null)
-                return await SynchronizeHaCoreAsync(cancellationToken).ConfigureAwait(false);
+                return await SynchronizeHaCoreAsync(allowSendYield && HasMultiDeviceAccount, cancellationToken).ConfigureAwait(false);
+            EnsureMultiDeviceFeatureAvailable("旧版同步服务");
             if (PruneMailboxQuarantineCore(syncStartedAt) +
                 PruneDeferredMailboxCore(syncStartedAt) +
                 PruneExpiredInboundFileCacheCore(syncStartedAt) > 0)
@@ -589,7 +643,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 deliveredUpdated,
                 quarantined);
         }
-        finally { _gate.Release(); }
+        finally { _gate.Release(); Timing("sync_released"); }
     }
 
     private static bool TryClassifyPermanentMailboxPoison(
@@ -718,7 +772,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         string senderKeyId,
         string envelopeBase64,
         (string ReasonCode, string Detail) classification,
-        long nowUnixMs)
+        long nowUnixMs,
+        long? notAfterUnixMs = null)
     {
         var size = Encoding.UTF8.GetByteCount(envelopeBase64);
         if (size <= 0 || size > MaximumDeferredMailboxEnvelopeBytes)
@@ -733,7 +788,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
             return false;
         }
 
-        var existing = _state.DeferredMailboxEnvelopes.FirstOrDefault(item => item.EnvelopeId == envelopeId);
+        var existing = _state.DeferredMailboxEnvelopes.FirstOrDefault(item => item.EnvelopeId == envelopeId && item.SenderKeyId == senderKeyId);
         var record = existing is null
             ? new DeferredMailboxEnvelopeRecord(
                 envelopeId,
@@ -743,7 +798,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 SanitizeQuarantineDetail(classification.Detail),
                 size,
                 nowUnixMs,
-                nowUnixMs)
+                nowUnixMs,
+                NotAfterUnixMs: notAfterUnixMs)
             : existing with
             {
                 SenderKeyId = senderKeyId,
@@ -756,10 +812,10 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                     ? int.MaxValue
                     : existing.AttemptCount + 1,
             };
-        _state.DeferredMailboxEnvelopes.RemoveAll(item => item.EnvelopeId == envelopeId);
+        _state.DeferredMailboxEnvelopes.RemoveAll(item => item.EnvelopeId == envelopeId && item.SenderKeyId == senderKeyId);
         _state.DeferredMailboxEnvelopes.Add(record);
         PruneDeferredMailboxCore(nowUnixMs);
-        return _state.DeferredMailboxEnvelopes.Any(item => item.EnvelopeId == envelopeId);
+        return _state.DeferredMailboxEnvelopes.Any(item => item.EnvelopeId == envelopeId && item.SenderKeyId == senderKeyId);
     }
 
     private int PruneDeferredMailboxCore(long nowUnixMs)
@@ -776,7 +832,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                           string.IsNullOrWhiteSpace(record.EnvelopeBase64) ||
                           record.EnvelopeSizeBytes <= 0 ||
                           record.EnvelopeSizeBytes > MaximumDeferredMailboxEnvelopeBytes;
-            var expired = record.FirstDeferredAtUnixMs < cutoff;
+            var expired = record.FirstDeferredAtUnixMs < cutoff || record.NotAfterUnixMs <= nowUnixMs;
             if (!invalid && !expired) continue;
             _state.DeferredMailboxEnvelopes.Remove(record);
             AddMailboxQuarantineCore(
@@ -785,7 +841,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 invalid ? "deferred_metadata_invalid" : "deferred_expired",
                 invalid
                     ? "持久化 deferred mailbox metadata 无效，已移除 raw body。"
-                    : "等待群组因果前置超过 7 天，已移除 raw body。",
+                    : "暂缓信封已超过保存期限，已移除 raw body。",
                 record.EnvelopeBase64,
                 nowUnixMs,
                 alreadyAcknowledged: true);
@@ -832,8 +888,10 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 var result = await ImportEnvelopeAndPersistCoreAsync(
                     record.EnvelopeBase64,
                     record.SenderKeyId,
-                    cancellationToken).ConfigureAwait(false);
-                _state.DeferredMailboxEnvelopes.RemoveAll(item => item.EnvelopeId == record.EnvelopeId);
+                    cancellationToken,
+                    expectedEnvelopeId: record.NotAfterUnixMs is null && _state.MultiDeviceAccount is null ? null : record.EnvelopeId,
+                    notAfterUnixMs: record.NotAfterUnixMs).ConfigureAwait(false);
+                _state.DeferredMailboxEnvelopes.Remove(record);
                 if (result.Duplicate) duplicates++; else imported++;
                 changed = true;
             }
@@ -846,7 +904,11 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 var permanent = TryClassifyPermanentMailboxPoison(error, out var classification);
                 if (permanent)
                 {
-                    _state.DeferredMailboxEnvelopes.RemoveAll(item => item.EnvelopeId == record.EnvelopeId);
+                    var deferredDescriptor = _state.RecipientResultOutbox.FirstOrDefault(item => item.EnvelopeId == record.EnvelopeId && item.SenderKeyId == record.SenderKeyId);
+                    if (_haTrust is not null && deferredDescriptor is not null)
+                        StageRejectedHaResultCore(new("", deferredDescriptor.SenderKeyId, deferredDescriptor.RecipientKeyId,
+                            deferredDescriptor.EnvelopeId, deferredDescriptor.EnvelopeSha256, "0"), classification.ReasonCode);
+                    _state.DeferredMailboxEnvelopes.Remove(record);
                     AddMailboxQuarantineCore(
                         record.EnvelopeId,
                         record.SenderKeyId,
@@ -859,8 +921,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 }
                 else
                 {
-                    var index = _state.DeferredMailboxEnvelopes.FindIndex(item =>
-                        item.EnvelopeId == record.EnvelopeId);
+                    var index = _state.DeferredMailboxEnvelopes.IndexOf(record);
                     if (index >= 0)
                         _state.DeferredMailboxEnvelopes[index] = record with
                         {
@@ -925,6 +986,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         var normalized = envelopeBase64.Trim();
+        if (_state.MultiDeviceAccount is not null)
+            return await ImportMultiDeviceEnvelopeCoreAsync(normalized, senderKeyId, cancellationToken).ConfigureAwait(false);
         var identity = RequireIdentity();
         var candidates = KnownSenderCandidates(senderKeyId);
         Exception? lastError = null;
@@ -952,6 +1015,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                 item.EnvelopeId == inbound.EnvelopeId);
             if (durableResult is not null && durableResult.EnvelopeSha256 != HaOutboundState.Hash(normalized))
                 throw new CryptographicException("相同信封 ID 的密文内容冲突。");
+            if (durableResult?.Outcome == HaDeliveryState.Rejected)
+                throw new EnvelopeCiphertextRejectedException("该信封已被拒收。");
             if (durableResult is { BusinessApplied: true })
             {
                 if (durableResult.EnvelopeSha256 != HaOutboundState.Hash(normalized))
@@ -984,7 +1049,9 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
     private async Task<EnvelopeImportResult> ImportEnvelopeAndPersistCoreAsync(
         string envelopeBase64,
         string? senderKeyId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? expectedEnvelopeId = null,
+        long? notAfterUnixMs = null)
     {
         if (PruneExpiredInboundFileCacheCore(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) > 0)
             await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
@@ -994,6 +1061,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         {
             result = await ImportEnvelopeCoreAsync(envelopeBase64, senderKeyId, cancellationToken)
                 .ConfigureAwait(false);
+            ValidateImportedBinding(result, senderKeyId, expectedEnvelopeId, notAfterUnixMs);
             await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception error)
@@ -1011,6 +1079,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
             throw;
         }
 
+        if (result.ReadObservation is { } read) ReportReadSyncCore(read);
+        NotifyInboxCommitted(result);
         try
         {
             // CompletedPath/CleanupPending, message and replay counters are now
@@ -1028,6 +1098,31 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         return result;
     }
 
+    private void ValidateImportedBinding(EnvelopeImportResult result, string? senderKeyId,
+        string? expectedEnvelopeId, long? notAfterUnixMs)
+    {
+        if (expectedEnvelopeId is not null && result.Message.EnvelopeId != expectedEnvelopeId)
+            throw new EnvelopeCiphertextRejectedException("信封 ID 与已验证的邮箱绑定不匹配。");
+        if (notAfterUnixMs is not null && _state.RecipientResultOutbox.Any(item =>
+            item.SenderKeyId == senderKeyId && item.EnvelopeId == expectedEnvelopeId &&
+            item.Outcome == HaDeliveryState.Delivered && item.ReceivedAtUnixMs >= notAfterUnixMs))
+            throw new EnvelopeCiphertextRejectedException("该信封已超过邮箱保存期限。");
+    }
+
+    private void NotifyInboxCommitted(EnvelopeImportResult result)
+    {
+        // Coalesce bursts. The regular end-of-sync StateChanged also refreshes
+        // the tail of a batch, even if it fell within the coalescing interval.
+        var now = Environment.TickCount64;
+        if (!result.Duplicate && !result.Message.IsHidden && InboxCommitted is { } notify &&
+            (_lastInboxNoticeMs is null || now - _lastInboxNoticeMs >= 75))
+        {
+            _lastInboxNoticeMs = now;
+            try { notify(this, EventArgs.Empty); }
+            catch (Exception) { /* A UI failure must never reclassify a durable delivery. */ }
+        }
+    }
+
     private InboundStateSnapshot CaptureInboundStateSnapshotCore() => new(
         _state.Contacts.ToArray(),
         _state.Messages.ToArray(),
@@ -1038,7 +1133,12 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         _state.ReceivedCounterArchive.ToArray(),
         _state.InboundFileTransfers.ToArray(),
         _state.InboundFileChunks.ToArray(),
-        _state.RecipientResultOutbox.ToArray());
+        _state.RecipientResultOutbox.ToArray(),
+        _state.MultiDeviceAccount?.AppliedEvents.ToArray(),
+        _state.MultiDeviceAccount?.EarlyReadIds.ToArray(),
+        _state.MultiDeviceAccount?.ContactStamps.ToArray(),
+        _state.MultiDeviceAccount?.ContactClock,
+        _state.MultiDeviceAccount?.ContactTombstones.ToArray());
 
     private void RollbackInboundMutationCore(InboundStateSnapshot snapshot)
     {
@@ -1060,6 +1160,18 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         Restore(_state.InboundFileTransfers, snapshot.Transfers);
         Restore(_state.InboundFileChunks, snapshot.Chunks);
         Restore(_state.RecipientResultOutbox, snapshot.RecipientResults);
+        if (_state.MultiDeviceAccount is { } account)
+        {
+            account.AppliedEvents.Clear();
+            account.EarlyReadIds.Clear();
+            account.EarlyReadIds.UnionWith(snapshot.EarlyReadIds ?? []);
+            foreach (var item in snapshot.AppliedEvents ?? []) account.AppliedEvents[item.Key] = item.Value;
+            account.ContactStamps.Clear();
+            foreach (var item in snapshot.ContactStamps ?? []) account.ContactStamps[item.Key] = item.Value;
+            account.ContactClock = snapshot.ContactClock ?? 0;
+            account.ContactTombstones.Clear();
+            foreach (var item in snapshot.ContactTombstones ?? []) account.ContactTombstones[item.Key] = item.Value;
+        }
 
         foreach (var path in newPaths) DeleteInboundRollbackFileCore(path);
 
@@ -1111,7 +1223,12 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         IReadOnlyList<IdentityReceivedCounterRecord> ReplayArchive,
         IReadOnlyList<InboundFileTransferRecord> Transfers,
         IReadOnlyList<InboundFileChunkRecord> Chunks,
-        IReadOnlyList<HaRecipientResultDescriptor> RecipientResults);
+        IReadOnlyList<HaRecipientResultDescriptor> RecipientResults,
+        IReadOnlyList<KeyValuePair<string, string>>? AppliedEvents,
+        IReadOnlyList<string>? EarlyReadIds,
+        IReadOnlyList<KeyValuePair<string, MultiDeviceContactStamp>>? ContactStamps,
+        ulong? ContactClock,
+        IReadOnlyList<KeyValuePair<string, StoredContact>>? ContactTombstones);
 
     private IReadOnlyList<StoredContact> KnownSenderCandidates(string? senderKeyId)
     {
@@ -1203,7 +1320,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
 
         var fileName = SafeFileName(inbound.Filename ?? $"received-{inbound.EnvelopeId}.bin");
         var path = UniquePath(_paths.Received, fileName);
-        await File.WriteAllBytesAsync(path, inbound.PayloadBytes, cancellationToken).ConfigureAwait(false);
+        await WriteNewFileAsync(path, inbound.PayloadBytes, cancellationToken).ConfigureAwait(false);
         return InboundMessage(
             inbound,
             sender,
@@ -1258,9 +1375,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                     .ConfigureAwait(false);
                 if (!string.Equals(ack.EnvelopeId, envelopeId, StringComparison.Ordinal))
                     throw new CryptographicException("P2P ACK envelope_id 与发送信封不匹配。");
-                await ApplyP2pResultBundleCoreAsync(ack, contact.ContactJson, cancellationToken).ConfigureAwait(false);
-                if (ack.RecipientResultJson is { } resultJson &&
-                    await ApplyRecipientResultCoreAsync(envelopeId, resultJson, contact.ContactJson, cancellationToken).ConfigureAwait(false))
+                if (await ApplyP2pResultsCoreAsync(ack, contact.ContactJson, cancellationToken).ConfigureAwait(false))
                     return new DeliveryResult("p2p", _state.PendingEnvelopes.Single(item => item.EnvelopeId == envelopeId).DeliveryState,
                         "收件方签名接收结果已验证并保存。");
                 _p2pCooldown.RecordSuccess(contact.KeyId, contact.P2pTicket);
@@ -1317,9 +1432,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                                         .ConfigureAwait(false);
                                     if (!string.Equals(ack.EnvelopeId, envelopeId, StringComparison.Ordinal))
                                         throw new CryptographicException("P2P ACK envelope_id 与发送信封不匹配。");
-                                    await ApplyP2pResultBundleCoreAsync(ack, contact.ContactJson, cancellationToken).ConfigureAwait(false);
-                                    if (ack.RecipientResultJson is { } resultJson &&
-                                        await ApplyRecipientResultCoreAsync(envelopeId, resultJson, contact.ContactJson, cancellationToken).ConfigureAwait(false))
+                                    if (await ApplyP2pResultsCoreAsync(ack, contact.ContactJson, cancellationToken).ConfigureAwait(false))
                                         return new DeliveryResult("server_route_p2p", _state.PendingEnvelopes.Single(item => item.EnvelopeId == envelopeId).DeliveryState,
                                             "收件方签名接收结果已验证并保存。");
                                     _p2pCooldown.RecordSuccess(contact.KeyId, endpoint.P2pTicket);
@@ -1403,6 +1516,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         {
             var existing = _state.PendingEnvelopes.FirstOrDefault(item => item.EnvelopeId == work.EnvelopeId);
             if (existing is not null && (existing.RecipientKeyId != work.Contact.KeyId ||
+                existing.DevicePair != work.DevicePair || existing.RecipientAccountKeyId != work.RecipientAccountKeyId ||
                 existing.Ha is { } ha && ha.EnvelopeSha256 != HaOutboundState.Hash(work.EnvelopeBase64) ||
                 !string.IsNullOrEmpty(existing.EnvelopeBase64) &&
                 HaOutboundState.Hash(existing.EnvelopeBase64) != HaOutboundState.Hash(work.EnvelopeBase64)))
@@ -1421,6 +1535,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                     LogicalMessageId: work.LogicalMessageId,
                     ChildIndex: work.ChildIndex,
                     ChildCount: work.ChildCount,
+                    RecipientAccountKeyId: work.RecipientAccountKeyId, DevicePair: work.DevicePair,
                     Ha: HaOutboundState.Create(RequireIdentity().KeyId, work.EnvelopeBase64, now))
                 : existing with
                 {
@@ -1430,6 +1545,7 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
                     LogicalMessageId = work.LogicalMessageId,
                     ChildIndex = work.ChildIndex,
                     ChildCount = work.ChildCount,
+                    RecipientAccountKeyId = work.RecipientAccountKeyId,
                     Ha = existing.Ha ?? HaOutboundState.Create(
                         RequireIdentity().KeyId, work.EnvelopeBase64, existing.CreatedAtUnixMs),
                 };
@@ -1532,6 +1648,11 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
 
     private void RefreshLogicalMessageDeliveryCore(string logicalMessageId, string? detail = null)
     {
+        if (_state.MultiDeviceAccount is not null && _state.PendingEnvelopes.Any(item => item.LogicalMessageId == logicalMessageId && item.RecipientAccountKeyId is not null))
+        {
+            RefreshMultiDeviceDeliveryCore(logicalMessageId, detail);
+            return;
+        }
         var aggregate = AggregateLogicalDeliveryStateCore(logicalMessageId);
         var children = _state.PendingEnvelopes.Where(item => (item.LogicalMessageId ?? item.EnvelopeId) == logicalMessageId).ToArray();
         var hasAllChildren = children.Length > 0 && children.All(item => item.Ha is not null) &&
@@ -1559,6 +1680,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
     public async Task<EnvelopeP2pStatus> EnsureP2pListeningAsync(CancellationToken cancellationToken = default)
     {
         EnsureInitialized();
+        if (HasMultiDeviceAccount && !HasDeviceRoutes)
+            throw new InvalidOperationException("缺少多设备路由目录。");
         var status = await _p2p.StartAsync(
             _state.DeviceId,
             ImportP2pEnvelopeAsync,
@@ -1593,13 +1716,27 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         IReadOnlyList<string>? resultBundle = null;
         try
         {
+            if (HasMultiDeviceAccount)
+            {
+                if (!HasDeviceRoutes) throw new InvalidOperationException("缺少设备目录");
+                await EnsureMultiDeviceRosterCoreAsync(cancellationToken).ConfigureAwait(false);
+            }
             result = await ImportEnvelopeAndPersistCoreAsync(
                     EncodeBase64Url(bytes.Span),
                     senderKeyId: null,
                     cancellationToken)
                 .ConfigureAwait(false);
-            signedResult = await SignRecipientResultCoreAsync(result.Message.EnvelopeId, cancellationToken, result.Message.PeerKeyId).ConfigureAwait(false);
-            resultBundle = await SignCompletedFileResultBundleCoreAsync(result.Message.EnvelopeId, result.Message.PeerKeyId, cancellationToken).ConfigureAwait(false);
+            var sender = result.Message.PeerKeyId;
+            if (HasMultiDeviceAccount)
+            {
+                var hash = HaOutboundState.Hash(EncodeBase64Url(bytes.Span));
+                sender = _state.RecipientResultOutbox.Single(item => item.EnvelopeId == result.Message.EnvelopeId &&
+                    item.RecipientKeyId == RequireIdentity().KeyId && item.EnvelopeSha256 == hash).SenderKeyId;
+            }
+            signedResult = await SignRecipientResultCoreAsync(result.Message.EnvelopeId, cancellationToken, sender).ConfigureAwait(false);
+            if (HasMultiDeviceAccount && signedResult is null) throw new InvalidDataException("缺少设备签收");
+            if (!HasMultiDeviceAccount)
+                resultBundle = await SignCompletedFileResultBundleCoreAsync(result.Message.EnvelopeId, result.Message.PeerKeyId, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception error)
         {
@@ -1744,20 +1881,53 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
     {
         var name = Path.GetFileName(value.Trim());
         foreach (var invalid in Path.GetInvalidFileNameChars()) name = name.Replace(invalid, '_');
+        // Leave room for collision and transaction suffixes on NTFS.
+        if (name.Length > 192) name = name[..(char.IsHighSurrogate(name[191]) ? 191 : 192)];
+        name = name.TrimEnd(' ', '.');
+        var stem = name.Split('.')[0].TrimEnd().ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
+            (stem.Length == 4 && stem[..3] is "COM" or "LPT" && "0123456789¹²³".Contains(stem[3])))
+            name = "_" + name;
         return string.IsNullOrWhiteSpace(name) ? "file" : name;
+    }
+
+    private static async Task WriteNewFileAsync(string path, ReadOnlyMemory<byte> contents, CancellationToken cancellationToken)
+    {
+        var temporary = Path.Combine(Path.GetDirectoryName(path)!, $".partial-{Guid.NewGuid():N}");
+        var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        try
+        {
+            await using (file)
+            {
+                await file.WriteAsync(contents, cancellationToken).ConfigureAwait(false);
+                file.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporary, path);
+        }
+        catch
+        {
+            File.Delete(temporary);
+            throw;
+        }
     }
 
     private static string UniquePath(string directory, string fileName)
     {
+        if (string.IsNullOrWhiteSpace(fileName) || fileName is "." or ".." ||
+            fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new InvalidDataException("输出文件名无效。");
         Directory.CreateDirectory(directory);
+        ValidateSafeDirectoryCore(directory, directory);
         var first = Path.Combine(directory, fileName);
-        if (!File.Exists(first)) return first;
+        if (!Path.Exists(first)) return first;
         var stem = Path.GetFileNameWithoutExtension(fileName);
         var extension = Path.GetExtension(fileName);
         for (var index = 1; ; index++)
         {
             var candidate = Path.Combine(directory, $"{stem}-{index}{extension}");
-            if (!File.Exists(candidate)) return candidate;
+            if (!Path.Exists(candidate)) return candidate;
         }
     }
 

@@ -90,6 +90,10 @@
                         <ListBox.ItemTemplate>
                             <DataTemplate>
                                 <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="48" />
                                         <ColumnDefinition Width="*" />
@@ -113,10 +117,11 @@
                                                    Text="{Binding Preview}"
                                                    TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
+                                    <TextBlock x:Name="ConversationTime" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                               Margin="2,4,0,0" HorizontalAlignment="Right" FontSize="10"
+                                               Foreground="{DynamicResource Brush.TextSubtle}"
+                                               Text="{Binding LastActivityLabel}" />
                                     <StackPanel Grid.Column="2" HorizontalAlignment="Right">
-                                        <TextBlock FontSize="10"
-                                                   Foreground="{DynamicResource Brush.TextSubtle}"
-                                                   Text="{Binding LastActivity, StringFormat={}{0:t}}" />
                                         <Border MinWidth="20"
                                                 Height="20"
                                                 Margin="0,6,0,0"
@@ -387,7 +392,7 @@
                                                 <TextBlock x:Name="MessageTime"
                                                            FontSize="9"
                                                            Foreground="{DynamicResource Brush.TextSubtle}"
-                                                           Text="{Binding Timestamp, StringFormat={}{0:t}}" />
+                                                           Text="{Binding TimestampLabel}" />
                                                 <TextBlock x:Name="DeliveryGlyph"
                                                            Margin="5,0,0,0"
                                                            FontFamily="Segoe Fluent Icons"
@@ -537,7 +542,18 @@
                                  Text="{Binding MessageText, UpdateSourceTrigger=PropertyChanged}" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"/>
                         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
                             <TextBlock Text="{DynamicResource Chat.ComposerHint}" Foreground="{DynamicResource Brush.TextSubtle}" FontSize="11" Margin="0,0,14,0" VerticalAlignment="Center"/>
-                            <Button MinWidth="80" Command="{Binding SendCommand}" Content="{DynamicResource Chat.Send}" Style="{StaticResource Button.Primary}"/>
+                            <Button MinWidth="80" Command="{Binding SendCommand}">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource Button.Primary}">
+                                        <Setter Property="Content" Value="{DynamicResource Chat.Send}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding SendCommand.IsRunning}" Value="True">
+                                                <Setter Property="Content" Value="{DynamicResource Chat.Sending}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
                         </StackPanel>
                     </Grid>
                 </Border>

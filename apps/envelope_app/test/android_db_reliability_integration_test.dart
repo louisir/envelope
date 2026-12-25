@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -90,7 +91,7 @@ void main() {
         logicalKind: AndroidPendingEnvelopeKind.groupControl,
         recipientKeyId: 'peer-${index + 1}',
         recipientDisplayName: 'Peer ${index + 1}',
-        recipientContactJson: '{}',
+        recipientContactJson: jsonEncode({'key_id': 'peer-${index + 1}'}),
         envelopeBase64: base64Encode([epoch, index, 3]),
         createdAtUnixMs: now,
         childIndex: index,
@@ -98,20 +99,129 @@ void main() {
       ),
   ];
 
+  // Outbound proposals use the same metadata and audience as the UI.
+  // Keep inbound replay fixtures independent from these sender constraints.
+  Future<void> stageControl(
+    String type,
+    AndroidGroupRecord record,
+    List<AndroidGroupMemberRecord> roster,
+    List<AndroidPendingEnvelopeRecord> batch,
+  ) {
+    final epoch = record.epoch;
+    final payload = {
+      'version': 1,
+      'type': type,
+      'event_id': 'event-$epoch',
+      'actor_key_id': 'owner',
+      'created_at_unix_ms': now + epoch,
+      'group': record.toJson(),
+      'members': roster.map((m) => m.toJson()).toList(),
+      if (type == 'member_removed') 'target_key_id': 'peer-2',
+      'signature': 'signature-$epoch',
+    };
+    return store.stageGroupControlTransition(
+      group: record,
+      members: roster,
+      event: AndroidGroupEventRecord(
+        eventId: 'event-$epoch',
+        groupId: 'group-1',
+        epoch: epoch,
+        type: type,
+        actorKeyId: 'owner',
+        createdAtUnixMs: now + epoch,
+        payloadJson: jsonEncode(payload),
+        signature: 'signature-$epoch',
+      ),
+      children: batch,
+    );
+  }
+
+  Future<void> invite(List<AndroidPendingEnvelopeRecord> batch) => stageControl(
+    'group_invite',
+    group(1),
+    [
+      for (final m in members())
+        m.isOwner
+            ? m
+            : m.copyWith(
+                status: AndroidGroupMemberStatus.pending,
+                invitedByKeyId: 'owner',
+              ),
+    ],
+    batch,
+  );
+
+  Future<void> removePeer() => stageControl(
+    'member_removed',
+    group(2).copyWith(name: group(1).name, isActive: false),
+    members(removed: true),
+    children(2),
+  );
+
   Future<bool> importEvent(
     int epoch, {
     String? envelopeId,
     String? eventId,
     int? counter,
     bool removed = false,
-  }) => store.importGroupControlTransition(
-    group: group(epoch),
-    members: members(removed: removed),
-    event: event(epoch, id: eventId),
-    message: message(envelopeId ?? 'incoming-$epoch', counter ?? epoch),
-    recipientIdentityKeyId: 'self',
-    createRelayResult: true,
-  );
+  }) async {
+    final roster = [
+      ...members(removed: removed),
+      AndroidGroupMemberRecord(
+        groupId: 'group-1',
+        keyId: 'self',
+        displayName: 'self',
+        contactJson: '{"key_id":"self"}',
+        role: 'member',
+        status: 'active',
+        trustState: 'verified',
+        updatedAtUnixMs: now,
+      ),
+    ];
+    // Start with an active roster and receive text at its current epoch.
+    // Creation by a rename, or a forged invite with active peers, is invalid.
+    if (epoch == 1 && await store.getGroup('group-1') == null) {
+      await store.upsertGroup(group(1));
+      await store.upsertGroupMembers(roster);
+    }
+    final type = epoch == 1
+        ? 'group_message'
+        : removed
+        ? 'member_removed'
+        : 'group_renamed';
+    final record = removed
+        ? group(epoch).copyWith(name: group(1).name)
+        : group(epoch);
+    final key = eventId ?? 'event-$epoch';
+    final body = {
+      'version': 1,
+      'event_id': key,
+      'type': type,
+      'actor_key_id': 'owner',
+      'created_at_unix_ms': now + epoch,
+      'signature': 'signature-$epoch',
+      'group': record.toJson(),
+      'members': [for (final member in roster) member.toJson()],
+      if (removed) 'target_key_id': 'peer-2',
+    };
+    return store.importGroupControlTransition(
+      group: record,
+      members: roster,
+      event: AndroidGroupEventRecord(
+        eventId: key,
+        groupId: 'group-1',
+        epoch: epoch,
+        type: type,
+        actorKeyId: 'owner',
+        createdAtUnixMs: now + epoch,
+        payloadJson: jsonEncode(body),
+        signature: 'signature-$epoch',
+      ),
+      message: message(envelopeId ?? 'incoming-$epoch', counter ?? epoch),
+      recipientIdentityKeyId: 'self',
+      createRelayResult: true,
+    );
+  }
 
   Future<bool> defer(String id, {int? time, String body = 'AQID'}) =>
       store.stageDeferredMailboxEnvelope(
@@ -140,6 +250,67 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  test('concurrent startup shares one key read until close', () async {
+    await store.close();
+    var reads = 0;
+    final key = Completer<String>();
+    Future<String> read() {
+      reads++;
+      return key.future;
+    }
+
+    final chat = store.ensureOpen(read);
+    await Future<void>.delayed(Duration.zero);
+    final identity = store.ensureOpen(read);
+    expect(identity, same(chat));
+    expect(reads, 1);
+    key.complete('test-only-not-encrypted');
+    await Future.wait([chat, identity]);
+    expect(await store.getContacts(), isEmpty);
+    await store.ensureOpen(read);
+    expect(reads, 1);
+    await store.close();
+    await store.ensureOpen(read);
+    expect(reads, 2);
+  });
+
+  test('failed key reads propagate and permit another attempt', () async {
+    await store.close();
+    final key = Completer<String>();
+    final first = store.ensureOpen(() => key.future);
+    final second = store.ensureOpen(() async => 'unexpected');
+    final failed = expectLater(Future.wait([first, second]), throwsStateError);
+    await Future<void>.delayed(Duration.zero);
+    key.completeError(StateError('locked'));
+    await failed;
+    expect(second, same(first));
+    expect(store.isOpen, isFalse);
+    await expectLater(
+      store.ensureOpen(() => throw StateError('synchronous error')),
+      throwsStateError,
+    );
+    await store.ensureOpen(() async => 'test-only-not-encrypted');
+    expect(store.isOpen, isTrue);
+  });
+
+  test('late key from a closed attempt cannot replace a new one', () async {
+    await store.close();
+    final oldKey = Completer<String>();
+    final newKey = Completer<String>();
+    final old = store.ensureOpen(() => oldKey.future);
+    final cancelled = expectLater(old, throwsStateError);
+    await Future<void>.delayed(Duration.zero);
+    await store.close();
+    final current = store.ensureOpen(() => newKey.future);
+    oldKey.complete('obsolete');
+    await cancelled;
+    expect(store.isOpen, isFalse);
+    expect(store.ensureOpen(() async => 'unexpected'), same(current));
+    newKey.complete('test-only-not-encrypted');
+    await current;
+    expect(await store.getContacts(), isEmpty);
+  });
+
   for (final oldVersion in [11, 13]) {
     test('v$oldVersion database migrates to v15 without losing data', () async {
       await store.upsertContact(
@@ -153,15 +324,15 @@ void main() {
         message('existing', 123),
         recipientIdentityKeyId: 'self',
       );
-      await store.stageGroupControlTransition(
-        group: group(1),
-        members: members(),
-        event: event(1),
-        children: children(1),
-      );
+      await invite(children(1));
       final db = await rawDatabase();
       await db.execute('DROP TABLE mailbox_quarantine');
       await db.execute('DROP TABLE deferred_mailbox_envelopes');
+      // Neither legacy schema had these indexes. The unread index also
+      // references is_read, which did not exist in v11.
+      await db.execute('DROP INDEX idx_messages_peer_created');
+      await db.execute('DROP INDEX idx_messages_unread');
+      await db.execute('DROP INDEX idx_messages_pending');
       if (oldVersion == 11) {
         await db.execute('DROP TABLE pending_envelopes');
         await db.execute('ALTER TABLE messages DROP COLUMN is_read');
@@ -213,12 +384,7 @@ void main() {
       BEGIN SELECT RAISE(ABORT, 'injected child write failure'); END
     ''');
       await expectLater(
-        store.stageGroupControlTransition(
-          group: group(2),
-          members: members(removed: true),
-          event: event(2),
-          children: children(2),
-        ),
+        removePeer(),
         throwsA(isA<DatabaseException>()),
       );
       expect((await store.getGroup('group-1'))!.epoch, 1);
@@ -233,12 +399,7 @@ void main() {
       expect(await store.getPendingEnvelopes(), isEmpty);
       await db.execute('DROP TRIGGER fail_child');
 
-      await store.stageGroupControlTransition(
-        group: group(2),
-        members: members(removed: true),
-        event: event(2),
-        children: children(2),
-      );
+      await removePeer();
       await reopen();
       expect((await store.getGroup('group-1'))!.epoch, 2);
       expect(
@@ -260,12 +421,7 @@ void main() {
     'partial fanout restarts with only failed children and stable ciphertext',
     () async {
       final batch = children(1);
-      await store.stageGroupControlTransition(
-        group: group(1),
-        members: members(),
-        event: event(1),
-        children: batch,
-      );
+      await invite(batch);
       await store.updatePendingEnvelopeDelivery(
         envelopeId: batch[0].envelopeId,
         deliveryStatus: AndroidDeliveryStatus.serverMailbox,
@@ -302,15 +458,36 @@ void main() {
     },
   );
 
+  test('rename cannot create a group with an empty audience or invalid contacts', () async {
+    for (final batch in [<AndroidPendingEnvelopeRecord>[], children(1)]) {
+      await expectLater(
+        store.stageGroupControlTransition(
+          group: group(1),
+          members: members(),
+          event: event(1),
+          children: batch,
+        ),
+        throwsStateError,
+      );
+    }
+    expect(await store.getGroup('group-1'), isNull);
+    expect(await store.getGroupEvents(groupId: 'group-1'), isEmpty);
+    expect(await store.getPendingEnvelopes(), isEmpty);
+  });
+
   test('zero-recipient control still commits its local group event', () async {
-    await store.stageGroupControlTransition(
-      group: group(1),
-      members: members(),
-      event: event(1),
-      children: const [],
+    await store.upsertGroup(group(1));
+    final last = members().first;
+    await store.upsertGroupMembers([last]);
+    await stageControl(
+      'member_left',
+      group(2).copyWith(name: group(1).name, isActive: false),
+      [last.copyWith(status: AndroidGroupMemberStatus.left)],
+      const [],
     );
     await reopen();
-    expect((await store.getGroup('group-1'))!.epoch, 1);
+    expect((await store.getGroup('group-1'))!.epoch, 2);
+    expect((await store.getGroup('group-1'))!.isActive, isFalse);
     expect(await store.getGroupEvents(groupId: 'group-1'), hasLength(1));
     expect(await store.getPendingGroupControlCount(), 0);
   });

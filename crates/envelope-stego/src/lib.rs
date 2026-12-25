@@ -10,7 +10,7 @@ const HEADER_LEN: usize = 4 + 8 + 32;
 pub enum StegoError {
     #[error("carrier capacity is {capacity} bytes, payload needs {needed} bytes")]
     Capacity { capacity: usize, needed: usize },
-    #[error("carrier does not contain a Envelope payload")]
+    #[error("carrier does not contain an Envelope payload")]
     MissingPayload,
     #[error("embedded payload hash mismatch")]
     HashMismatch,
@@ -39,15 +39,15 @@ pub fn extract_png_file(input_path: impl AsRef<Path>) -> Result<Vec<u8>> {
 }
 
 pub fn embed_payload(image: RgbaImage, payload: &[u8]) -> Result<RgbaImage> {
-    let framed = frame_payload(payload);
+    let needed = HEADER_LEN
+        .checked_add(payload.len())
+        .ok_or(StegoError::PayloadTooLarge)?;
     let capacity = capacity_bytes(image.width(), image.height());
-    if framed.len() > capacity {
-        return Err(StegoError::Capacity {
-            capacity,
-            needed: framed.len(),
-        });
+    if needed > capacity {
+        return Err(StegoError::Capacity { capacity, needed });
     }
 
+    let framed = frame_payload(payload);
     let width = image.width();
     let height = image.height();
     let mut raw = image.into_raw();
@@ -96,16 +96,33 @@ pub fn extract_payload(image: &RgbaImage) -> Result<Vec<u8>> {
 }
 
 pub fn capacity_bytes(width: u32, height: u32) -> usize {
-    (width as usize * height as usize * 3) / 8
+    let bytes = u128::from(width) * u128::from(height) * 3 / 8;
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 pub fn create_demo_cover(output_path: impl AsRef<Path>, width: u32, height: u32) -> Result<()> {
-    let mut image = RgbaImage::new(width, height);
+    let bytes = u64::from(width) * u64::from(height);
+    let len = bytes
+        .checked_mul(4)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(StegoError::PayloadTooLarge)?;
+    if len == 0 {
+        return Err(StegoError::MissingPayload);
+    }
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(len)
+        .map_err(|_| StegoError::PayloadTooLarge)?;
+    pixels.resize(len, 0);
+    let mut image =
+        RgbaImage::from_raw(width, height, pixels).ok_or(StegoError::PayloadTooLarge)?;
+    let w = u64::from(width);
+    let h = u64::from(height);
     for y in 0..height {
         for x in 0..width {
-            let r = ((x * 255) / width.max(1)) as u8;
-            let g = ((y * 255) / height.max(1)) as u8;
-            let b = (((x + y) * 255) / (width + height).max(1)) as u8;
+            let r = (u64::from(x) * 255 / w) as u8;
+            let g = (u64::from(y) * 255 / h) as u8;
+            let b = ((u64::from(x) + u64::from(y)) * 255 / (w + h)) as u8;
             image.put_pixel(x, y, Rgba([r, g, b, 255]));
         }
     }
@@ -150,6 +167,23 @@ fn read_bytes(raw: &[u8], byte_count: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_and_dimensions_do_not_wrap() {
+        let expected = u128::from(u32::MAX).pow(2) * 3 / 8;
+        assert_eq!(
+            capacity_bytes(u32::MAX, u32::MAX),
+            usize::try_from(expected).unwrap_or(usize::MAX)
+        );
+        assert!(matches!(
+            create_demo_cover("", u32::MAX, u32::MAX),
+            Err(StegoError::PayloadTooLarge)
+        ));
+        let image = RgbaImage::new(8, 15);
+        assert!(embed_payload(image.clone(), &[1, 2]).is_err());
+        let embedded = embed_payload(image, &[1]).unwrap();
+        assert_eq!(extract_payload(&embedded).unwrap(), vec![1]);
+    }
 
     #[test]
     fn payload_round_trip() {

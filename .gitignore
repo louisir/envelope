@@ -6,11 +6,18 @@ Thumbs.db
 *.tmp
 *.temp
 *.log
+!/docs/validation/20261111-recovery-capacity/*.log
+!/docs/validation/20261111-local-acceptance-prep/*.log
+# Local Python acceptance helper caches
+__pycache__/
+*.py[cod]
+.venv/
 .idea/
 *.iml
 
 # Local developer overrides
 /scripts/*.local.ps1
+/.build/
 
 # Local automation screenshots, UI dumps, E2E reports, and diagnostics
 /artifacts/

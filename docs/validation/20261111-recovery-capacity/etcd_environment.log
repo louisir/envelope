@@ -1,0 +1,23 @@
+    Blocking waiting for file lock on artifact directory
+   Compiling envelope-server v0.1.0 (D:\workspace\github\envelope\apps\envelope-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 54.38s
+     Running unittests src\lib.rs (target\debug\deps\envelope_server-1aaab5e80a618d63.exe)
+
+running 12 tests
+test ha::control::tests::etcd_ambiguous_commit_retry_preserves_exact_cas_and_head ... ok
+test ha::control::tests::etcd_attempt_sealing_and_late_commit_are_mutually_exclusive ... ok
+test ha::control::tests::etcd_commits_are_cas_fenced_and_old_session_cannot_resume ... ok
+test ha::control::tests::etcd_competing_candidates_produce_one_leader_and_metadata_limits_hold ... ok
+test ha::control::tests::etcd_keepalive_is_independent_and_drop_stops_renewing ... ok
+test ha::control::tests::etcd_lost_majority_rejects_cached_leader_reads_and_writes ... Majority-loss evidence: D:\workspace\github\envelope\apps\envelope-server\../../target/ha-control-fault/1794380803824175000\majority-loss-fenced.json
+ok
+test ha::control::tests::etcd_one_dead_endpoint_preserves_continuous_majority_reads_and_transactions ... Single endpoint fault evidence: D:\workspace\github\envelope\apps\envelope-server\../../target/ha-control-fault/1794380840198466600\one-endpoint-fault.json
+ok
+test ha::control::tests::etcd_partial_namespace_never_resets_head_or_accepts_mismatched_config ... ok
+test ha::coordinator::capacity_tests::full_quota_rejects_normal_and_degraded_before_body_prepare ... ok
+test ha::coordinator::capacity_tests::repeated_stage_and_failed_background_upgrade_reuse_durable_payloads ... ok
+test ha::coordinator::history_tests::archived_decision_replays_and_new_key_attests_original_scope ... ok
+test ha::recovery::tests::gc_seals_before_delete_preserves_staged_committed_and_checkpoint_needs_two_replicas ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 160.52s
+

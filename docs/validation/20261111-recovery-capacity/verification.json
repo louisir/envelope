@@ -1,0 +1,192 @@
+{
+  "date": "2026-11-11",
+  "generated_at": "2026-11-11T07:11:36.920862+00:00",
+  "status": "engineering_passed_formal_acceptance_pending",
+  "base_head": "dafcf18d53c8e6e9f64bf7aac8d2c5e292d049ad",
+  "working_tree_dirty": true,
+  "source_manifest": "source-sha256.json",
+  "source_manifest_is_not_candidate_commit_or_source_archive": true,
+  "checks": [
+    {
+      "name": "workspace",
+      "command": "cargo test --workspace",
+      "exit_code": 0,
+      "passed": 99,
+      "ignored_in_this_command": 16,
+      "log": "workspace.log",
+      "sha256": "262251EE8FFFEE31FADCA1D6DCE89B33A122DFE160FB777D21307586C3D85C7D"
+    },
+    {
+      "name": "etcd_environment",
+      "command": "cargo test -p envelope-server --lib -- --ignored --test-threads=1 --nocapture",
+      "exit_code": 0,
+      "passed": 12,
+      "ignored_in_this_command": 0,
+      "log": "etcd_environment.log",
+      "sha256": "E59FF1FA62095317E25EA539AC2842AAA9F8EE4C637146D4B7D27AA562D43378"
+    },
+    {
+      "name": "http_runtime",
+      "command": "cargo test -p envelope-server --test ha_runtime -- --ignored --test-threads=1 --nocapture",
+      "exit_code": 0,
+      "passed": 4,
+      "ignored_in_this_command": 0,
+      "log": "http_runtime.log",
+      "sha256": "DF0629FD9C848D5E9B2212E3D0290BAF2A99923817F23F5D3376A5A872B6DE1A"
+    },
+    {
+      "name": "flutter",
+      "command": "flutter test (ENVELOPE_HA_FFI_LIBRARY=target/release/envelope_ffi.dll)",
+      "exit_code": 0,
+      "passed": 117,
+      "ignored_in_this_command": 0,
+      "log": "flutter.log",
+      "sha256": "923FAD39C694132AF12D4879EC5B5E4F4A63065F2B48F1CEE158C24DE46485E6"
+    },
+    {
+      "name": "flutter_analyze",
+      "command": "flutter analyze",
+      "exit_code": 0,
+      "passed": null,
+      "ignored_in_this_command": null,
+      "log": "flutter_analyze.log",
+      "sha256": "E84368F005B6FAD030856EB0CECAD700D6E5679475FBAD6056F31BE23C87778A"
+    },
+    {
+      "name": "windows",
+      "command": "Envelope.Windows.Tests full verification harness",
+      "exit_code": 0,
+      "passed": null,
+      "ignored_in_this_command": null,
+      "log": "windows.log",
+      "sha256": "89DADCD002870945C8BFD4FA1847425CAD4E7D308D7513EA12765B81FB42FDC3"
+    },
+    {
+      "name": "ffi_windows",
+      "command": "cargo build -p envelope-ffi --release",
+      "exit_code": 0,
+      "passed": null,
+      "ignored_in_this_command": null,
+      "log": "ffi_windows.log",
+      "sha256": "5E1205268F9BB31AE0B2719390A0E98E6427318CDDCB0CC141A2CF85A3F2E01E"
+    },
+    {
+      "name": "ffi_android",
+      "command": "scripts/build-android-ffi.ps1",
+      "exit_code": 0,
+      "passed": null,
+      "ignored_in_this_command": null,
+      "log": "ffi_android.log",
+      "sha256": "CE6EF415A4E443047A1678465736F0C8F778F5AD565C50C30D47BAA5B64671A0"
+    },
+    {
+      "name": "apk",
+      "command": "flutter build apk --debug --no-pub --target-platform android-arm64 --dart-define=ENVELOPE_ADB_BRIDGE=false",
+      "exit_code": 0,
+      "passed": null,
+      "ignored_in_this_command": null,
+      "log": "apk.log",
+      "sha256": "7AD322C3F482D2D58D8CDD1869C96E048CBCE503A862B91DDCC3635570136CC8"
+    },
+    {
+      "name": "parity",
+      "command": "scripts/verify-client-parity.ps1",
+      "exit_code": 0,
+      "passed": null,
+      "ignored_in_this_command": null,
+      "log": "parity.log",
+      "sha256": "CD90BD4500C24CCEC495D8CB2E346B521832FEC848B2B7EE67479BC748D75306"
+    },
+    {
+      "name": "diff_check",
+      "command": "git diff --check",
+      "exit_code": 0,
+      "passed": null,
+      "ignored_in_this_command": null,
+      "log": "diff_check.log",
+      "sha256": "ACABCFAA0C7F68EDA70474C3E7BAC3E29E7992A31A2FE8D19F0BAAD3E09EB7EF"
+    }
+  ],
+  "runtime_evidence": [
+    {
+      "source": "target/ha-runtime-test/1794380762102905400/automatic-verified.json",
+      "file": "automatic-verified.json",
+      "sha256": "C5646BCF3BBA5E3B3FC40E98C8A8B73F0D26B8BE65F252D55A8E16789369F023"
+    },
+    {
+      "source": "target/ha-runtime-test/1794380767380049200/verified.json",
+      "file": "verified.json",
+      "sha256": "E4624AFEB081EEB4069FFDF5996E6A4458DA98D72E1E25F200F6C4D4A6E7755F"
+    },
+    {
+      "source": "target/ha-runtime-test/1794380787898590500/multi-device-verified.json",
+      "file": "multi-device-verified.json",
+      "sha256": "154FA57A6194EEC6BB39405C13FCFDA997164E93B04AB6C13B6F444574BBA20E"
+    },
+    {
+      "source": "target/ha-runtime-test/1794380795564147600/quota-verified.json",
+      "file": "quota-verified.json",
+      "sha256": "D34641F457B14BC073E358508F506A47BB0E629C47A87A3EED505A9E41F7D5B2"
+    },
+    {
+      "source": "target/ha-control-fault/1794380803824175000/majority-loss-fenced.json",
+      "file": "majority-loss-fenced.json",
+      "sha256": "EA38FBDD233D2273127271883913E4C8946A592D83B5E676FDAF773E7EA81E81"
+    },
+    {
+      "source": "target/ha-control-fault/1794380840198466600/one-endpoint-fault.json",
+      "file": "one-endpoint-fault.json",
+      "sha256": "D44B1CC26264065CBA0B70D553F9B17D52344DAE119FADCCA160D30BED6A8A7D"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "target/release/envelope_ffi.dll",
+      "sha256": "45CAA1B620E1CF03E2EBE9D06CE106B7B39069B8138E0BDA559783DD28B3D723",
+      "bytes": 2199040
+    },
+    {
+      "path": "apps/envelope_app/android/app/src/main/jniLibs/arm64-v8a/libenvelope_ffi.so",
+      "sha256": "1482D78D6AC1F7BC77708A731D040FB5A6FDAA08844624A2F6B6A3B2E797018A",
+      "bytes": 2650104
+    },
+    {
+      "path": "apps/envelope_app/build/app/outputs/flutter-apk/app-debug.apk",
+      "sha256": "D4A07B035A5B21B75E25451C44FFBACAB0C7631D3D661676FF82545D1C715101",
+      "bytes": 114799359
+    }
+  ],
+  "apk_native_section_sha256": {
+    ".text": "049DA184921658FA62D5E4FAB50709FEBD7DCA28F1882B3AFFAB9B7E7E7EDD40",
+    ".rodata": "44E11267A87C5262FB7D5DCE4008FAEB1914896C851D0CA836B934D5F4CE25D3",
+    ".dynsym": "B737CBC31937F8EFF9C33F3D1D5A77A299004F931DD24B4B3EE31EA14A736BB4",
+    ".dynstr": "D6628ABAD5BD29983B2FAFF1ADF9EAF7C4E7EDB223FBD1C60F0AAC2250318E11"
+  },
+  "apk_adb_bridge_enabled": false,
+  "app_device_acceptance": false,
+  "production_deployed": false,
+  "installed_on_device": false,
+  "published_release": false,
+  "formal_status": {
+    "MD-29": "implementation_fixed_engineering_passed_device_pending",
+    "MD-34": "quota_reuse_migration_engineering_passed_formal_pending",
+    "MD-35": "storage_admission_engineering_passed_real_storage_fault_pending",
+    "MD-36": "implementation_blocker_resolved_full_load_pending",
+    "MD-38": "implementation_blocker_resolved_resources_and_72h_pending",
+    "MD-39/40": "pilot_and_signoff_pending"
+  },
+  "limitations": [
+    "Host Flutter native tests use Windows Rust DLL, not Android Keystore/SQLCipher.",
+    "Android ARM64/Kotlin compiled and APK native sections checked, APK not installed.",
+    "Windows full engine harness passed; historical WPF 225 UI checks were not rerun.",
+    "Local isolated real etcd and HTTP/SQLite processes share one host, not independent fault domains.",
+    "Logical quota reuse does not delete retained recovery payloads/decisions/tombstones or bound etcd growth.",
+    "database_bytes is an admission budget, not filesystem space reservation or a hard cap.",
+    "Coordinated server/FFI upgrade and same-epoch capacity agreement required; see deployment README.",
+    "Debug APK has pre-existing Gradle/Kotlin migration warnings; not a frozen release candidate."
+  ],
+  "development_failures_resolved": [
+    "Quota debug test driver initially overflowed the Windows default stack; isolated 16 MiB test thread passes without changing product runtime stack.",
+    "Majority-loss test initially assumed timed-out transaction definitely absent after quorum restored. Corrected to unknown-outcome semantics, retaining no-success-without-quorum and post-election old-leader fencing assertions."
+  ]
+}

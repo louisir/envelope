@@ -1,0 +1,7 @@
+{
+  "valid_exit_code": 0,
+  "tampered_exit_code": 1,
+  "valid_stdout": "{\"delivery_reconciliation_passed\": true, \"matched\": 1, \"expected\": 1}",
+  "tampered_stdout": "{\"delivery_reconciliation_passed\": false, \"matched\": 0, \"expected\": 1}",
+  "fixture_only": true
+}

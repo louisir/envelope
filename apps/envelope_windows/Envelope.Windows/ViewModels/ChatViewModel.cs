@@ -17,7 +17,8 @@ public sealed class ChatViewModel : PageViewModel
     private string? _pendingConversationId;
     private bool _isReading;
     private string _filter = "all";
-    private readonly Dictionary<string, string> _drafts = new(StringComparer.Ordinal);
+    private ChatDrafts _drafts = new(null);
+    private bool _isMultiDevice;
     private readonly HashSet<string> _markingRead = new(StringComparer.Ordinal);
     private string? _messageConversationId;
 
@@ -58,7 +59,7 @@ public sealed class ChatViewModel : PageViewModel
         SendCommand = new AsyncRelayCommand(_ => SendAsync(), _ => CanSend);
         AttachFileCommand = new AsyncRelayCommand(
             _ => ExecuteConversationActionAsync(UiAction.AttachFile),
-            _ => HasSelection);
+            _ => CanSeal);
         SealCommand = new AsyncRelayCommand(
             _ => ExecuteConversationActionAsync(UiAction.SealOfflineEnvelope),
             _ => CanSeal);
@@ -116,11 +117,11 @@ public sealed class ChatViewModel : PageViewModel
         set
         {
             var previousId = _selectedConversation?.Id;
-            if (previousId is not null) _drafts[previousId] = MessageText;
+            if (previousId is not null) _drafts.Save(previousId, MessageText);
             if (SetProperty(ref _selectedConversation, value))
             {
                 if (value?.Id != previousId)
-                    MessageText = value is null ? string.Empty : _drafts.GetValueOrDefault(value.Id, string.Empty);
+                    MessageText = value is null ? string.Empty : _drafts.Read(value.Id);
                 RefreshMessages();
                 OnPropertyChanged(nameof(HasSelection));
                 OnPropertyChanged(nameof(CanSeal));
@@ -157,7 +158,7 @@ public sealed class ChatViewModel : PageViewModel
 
     public bool HasSelection => SelectedConversation is not null;
 
-    public bool CanSeal => HasSelection;
+    public bool CanSeal => HasSelection && !_isMultiDevice;
 
     public bool CanSend => HasSelection && !string.IsNullOrWhiteSpace(MessageText);
 
@@ -189,17 +190,26 @@ public sealed class ChatViewModel : PageViewModel
 
     public override void ApplySnapshot(UiWorkspaceSnapshot snapshot)
     {
-        var selectedId = _pendingConversationId ?? SelectedConversation?.Id ?? snapshot.Conversations.FirstOrDefault()?.Id;
+        if (_drafts.SessionKeyId != snapshot.Identity?.SessionKeyId)
+        {
+            SelectedConversation = null;
+            MessageText = string.Empty;
+            _drafts = new ChatDrafts(snapshot.Identity?.SessionKeyId);
+            _pendingConversationId = null;
+            SetFilter("all");
+            SearchText = string.Empty;
+        }
+        _isMultiDevice = snapshot.Identity?.IsMultiDevice == true;
+        var selectedId = _pendingConversationId ?? SelectedConversation?.Id;
         Conversations.Clear();
         foreach (var item in snapshot.Conversations.OrderByDescending(item => item.LastActivity))
         {
             Conversations.Add(item);
         }
 
-        SelectedConversation = selectedId is null
-            ? null
-            : Conversations.FirstOrDefault(item => item.Id == selectedId);
-        _pendingConversationId = SelectedConversation is null ? selectedId : null;
+        var match = Conversations.FirstOrDefault(item => item.Id == selectedId);
+        SelectedConversation = match ?? (_pendingConversationId is null ? Conversations.FirstOrDefault() : null);
+        if (match is not null) _pendingConversationId = null;
         OnPropertyChanged(nameof(HasConversations));
         VisibleConversations.Refresh();
     }
@@ -274,7 +284,9 @@ public sealed class ChatViewModel : PageViewModel
     private async Task SendAsync()
     {
         var conversation = SelectedConversation;
-        var text = MessageText.Trim();
+        var drafts = _drafts;
+        var submittedText = MessageText;
+        var text = submittedText.Trim();
         if (conversation is null || text.Length == 0)
         {
             return;
@@ -282,10 +294,10 @@ public sealed class ChatViewModel : PageViewModel
 
         var result = await _workspace.ExecuteAsync(
             new UiOperationRequest(UiAction.SendMessage, conversation.Id, text));
-        if (result.Succeeded)
+        if (result.Succeeded && ReferenceEquals(_drafts, drafts))
         {
-            _drafts[conversation.Id] = string.Empty;
-            if (SelectedConversation?.Id == conversation.Id && MessageText.Trim() == text)
+            drafts.ClearSent(conversation.Id, submittedText);
+            if (SelectedConversation?.Id == conversation.Id && MessageText == submittedText)
                 MessageText = string.Empty;
         }
     }

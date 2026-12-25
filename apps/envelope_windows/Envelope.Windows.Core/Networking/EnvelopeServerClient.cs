@@ -89,24 +89,39 @@ public sealed class EnvelopeServerClient : IDisposable
                 DeserializeWireObject<DeviceEndpointUpdateDto>(endpointJson, nameof(endpointJson))),
             cancellationToken);
 
-    public Task<RouteLookupResponseDto> LookupRouteAsync(
+    public async Task<RouteLookupResponseDto> LookupRouteAsync(
         string ownerKeyId,
         string deviceId,
-        CancellationToken cancellationToken = default) =>
-        RequestAsync<RouteLookupResponseDto>(
+        CancellationToken cancellationToken = default)
+    {
+        var route = await RequestAsync<RouteLookupResponseDto>(
             HttpMethod.Get,
             $"v1/routes/{EscapePathSegment(ownerKeyId)}/{EscapePathSegment(deviceId)}",
             null,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        if (route.Version != EnvelopeProtocol.Version || route.OwnerIdentityKeyId != ownerKeyId ||
+            route.DeviceId != deviceId || route.Endpoint is { } endpoint &&
+            (endpoint.Version != EnvelopeProtocol.Version || endpoint.OwnerIdentityKeyId != ownerKeyId ||
+             endpoint.DeviceId != deviceId))
+            throw new EnvelopeServerTransportException("路由响应与请求的收件人或设备不匹配。");
+        return route;
+    }
 
-    public Task<EnvelopeSubmitResponseDto> SubmitEnvelopeAsync(
+    public async Task<EnvelopeSubmitResponseDto> SubmitEnvelopeAsync(
         EnvelopeSubmitRequestDto request,
-        CancellationToken cancellationToken = default) =>
-        RequestAsync<EnvelopeSubmitResponseDto>(
+        CancellationToken cancellationToken = default)
+    {
+        var response = await RequestAsync<EnvelopeSubmitResponseDto>(
             HttpMethod.Post,
             "v1/envelopes",
             request,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        // HTTP success alone cannot release the original envelope from the retry queue.
+        if (response.Version != EnvelopeProtocol.Version || response.Status != EnvelopeProtocol.StatusOk ||
+            response.EnvelopeId != request.EnvelopeId || response.StoredUntilUnixMs <= 0)
+            throw new EnvelopeServerTransportException("服务器 mailbox 回执无效或与提交信封不匹配。");
+        return response;
+    }
 
     public Task<EnvelopeSubmitResponseDto> SubmitEnvelopeAsync(
         string submitRequestJson,

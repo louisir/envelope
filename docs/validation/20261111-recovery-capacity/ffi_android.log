@@ -1,0 +1,5 @@
+info: component rust-std for target aarch64-linux-android is up to date
+   Compiling envelope-server-core v0.1.0 (D:\workspace\github\envelope\crates\envelope-server-core)
+   Compiling envelope-ffi v0.1.0 (D:\workspace\github\envelope\crates\envelope-ffi)
+    Finished `release` profile [optimized] target(s) in 16.94s
+Android FFI library copied to D:\workspace\github\envelope\apps\envelope_app\android\app\src\main\jniLibs\arm64-v8a\libenvelope_ffi.so

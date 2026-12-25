@@ -61,14 +61,14 @@ int androidAdvanceMessageCounter(int counter, [int count = 1]) {
   if (count < 0) {
     throw RangeError.value(count, 'count', 'must not be negative');
   }
-  final delta = counter >= androidMessageCounterStride
-      ? count * androidMessageCounterStride
-      : count;
-  final result = counter + delta;
-  if (result > androidMaximumMessageCounter) {
+  final stride = counter >= androidMessageCounterStride
+      ? androidMessageCounterStride
+      : 1;
+  // Dart VM integers wrap at 64 bits. Check before multiplying or adding.
+  if (count > (androidMaximumMessageCounter - counter) ~/ stride) {
     throw StateError('Android message counter lane is exhausted');
   }
-  return result;
+  return counter + count * stride;
 }
 
 int androidInferredCounterNamespace({

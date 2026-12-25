@@ -2,7 +2,7 @@
   "protocol_version": 2,
   "cluster_id": "envelope-managed-20260920",
   "control_generation": "1",
-  "config_epoch": "1",
+  "config_epoch": "3",
   "business_nodes": [
     {
       "node_id": "s1",
@@ -12,9 +12,15 @@
     },
     {
       "node_id": "s2",
-      "public_url": "https://npvwxzkfdqkck.work",
-      "signing_public": "pXhZ1CRBnamcsylY1XbGDYJfMPFgLlCouuFsQggwrY8",
-      "node_incarnation": "s2-disk-20260920-01"
+      "public_url": "https://envelope2.iamlouis.online",
+      "signing_public": "Cnyf5EPSEFDNBG4-Zsxzt-ycR4S8Jg-ZPRcydXd0fvY",
+      "node_incarnation": "s2-nuc-20261222-01"
+    },
+    {
+      "node_id": "s3",
+      "public_url": "https://envelope3.iamlouis.online",
+      "signing_public": "U1f1VsN04qQRQRW3opPF3-x0cWZXQ3Txy7mcrugWXx0",
+      "node_incarnation": "s3-win31-20261222-01"
     }
   ],
   "control_node_ids": [
@@ -22,7 +28,7 @@
     "s1",
     "s2"
   ],
-  "issued_at": "1789896033482",
-  "not_after": "1821432093482",
-  "signature": "z4ryL7xpM2PPoe0FezbBr-bTZ5ZEXNdA-1dIQy2eITx9wh0irBVu1kA_yWeZFi13Ns3MFgw0A3IpMaAu-tFSBA"
+  "issued_at": "1797900269869",
+  "not_after": "1829436269869",
+  "signature": "QANPpC0NO-JbsBy8IsMa67RNuHCuBrSdak_lgtiFd_lFbfW8I_nFizkxe8fHgARigzQUA5k3XuqnE1O4fMy6BA"
 }

@@ -20,6 +20,8 @@ public sealed class ContactsViewModel : PageViewModel
     private string _searchText = string.Empty;
     private ContactFilter _filter = ContactFilter.All;
     private ContactUiModel? _selectedItem;
+    private string? _sessionKeyId;
+    private bool _isMultiDevice;
 
     public ContactsViewModel(IEnvelopeUiService workspace, Action<string> openChat) : base("Contacts")
     {
@@ -39,7 +41,7 @@ public sealed class ContactsViewModel : PageViewModel
         ShowQrCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.ShowContactQr));
         ScanQrCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.ScanContactQr));
         PasteContactCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.PasteContact));
-        CreateGroupCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.CreateGroup));
+        CreateGroupCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.CreateGroup), _ => !_isMultiDevice);
         ManageGroupCommand = new AsyncRelayCommand(
             parameter => ExecuteAsync(UiAction.ManageGroupMembers, ResolveItem(parameter)?.Id),
             parameter => ResolveItem(parameter)?.IsGroup == true);
@@ -148,6 +150,15 @@ public sealed class ContactsViewModel : PageViewModel
 
     public override void ApplySnapshot(UiWorkspaceSnapshot snapshot)
     {
+        if (_sessionKeyId != snapshot.Identity?.SessionKeyId)
+        {
+            _sessionKeyId = snapshot.Identity?.SessionKeyId;
+            SelectedItem = null;
+            Filter = ContactFilter.All;
+            SearchText = string.Empty;
+        }
+        _isMultiDevice = snapshot.Identity?.IsMultiDevice == true;
+        CreateGroupCommand.RaiseCanExecuteChanged();
         var selectedId = SelectedItem?.Id;
         Items.Clear();
         foreach (var item in snapshot.Contacts)

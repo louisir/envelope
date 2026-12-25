@@ -93,13 +93,23 @@ public static class HaSequence
 
 public static class HaDeliveryPolling
 {
+    private const int PageSize = 100;
+
     // Expired remains eligible: a later-arriving recipient proof may establish
     // that durable delivery actually occurred before the envelope deadline.
-    public static PendingEnvelopeRecord[] Select(IEnumerable<PendingEnvelopeRecord> records, string? cursor)
+    public static PendingEnvelopeRecord[] Select(IEnumerable<PendingEnvelopeRecord> records, string? cursor) =>
+        Select(records, cursor, out _);
+
+    internal static PendingEnvelopeRecord[] Select(IEnumerable<PendingEnvelopeRecord> records, string? cursor,
+        out bool requiresCursor)
     {
         var eligible = records.Where(item => item.Ha is { DeliveryState: HaDeliveryState.Pending or HaDeliveryState.Deferred or HaDeliveryState.Expired })
             .OrderBy(item => item.EnvelopeId, StringComparer.Ordinal).ToArray();
-        var next = eligible.Where(item => cursor is null || StringComparer.Ordinal.Compare(item.EnvelopeId, cursor) > 0).Take(100).ToArray();
-        return next.Length == 0 ? eligible.Take(100).ToArray() : next;
+        // A cursor left by a larger queue must not split a single page. If
+        // every binding is requested there is no progress to checkpoint.
+        requiresCursor = eligible.Length > PageSize;
+        if (!requiresCursor) return eligible;
+        var next = eligible.Where(item => cursor is null || StringComparer.Ordinal.Compare(item.EnvelopeId, cursor) > 0).Take(PageSize).ToArray();
+        return next.Length == 0 ? eligible.Take(PageSize).ToArray() : next;
     }
 }

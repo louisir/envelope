@@ -118,17 +118,17 @@
                     <StackPanel>
                         <TextBlock Style="{StaticResource Text.SectionTitle}" Text="{DynamicResource About.Version}" />
                         <Grid Margin="0,15,0,0">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
                             <StackPanel>
                                 <TextBlock Style="{StaticResource Text.Caption}" Text="{DynamicResource About.Version}" />
-                                <TextBlock Margin="0,4,0,0" FontSize="16" FontWeight="SemiBold" Text="{Binding Version}" />
+                                <TextBlock Margin="0,4,0,0" FontSize="16" FontWeight="SemiBold" Text="{Binding Version}" TextWrapping="Wrap" />
                             </StackPanel>
-                            <StackPanel Grid.Column="1">
+                            <StackPanel Grid.Row="1" Margin="0,14,0,0">
                                 <TextBlock Style="{StaticResource Text.Caption}" Text="{DynamicResource About.Build}" />
-                                <TextBlock Margin="0,4,0,0" FontSize="16" FontWeight="SemiBold" Text="{Binding Build}" />
+                                <TextBlock Margin="0,4,0,0" FontSize="16" FontWeight="SemiBold" Text="{Binding Build}" TextWrapping="Wrap" />
                             </StackPanel>
                         </Grid>
                         <TextBlock Margin="0,18,0,0" Style="{StaticResource Text.Caption}" Text="{DynamicResource About.Platform}" />

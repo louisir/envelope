@@ -11,9 +11,30 @@ internal static class DomainFileStateVerification
     public static async Task RunAsync()
     {
         VerifyStateNormalizationAndCounters();
+        VerifyChatDrafts();
         VerifyGroupRules();
         await VerifyFilesAndPathsAsync();
         Console.WriteLine("[PASS] Domain, file, and state verification");
+    }
+
+    private static void VerifyChatDrafts()
+    {
+        var identity = new Models.IdentityUiModel(" 🧑‍💻 Test", "root", "fingerprint", true, true, true, "device-1");
+        Equal("🧑‍💻", identity.Initial, "profile initial preserves a Unicode grapheme");
+        var original = new Models.ChatDrafts(identity.SessionKeyId);
+        original.Save("peer", "submitted");
+        original.Save("peer", "newer draft");
+        original.ClearSent("peer", "submitted");
+        Equal("newer draft", original.Read("peer"), "late send must preserve a new draft");
+        Equal("", original.Read("other"), "draft is scoped by conversation");
+        var replacement = identity with { DeviceKeyId = "device-2" };
+        Require(identity.SessionKeyId != replacement.SessionKeyId, "a restored device starts a new session");
+        var restored = new Models.ChatDrafts(replacement.SessionKeyId);
+        Equal("", restored.Read("peer"), "restored device has no draft from previous session");
+        restored.Save("peer", "newer draft");
+        original.ClearSent("peer", "newer draft");
+        Equal("", original.Read("peer"), "exact submitted draft is removed");
+        Equal("newer draft", restored.Read("peer"), "late send must not clear another session");
     }
 
     private static void VerifyStateNormalizationAndCounters()
@@ -86,7 +107,18 @@ internal static class DomainFileStateVerification
             "group dissolves when owner leaves");
         Require(GroupRules.ShouldDissolve(members.Take(2)), "group dissolves below minimum membership");
 
-        var recipients = GroupRules.MessageRecipients(group, members, "owner");
+        foreach (var policy in Enum.GetValues<GroupPolicy>())
+        {
+            var current = group with { Policy = policy };
+            Expect<InvalidOperationException>(
+                () => GroupRules.MessageRecipients(current, members, "owner"),
+                "never silently omit an eligible member without contact data");
+            Expect<InvalidOperationException>(
+                () => GroupRules.MessageRecipients(current, [members[0], members[1], members[1]], "owner"),
+                "duplicate member identity must not be silently merged");
+        }
+        var recipients = GroupRules.MessageRecipients(group,
+            [members[0], members[1], members[2], members[3] with { TrustState = GroupTrustState.Unverified }], "owner");
         SequenceEqual(["trusted"], recipients.Select(member => member.KeyId), "verified-group recipient filter");
 
         Expect<InvalidOperationException>(

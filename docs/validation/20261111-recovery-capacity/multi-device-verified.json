@@ -1,0 +1,10 @@
+{
+  "android_ack_preserves_windows_delivery": true,
+  "app_device_acceptance": false,
+  "independent_device_mailboxes": true,
+  "revocation_denied": true,
+  "revocation_replicated": true,
+  "self_mirror_logical_id": true,
+  "unknown_sender_is_explicitly_rejected": true,
+  "windows_sends_with_only_own_key": true
+}

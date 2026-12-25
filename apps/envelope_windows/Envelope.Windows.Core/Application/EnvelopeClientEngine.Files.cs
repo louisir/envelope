@@ -33,6 +33,7 @@ public sealed partial class EnvelopeClientEngine
         string mime = "application/octet-stream",
         CancellationToken cancellationToken = default)
     {
+        EnsureMultiDeviceFeatureAvailable("文件投递");
         var transferService = new FileTransferService();
         var manifest = await transferService.ScanAsync(path, mime, cancellationToken).ConfigureAwait(false);
         var verifiedChunks = await transferService.ReadVerifiedChunksAsync(
@@ -42,6 +43,7 @@ public sealed partial class EnvelopeClientEngine
         ChatMessageRecord message;
         try
         {
+            EnsureMultiDeviceFeatureAvailable("文件投递");
             var identity = RequireIdentity();
             var contact = _state.RequireContact(recipientKeyId);
             var details = new List<string>();
@@ -160,7 +162,7 @@ public sealed partial class EnvelopeClientEngine
             var group = _state.RequireGroup(groupId);
             if (!group.IsActive) throw new InvalidOperationException("群组已解散。");
             var members = _state.GroupMembers.Where(item => item.GroupId == groupId).ToArray();
-            var recipients = GroupRules.MessageRecipients(group, members, identity.KeyId);
+            var recipients = CheckedGroupRecipients(group, members, identity.KeyId);
             if (recipients.Count == 0) throw new InvalidOperationException("该群没有可投递的活跃成员。");
             ValidateGroupFileOutboxBudget(recipients.Count, manifest.TotalSize, manifest.Chunks.Count);
             var verifiedChunks = await transferService.ReadVerifiedChunksAsync(
@@ -1049,13 +1051,14 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("离线密封");
             var identity = RequireIdentity();
             var contact = _state.RequireContact(recipientKeyId);
             var messageCounter = await ReserveMessageCounterCoreAsync(cancellationToken).ConfigureAwait(false);
             var outbound = _native.EncryptOpaqueText(
                 identity.IdentityJson, contact.ContactJson, text.Trim(), messageCounter);
             var path = UniquePath(_paths.Sealed, $"envelope-{DateTime.Now:yyyyMMdd-HHmmss}-{outbound.EnvelopeId}.envelope");
-            await File.WriteAllBytesAsync(path, DecodeBase64Url(outbound.EnvelopeBase64), cancellationToken).ConfigureAwait(false);
+            await WriteNewFileAsync(path, DecodeBase64Url(outbound.EnvelopeBase64), cancellationToken).ConfigureAwait(false);
             await CommitSealedEnvelopeCoreAsync(
                     new SealedEnvelopeRecord(
                         outbound.EnvelopeId,
@@ -1077,10 +1080,12 @@ public sealed partial class EnvelopeClientEngine
         string mime = "application/octet-stream",
         CancellationToken cancellationToken = default)
     {
+        EnsureMultiDeviceFeatureAvailable("离线文件密封");
         var scan = await ScanAnySizeAsync(sourcePath, mime, cancellationToken).ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("离线文件密封");
             var identity = RequireIdentity();
             var contact = _state.RequireContact(recipientKeyId);
             var counters = await ReserveMessageCountersCoreAsync(
@@ -1202,9 +1207,9 @@ public sealed partial class EnvelopeClientEngine
         await using var input = File.OpenRead(path);
         var prefixLength = Math.Max(OfflineStreamMagic.Length, OfflineGroupStreamMagic.Length) + 2;
         var prefix = new byte[Math.Min(prefixLength, checked((int)Math.Min(input.Length, int.MaxValue)))];
-        var read = await input.ReadAsync(prefix, cancellationToken).ConfigureAwait(false);
+        await input.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false);
         input.Position = 0;
-        var prefixText = Encoding.ASCII.GetString(prefix, 0, read);
+        var prefixText = Encoding.ASCII.GetString(prefix);
         if (prefixText.StartsWith(OfflineGroupStreamMagic + "\n", StringComparison.Ordinal) ||
             prefixText.StartsWith(OfflineGroupStreamMagic + "\r\n", StringComparison.Ordinal))
         {
@@ -1213,7 +1218,10 @@ public sealed partial class EnvelopeClientEngine
         if (!prefixText.StartsWith(OfflineStreamMagic + "\n", StringComparison.Ordinal) &&
             !prefixText.StartsWith(OfflineStreamMagic + "\r\n", StringComparison.Ordinal))
         {
-            var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+            if (input.Length > MaximumOfflineEnvelopeLineCharacters)
+                throw new InvalidDataException("单条离线信封超过资源上限。");
+            var bytes = new byte[checked((int)input.Length)];
+            await input.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
             var maybeText = Encoding.UTF8.GetString(bytes).Trim();
             var encoded = maybeText.Length > 0 && maybeText.All(character =>
                 char.IsLetterOrDigit(character) || character is '-' or '_' or '+' or '/' or '=')
@@ -1225,8 +1233,8 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            input.Position = 0;
-            using var reader = new StreamReader(input, Encoding.UTF8, false, 64 * 1024, leaveOpen: true);
+            EnsureMultiDeviceFeatureAvailable("离线信封");
+            using var reader = new BoundedOfflineLineReader(input, MaximumOfflineEnvelopeLineCharacters);
             if (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) != OfflineStreamMagic)
                 throw new InvalidDataException("离线流式信封 magic 无效。");
             var manifestLine = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)
@@ -1242,11 +1250,11 @@ public sealed partial class EnvelopeClientEngine
             ValidateTransferId(GetString(map, "transfer_id"));
             var fileName = SafeFileName(GetString(map, "filename"));
             var chunkCount = GetInt32(map, "chunk_count");
+            var chunkSize = GetInt32(map, "chunk_size");
             var expectedSize = GetInt64(map, "total_size");
             var expectedHash = GetString(map, "file_sha256");
             var chunkHashes = map["chunk_sha256"].EnumerateArray().Select(item => item.GetString() ?? string.Empty).ToArray();
-            if (expectedSize < 0 || chunkCount <= 0 || chunkCount != chunkHashes.Length)
-                throw new InvalidDataException("离线 manifest 分片数量无效。");
+            ValidateOfflineChunkLayout(expectedSize, chunkSize, chunkCount, chunkHashes.Length);
             ValidateSha256(expectedHash, "离线文件整体");
             foreach (var chunkHash in chunkHashes) ValidateSha256(chunkHash, "离线文件分片");
             var output = UniquePath(_paths.Received, fileName);
@@ -1270,6 +1278,8 @@ public sealed partial class EnvelopeClientEngine
                         EnsureFreshCounter(sender.KeyId, inbound.MessageCounter);
                         if (!receivedCounters.Add(inbound.MessageCounter))
                             throw new CryptographicException($"离线流中出现重复消息计数器：{inbound.MessageCounter}。");
+                        if (inbound.PayloadBytes.Length != Math.Min(chunkSize, expectedSize - total))
+                            throw new InvalidDataException($"离线分片 {index} 大小不符合 manifest。");
                         VerifyHash(inbound.PayloadBytes, chunkHashes[index], $"离线分片 {index}");
                         total += inbound.PayloadBytes.Length;
                         wholeHash.AppendData(inbound.PayloadBytes);
@@ -1333,11 +1343,14 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("旧身份格式备份");
             var identity = RequireIdentity();
+            if (_native.RecoverIdentity(identity.DisplayName, phrase).KeyId != identity.KeyId)
+                throw new CryptographicException("恢复词与当前身份不匹配。");
             var backupJson = CreatePortableBackupJson(identity);
             var encrypted = _native.EncryptLocalBackup(phrase, backupJson);
             var path = UniquePath(_paths.Backups, $"envelope-local-backup-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-            await File.WriteAllTextAsync(path, encrypted, new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+            await WriteNewFileAsync(path, Encoding.UTF8.GetBytes(encrypted), cancellationToken).ConfigureAwait(false);
             return path;
         }
         finally { _gate.Release(); }
@@ -1356,6 +1369,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("旧身份格式备份");
             var identity = RequireIdentity();
             var messageCounter = await ReserveMessageCounterCoreAsync(cancellationToken).ConfigureAwait(false);
             var plaintext = Encoding.UTF8.GetBytes(CreatePortableBackupJson(identity));
@@ -1396,14 +1410,12 @@ public sealed partial class EnvelopeClientEngine
             var path = UniquePath(
                 _paths.Backups,
                 $"envelope-local-backup-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-            await File.WriteAllTextAsync(
-                path,
-                JsonSerializer.Serialize(wrapper, Json),
-                new UTF8Encoding(false),
-                cancellationToken).ConfigureAwait(false);
-
+            await WriteNewFileAsync(path, JsonSerializer.SerializeToUtf8Bytes(wrapper, Json), cancellationToken)
+                .ConfigureAwait(false);
+            var previousSettings = _state.Settings;
             _state.Settings = _state.Settings with { AutoBackupLastAtUnixMs = createdAt };
-            await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
+            try { await PersistCoreAsync(cancellationToken).ConfigureAwait(false); }
+            catch { _state.Settings = previousSettings; throw; }
             PruneLocalBackups(_state.Settings.AutoBackupRetentionCount, path);
             return path;
         }
@@ -1415,6 +1427,7 @@ public sealed partial class EnvelopeClientEngine
         string backupPath,
         CancellationToken cancellationToken = default)
     {
+        EnsureMultiDeviceFeatureAvailable("旧身份格式恢复");
         var phrase = RecoveryPhrase.Parse(recoveryPhrase);
         var encrypted = await File.ReadAllTextAsync(backupPath, cancellationToken).ConfigureAwait(false);
         IdentitySummary? recoveredFromWrapper = null;
@@ -1423,6 +1436,21 @@ public sealed partial class EnvelopeClientEngine
         var backup = ParseLocalBackup(plaintext);
         var recovered = recoveredFromWrapper ?? _native.RecoverIdentity(backup.DisplayName, phrase);
         if (recovered.KeyId != backup.IdentityKeyId) throw new CryptographicException("恢复词身份与备份身份不匹配。");
+        var contactIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var contact in backup.Contacts)
+        {
+            if (!contactIds.Add(contact.KeyId) || contact.KeyId == recovered.KeyId ||
+                _native.ParseContact(contact.ContactJson).KeyId != contact.KeyId)
+                throw new InvalidDataException("备份中存在重复、自身或公钥不匹配的联系人。");
+        }
+        var members = new HashSet<(string GroupId, string KeyId)>();
+        var groups = backup.Groups.Select(group => group.GroupId).ToHashSet(StringComparer.Ordinal);
+        foreach (var member in backup.GroupMembers)
+        {
+            if (!groups.Contains(member.GroupId) || !members.Add((member.GroupId, member.KeyId)) ||
+                _native.ParseContact(member.ContactJson).KeyId != member.KeyId)
+                throw new InvalidDataException("备份中的群成员重复、群组缺失或公钥不匹配。");
+        }
         var validatedBackupEvents = ValidatePortableGroupEvents(
             backup.Groups,
             backup.GroupMembers,
@@ -1431,6 +1459,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("旧身份格式恢复");
             var previousState = CloneClientStateCore(_state);
             ManagedPlaintextQuarantine? quarantine = null;
             try
@@ -1480,6 +1509,7 @@ public sealed partial class EnvelopeClientEngine
                 ? _state.DeferredMailboxEnvelopes.ToArray()
                 : Array.Empty<DeferredMailboxEnvelopeRecord>();
             _state.Identity = SecureIdentityRecord.FromSummary(recovered);
+            ResetLegacyIdentitySessionCore(sameIdentity);
             _state.Settings = backup.Settings.Normalize() with
             {
                 // Local authentication policy and retained-secret choices are
@@ -1585,10 +1615,20 @@ public sealed partial class EnvelopeClientEngine
             throw new CryptographicException("离线信封身份与本机联系人不一致。");
     }
 
+    private static void ValidateOfflineChunkLayout(long size, int chunkSize, int count, int hashCount)
+    {
+        if (size < 0 || chunkSize <= 0 || chunkSize > FileTransferService.DefaultChunkBytes ||
+            count <= 0 || count > MaximumOfflineGroupChunks || count != hashCount ||
+            count != (size == 0 ? 1 : 1 + (size - 1) / chunkSize))
+            throw new InvalidDataException("离线 manifest 大小与分片数量不一致。");
+    }
+
     private static async Task<FileTransferManifest> ScanAnySizeAsync(string path, string mime, CancellationToken cancellationToken)
     {
         var file = new FileInfo(path);
         if (!file.Exists) throw new FileNotFoundException("待密封文件不存在。", path);
+        if (file.Length > (long)MaximumOfflineGroupChunks * FileTransferService.DefaultChunkBytes)
+            throw new InvalidOperationException("待密封文件分片数量超过资源上限。");
         var chunks = new List<FileChunkDescriptor>();
         using var whole = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         await foreach (var chunk in ReadAnySizeChunksAsync(path, cancellationToken))

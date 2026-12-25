@@ -24,6 +24,7 @@ public sealed class EnvelopeP2pTransport : IAsyncDisposable
     public static readonly TimeSpan FastAttemptTimeout = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan ListenerFrameTimeout = TimeSpan.FromSeconds(15);
     public const int MaximumConcurrentConnections = 16;
+    internal static bool LoopbackOnlyForVerification { get; set; }
 
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _connectionSlots = new(MaximumConcurrentConnections, MaximumConcurrentConnections);
@@ -78,12 +79,13 @@ public sealed class EnvelopeP2pTransport : IAsyncDisposable
 
             await StopCoreAsync().ConfigureAwait(false);
 
-            var listener = new TcpListener(IPAddress.Any, 0);
+            var listener = new TcpListener(LoopbackOnlyForVerification ? IPAddress.Loopback : IPAddress.Any, 0);
             try
             {
                 listener.Start();
                 var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-                var addresses = LocalIpv4Addresses();
+                IReadOnlyList<string> addresses = LoopbackOnlyForVerification
+                    ? [IPAddress.Loopback.ToString()] : LocalIpv4Addresses();
                 var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 var ticket = new EnvelopeP2pTicket(
                     deviceId,

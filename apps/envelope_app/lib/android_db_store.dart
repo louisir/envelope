@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:sqflite_sqlcipher/sqflite.dart';
 import 'android_chat_store.dart';
+import 'android_group_delivery.dart';
 import 'android_mailbox_reliability.dart';
 import 'android_relay_ha_store.dart';
+import 'android_multi_device.dart';
 
 class AndroidDbStore {
   AndroidDbStore._()
@@ -30,35 +33,809 @@ class AndroidDbStore {
   static final AndroidDbStore instance = AndroidDbStore._();
 
   Database? _db;
+  Future<void>? _initializing;
   Future<Database>? _opening;
 
   bool get isOpen => _db != null;
 
   AndroidRelayHaStore get relayHa => AndroidRelayHaStore(_getDb());
 
-  Future<void> init(String password) async {
-    if (_db != null) return;
-    final opening = _opening;
-    if (opening != null) {
-      final db = await opening;
-      if (_db == null && identical(_opening, opening)) {
-        _db = db;
+  Future<void> stageMultiDeviceOutgoing({
+    required AndroidMessageRecord? message,
+    required Map<String, Object?> event,
+    required List<RelayOutgoingEnvelope> envelopes,
+    Map<String, ({String account, String contact, String binding})>? recipients,
+    String? contactSyncStamp,
+  }) async {
+    await relayHa.stageOutgoing(
+      envelopes,
+      persistBusiness: (txn) async {
+        // Commit the proof keys and device-to-account links with the complete
+        // fanout. This avoids two extra SQLCipher commits per recipient.
+        if (recipients != null) {
+          final ids = envelopes.map((e) => e.recipientKeyId).toSet();
+          if (ids.length != envelopes.length || recipients.length != ids.length) {
+            throw StateError('Unexpected device fanout');
+          }
+          final previous = await _readMetadata(txn, {
+            for (final id in ids) ...[
+              'relay_ha_contact:$id',
+              'multi-device-recipient:$id',
+              'multi-device-binding:$id',
+            ],
+          });
+          for (final envelope in envelopes) {
+            final id = envelope.recipientKeyId;
+            final owner = recipients[id];
+            if (owner == null || owner.account.isEmpty || owner.binding.isEmpty ||
+                (event['sender_account_id'] != owner.account &&
+                    event['recipient_account_id'] != owner.account) ||
+                multiDeviceMap(jsonDecode(owner.contact))['key_id'] != id) {
+              throw StateError('Missing authorized recipient metadata');
+            }
+            final pin = jsonDecode(owner.binding);
+            if (pin is! List || pin.length != 4 || pin[0] != owner.account ||
+                pin[1] != id || pin[2] is! String || pin[2] == '' ||
+                pin[3] is! int || (pin[3] as int) < 1) {
+              throw StateError('Invalid device recipient binding');
+            }
+            final proof = previous['relay_ha_contact:$id'];
+            final root = previous['multi-device-recipient:$id'];
+            final binding = previous['multi-device-binding:$id'];
+            if ((root != null && root != owner.account) ||
+                (binding != null && binding != owner.binding) ||
+                (proof != null && proof != owner.contact &&
+                    multiDeviceCanonical(jsonDecode(proof)) !=
+                        multiDeviceCanonical(jsonDecode(owner.contact)))) {
+              throw StateError('Conflicting device proof or owner');
+            }
+            if (proof == null) {
+              await _writeMetadata(txn, 'relay_ha_contact:$id', owner.contact);
+            }
+            if (root == null) {
+              await _writeMetadata(txn, 'multi-device-recipient:$id', owner.account);
+            }
+            if (binding == null) {
+              await _writeMetadata(txn, 'multi-device-binding:$id', owner.binding);
+            }
+          }
+        }
+        await _rememberMultiDeviceEvent(txn, event);
+        if (event['event_kind'] == 'read_sync') {
+          await _finishReadSync(txn, multiDeviceReadIds(
+            event, event['sender_account_id'] as String,
+          ));
+        }
+        if (contactSyncStamp != null && event['event_kind'] == 'contact_sync') {
+          await _finishContactSync(txn, contactSyncStamp);
+        }
+        if (message != null) {
+          await txn.insert(
+            'messages',
+            message.toJson(),
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      },
+    );
+  }
+
+  Future<({String account, String contact, String? binding})?> multiDeviceRecipient(
+    String deviceKeyId,
+  ) async {
+    final keys = await _readMetadata(_getDb(), {
+      'multi-device-recipient:$deviceKeyId',
+      'multi-device-binding:$deviceKeyId',
+      'relay_ha_contact:$deviceKeyId',
+    });
+    final account = keys['multi-device-recipient:$deviceKeyId'];
+    final contact = keys['relay_ha_contact:$deviceKeyId'];
+    return account == null || contact == null
+        ? null
+        : (
+            account: account,
+            contact: contact,
+            binding: keys['multi-device-binding:$deviceKeyId'],
+          );
+  }
+
+  @visibleForTesting
+  Future<void> rememberMultiDeviceRecipientAccount(
+    String deviceKeyId,
+    String accountKeyId,
+  ) => _getDb().transaction((txn) async {
+    final key = 'multi-device-recipient:$deviceKeyId';
+    final prior = (await _readMetadata(txn, {key}))[key];
+    if (prior != null && prior != accountKeyId) {
+      throw StateError('Conflicting device owner');
+    }
+    await _writeMetadata(txn, key, accountKeyId);
+  });
+
+  static String _eventKey(Map<String, Object?> event) =>
+      'multi-device-event:${event['sender_account_id']}:${event['logical_message_id']}';
+
+  Future<bool> _rememberMultiDeviceEvent(
+    DatabaseExecutor txn,
+    Map<String, Object?> event, {
+    Map<String, String>? metadata,
+    Batch? batch,
+  }) async {
+    final key = _eventKey(event);
+    final hash = crypto.sha256
+        .convert(utf8.encode(multiDeviceCanonical(event)))
+        .toString();
+    final old = metadata ?? await _readMetadata(txn, {key});
+    if (old[key] != null) {
+      if (old[key] != hash) {
+        throw const AndroidMultiDeviceRejected(
+          'logical_id_conflict',
+          'Conflicting authenticated logical message',
+        );
       }
-      return;
+      return false;
+    }
+    await _writeMetadata(txn, key, hash, batch: batch);
+    return true;
+  }
+
+  /// Device transport replay, logical deduplication, business effects and the
+  /// HA delivery descriptor commit together before any delivery signature.
+  Future<bool> commitMultiDeviceIncoming({
+    required Map<String, Object?> opened,
+    required String envelopeBase64,
+    AndroidMessageRecord? message,
+    List<Map<String, Object?>> contacts = const [],
+    bool recordRelayReceipt = true,
+    AndroidContactRecord? provisionalContact,
+    AndroidContactRecord? authorizedContact,
+    void Function(String phase)? onPhase,
+  }) async {
+    final event = multiDeviceMap(opened['event']);
+    final sender = opened['sender_key_id'] as String;
+    final id = opened['envelope_id'] as String;
+    final inboxKey = _inboxKey(sender, id);
+    final counterKey =
+        'multi-device-counter:${opened['recipient_key_id']}:$sender:${opened['message_counter']}';
+    if (recordRelayReceipt && envelopeBase64.isEmpty) {
+      throw const FormatException('Missing multi-device ciphertext');
+    }
+    return _getDb().transaction((txn) async {
+      onPhase?.call('sql_tx_begin_ms');
+      // These independent keys share one SQLCipher transaction snapshot.
+      // Keep the receive deadline check after the business writes.
+      final keys = {
+        counterKey,
+        _eventKey(event),
+        if (message?.direction == 'incoming') '$_earlyRead${message!.envelopeId}',
+        if (recordRelayReceipt) inboxKey,
+        if (recordRelayReceipt) 'multi-device-inbox:$id',
+      };
+      final ordinaryChat =
+          recordRelayReceipt &&
+          event['event_kind'] == 'chat_text' &&
+          provisionalContact == null &&
+          contacts.isEmpty;
+      RelayPriorOutcome? priorOutcome;
+      var storedMessage = message;
+      late final Map<String, String> prior;
+      if (message != null && ordinaryChat) {
+        final args = keys.toList();
+        final snapshot = await AndroidRelayHaStore.readIncomingChecks(
+          txn,
+          senderKeyId: sender,
+          recipientKeyId: opened['recipient_key_id'] as String,
+          envelopeId: id,
+          addChecks: (batch) {
+            batch.query(
+              'metadata',
+              columns: ['key', 'value'],
+              where: _metadataKeysWhere(args.length),
+              whereArgs: args,
+            );
+            if (authorizedContact != null) {
+              batch.query(
+                'contacts',
+                columns: ['key_id', 'display_name', 'contact_json', 'remark'],
+                where: 'key_id = ?',
+                whereArgs: [authorizedContact.keyId],
+                limit: 1,
+              );
+            }
+          },
+        );
+        prior = _metadataValues(snapshot.checks.first);
+        priorOutcome = snapshot.outcome;
+        if (authorizedContact != null) {
+          // Authorization still used the local contact before open(). Never
+          // trust a stale key if the contact changed during verification.
+          final rows = snapshot.checks[1];
+          if (rows.isEmpty) {
+            throw const FormatException('Message account is not a known contact');
+          }
+          final current = AndroidContactRecord.fromJson(rows.single);
+          if (current.keyId != event['sender_account_id'] ||
+              current.keyId != message.peerKeyId ||
+              current.contactJson != authorizedContact.contactJson) {
+            throw StateError('Contact changed during envelope verification');
+          }
+          if (current.displayLabel != message.peerDisplayName) {
+            storedMessage = message.copyWith(peerDisplayName: current.displayLabel);
+          }
+        }
+      } else {
+        if (authorizedContact != null) {
+          throw StateError('Unexpected inbox contact binding');
+        }
+        prior = await _readMetadata(txn, keys);
+      }
+      onPhase?.call('sql_reads_ready_ms');
+      if (prior[counterKey] != null &&
+          prior[counterKey] != opened['envelope_id']) {
+        throw const AndroidMultiDeviceRejected(
+          'counter_replay',
+          'Device message counter replay',
+        );
+      }
+      // Batch platform calls within this one envelope's transaction. Never
+      // acknowledge or advance a counter on a partially successful batch.
+      final business = txn.batch();
+      final fresh = await _rememberMultiDeviceEvent(
+        txn,
+        event,
+        metadata: prior,
+        batch: business,
+      );
+      if (fresh) {
+        if (event['event_kind'] == 'read_sync') {
+          final ids = multiDeviceReadIds(event, event['recipient_account_id'] as String);
+          final existing = await _readMetadata(txn, {
+            for (final id in ids) 'multi-device-event:$id',
+          });
+          for (final id in ids) {
+            if (existing.containsKey('multi-device-event:$id')) {
+              business.update('messages', {'is_read': 1},
+                  where: 'envelope_id = ? AND direction = ?',
+                  whereArgs: [id, 'incoming']);
+            } else {
+              business.insert('metadata', {'key': '$_earlyRead$id', 'value': '1'},
+                  conflictAlgorithm: ConflictAlgorithm.ignore);
+            }
+          }
+        }
+        if (storedMessage != null) {
+          final earlyKey = '$_earlyRead${storedMessage.envelopeId}';
+          if (storedMessage.direction == 'incoming' && prior[earlyKey] == '1') {
+            storedMessage = storedMessage.copyWith(isRead: true);
+            business.delete('metadata', where: 'key = ?', whereArgs: [earlyKey]);
+          }
+          business.insert(
+            'messages',
+            storedMessage.toJson(),
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+        // A mirror can supply a display contact but has no authoritative
+        // revision. Never let it override a tombstone or mint a competing edit.
+        if (provisionalContact != null) {
+          final id = provisionalContact.keyId;
+          final key = 'multi-device-contact-payload:$id';
+          final old = await _readMetadata(txn, {key});
+          if (old[key] == null &&
+              (await txn.query(
+                'contacts',
+                columns: ['key_id'],
+                where: 'key_id = ?',
+                whereArgs: [id],
+              )).isEmpty) {
+            await txn.insert('contacts', provisionalContact.toJson());
+            await _writeMetadata(
+              txn,
+              'multi-device-contact-provisional:$id',
+              '1',
+            );
+          }
+        }
+        for (final rawItem in contacts) {
+          if (event['event_kind'] == 'contact_sync' &&
+              multiDeviceMap(rawItem['contact'])['key_id'] ==
+                  event['recipient_account_id']) {
+            continue;
+          }
+          final item = normalizeMultiDeviceContact(rawItem);
+          final contact = multiDeviceMap(item['contact']);
+          final id = contact['key_id'] as String;
+          final stampKey = 'multi-device-contact:$id';
+          final stamp = multiDeviceContactStamp(item);
+          final payloadKey = 'multi-device-contact-payload:$id';
+          final old = await _readMetadata(txn, {
+            stampKey,
+            payloadKey,
+            'multi-device-logical-clock',
+          });
+          final record = AndroidContactRecord(
+            keyId: id,
+            displayName: contact['display_name'] as String,
+            contactJson: jsonEncode(contact),
+            remark: item['remark'] as String?,
+          );
+          final provisionalKey = 'multi-device-contact-provisional:$id';
+          final observed = max(
+            int.tryParse(old['multi-device-logical-clock'] ?? '') ?? 0,
+            (item['revision'] as num).toInt(),
+          );
+          await _writeMetadata(
+            txn,
+            'multi-device-logical-clock',
+            observed.toString(),
+          );
+          if (old[stampKey] == stamp &&
+              old[payloadKey] != null &&
+              multiDeviceCanonical(jsonDecode(old[payloadKey]!)) !=
+                  multiDeviceCanonical(item)) {
+            throw const AndroidMultiDeviceRejected(
+              'contact_revision_conflict',
+              'Conflicting contact at the same logical revision',
+            );
+          }
+          if (old[stampKey] != null && old[stampKey]!.compareTo(stamp) >= 0) {
+            continue;
+          }
+          await txn.delete(
+            'metadata',
+            where: 'key = ?',
+            whereArgs: [provisionalKey],
+          );
+          if (item['deleted'] == true) {
+            await txn.delete('contacts', where: 'key_id = ?', whereArgs: [id]);
+          } else {
+            await txn.insert(
+              'contacts',
+              record.toJson(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+          await _writeMetadata(txn, stampKey, stamp);
+          await _writeMetadata(
+            txn,
+            'multi-device-contact-payload:$id',
+            jsonEncode(item),
+          );
+        }
+      }
+      if (prior[counterKey] == null) {
+        await _writeMetadata(txn, counterKey, id, batch: business);
+      }
+      final raw = recordRelayReceipt ? prior[inboxKey] : null;
+      final deadline = raw == null
+          ? null
+          : multiDeviceMap(jsonDecode(raw))['not_after'] as int?;
+      // Only the unambiguous first delivery of a normal, bounded chat uses
+      // a single ordered write batch. Keep the old path for every replay,
+      // earlier outcome, provisional contact, sync, offline and legacy row.
+      final combineWrites =
+          ordinaryChat &&
+          fresh &&
+          prior[counterKey] == null &&
+          priorOutcome?.isNew == true &&
+          prior['multi-device-inbox:$id'] == null &&
+          deadline != null;
+      if (!combineWrites && (fresh || prior[counterKey] == null)) {
+        await business.commit(noResult: true);
+      }
+      if (!combineWrites) onPhase?.call('sql_business_ready_ms');
+      if (recordRelayReceipt) {
+        final receivedAt = DateTime.now().millisecondsSinceEpoch;
+        _checkDeliveryDeadline(receivedAt, deadline);
+        final delivery = combineWrites ? business : txn.batch();
+        await AndroidRelayHaStore.recordOutcomeInTransaction(
+          txn,
+          batch: delivery,
+          priorOutcome: priorOutcome,
+          stampAfterBusinessWrites: combineWrites,
+          senderKeyId: sender,
+          recipientKeyId: opened['recipient_key_id'] as String,
+          envelopeId: id,
+          envelopeBase64: envelopeBase64,
+          receivedAt: receivedAt,
+          onPreviouslyRejected: () => throw const AndroidMultiDeviceRejected(
+            'previously_rejected',
+            'Envelope was already rejected by this device',
+          ),
+        );
+        await _removeMultiDeviceInboxItem(
+          txn,
+          opened,
+          metadata: prior,
+          batch: delivery,
+        );
+        if (combineWrites) {
+          onPhase?.call('sql_combined_begin_ms');
+          final writtenAt = await AndroidRelayHaStore.flushChatDelivery(
+            delivery,
+            senderKeyId: sender,
+            recipientKeyId: opened['recipient_key_id'] as String,
+            envelopeId: id,
+          );
+          onPhase?.call('sql_delivery_ready_ms');
+          final finishedAt = DateTime.now().millisecondsSinceEpoch;
+          _checkDeliveryDeadline(writtenAt, deadline);
+          _checkDeliveryDeadline(finishedAt, deadline);
+          if (writtenAt < receivedAt || finishedAt < writtenAt) {
+            throw StateError('Database receipt clock moved backwards');
+          }
+        } else {
+          await delivery.commit(noResult: true);
+          onPhase?.call('sql_delivery_ready_ms');
+        }
+      }
+      return fresh;
+    });
+  }
+
+  static void _checkDeliveryDeadline(int timestamp, int? deadline) {
+    if (deadline != null && timestamp >= deadline) {
+      throw const AndroidMultiDeviceRejected(
+        'expired',
+        'Mailbox envelope expired before durable acceptance',
+      );
+    }
+  }
+
+  static String _inboxKey(String sender, String id) =>
+      'multi-device-inbox:${jsonEncode([sender, id])}';
+
+  Future<void> _removeMultiDeviceInboxItem(
+    DatabaseExecutor txn,
+    Map<String, Object?> envelope, {
+    Map<String, String>? metadata,
+    Batch? batch,
+  }) async {
+    final sender = envelope['sender_key_id'] as String;
+    final id = envelope['envelope_id'] as String;
+    final target = batch ?? txn.batch();
+    target.delete(
+      'metadata',
+      where: 'key = ?',
+      whereArgs: [_inboxKey(sender, id)],
+    );
+    // Existing in-flight rows predate the composite mailbox key.
+    final oldKey = 'multi-device-inbox:$id';
+    final old = (metadata ?? await _readMetadata(txn, {oldKey}))[oldKey];
+    if (old != null &&
+        multiDeviceMap(jsonDecode(old))['sender_key_id'] == sender) {
+      target.delete('metadata', where: 'key = ?', whereArgs: [oldKey]);
+    }
+    if (batch == null) await target.commit(noResult: true);
+  }
+
+  Future<void> queueMultiDeviceIncoming({
+    required String envelopeId,
+    required String senderKeyId,
+    required String envelopeBase64,
+    int? notAfter,
+    Batch? batch,
+  }) async {
+    final target = batch ?? _getDb().batch();
+    target.insert('metadata', {
+      'key': _inboxKey(senderKeyId, envelopeId),
+      'value': jsonEncode({
+        'envelope_id': envelopeId,
+        'sender_key_id': senderKeyId,
+        'envelope_b64': envelopeBase64,
+        'not_after': ?notAfter,
+      }),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    if (batch == null) await target.commit(noResult: true);
+  }
+
+  Future<void> rejectMultiDeviceIncoming(
+    Map<String, Object?> envelope,
+    String recipientKeyId,
+    AndroidMultiDeviceRejected error,
+  ) async {
+    final body = envelope['envelope_b64'] as String;
+    final bytes = base64Url.decode(base64Url.normalize(body));
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _getDb().transaction((txn) async {
+      await txn.insert(
+        'mailbox_quarantine',
+        AndroidMailboxQuarantineRecord(
+          envelopeId: envelope['envelope_id'] as String,
+          senderKeyId: envelope['sender_key_id'] as String,
+          reasonCode: error.reasonCode,
+          reasonDetail: sanitizeAndroidMailboxFailureDetail(error.message),
+          envelopeSha256: crypto.sha256.convert(bytes).toString(),
+          envelopeSizeBytes: bytes.length,
+          quarantinedAtUnixMs: now,
+        ).toJson(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      final deadline = envelope['not_after'] as int?;
+      if (deadline == null || now < deadline) {
+        await AndroidRelayHaStore.recordOutcomeInTransaction(
+          txn,
+          senderKeyId: envelope['sender_key_id'] as String,
+          recipientKeyId: recipientKeyId,
+          envelopeId: envelope['envelope_id'] as String,
+          envelopeBase64: body,
+          receivedAt: now,
+          outcome: 'rejected',
+          reasonCode: error.reasonCode,
+        );
+      }
+      await txn.rawDelete(
+        '''
+        DELETE FROM mailbox_quarantine WHERE rowid IN (
+          SELECT rowid FROM mailbox_quarantine
+          ORDER BY quarantined_at_unix_ms DESC, rowid DESC LIMIT -1 OFFSET ?
+        )
+      ''',
+        [androidMaximumMailboxQuarantineRecords],
+      );
+      await _removeMultiDeviceInboxItem(txn, envelope);
+    });
+  }
+
+  // Keep the expression and predicate identical to the partial index. NOCASE
+  // includes every ASCII prefix matched by SQLite's default LIKE. The original
+  // LIKE still decides membership, including on case-sensitive connections.
+  static const _inboxPrefix = 'multi-device-inbox:';
+  static const _inboxPrefixExpression = 'substr(key,1,19) COLLATE NOCASE';
+  static const _inboxPrefixCondition =
+      "$_inboxPrefixExpression = '$_inboxPrefix'";
+
+  Future<List<Map<String, Object?>>> pendingMultiDeviceIncoming() async {
+    final rows = await _getDb().query(
+      'metadata',
+      columns: ['value'],
+      where: 'key LIKE ? AND $_inboxPrefixCondition',
+      whereArgs: ['$_inboxPrefix%'],
+      orderBy: 'rowid ASC',
+    );
+    return [
+      for (final row in rows)
+        multiDeviceMap(jsonDecode(row['value'] as String)),
+    ];
+  }
+
+  Future<Map<String, int>> processMultiDeviceInbox({
+    required String recipientKeyId,
+    required Future<bool> Function(
+      Map<String, Object?> envelope,
+      Map<String, Object?>? next,
+    ) importEnvelope,
+    void Function(Map<String, Object?>, Object, bool)? report,
+  }) async {
+    var imported = 0;
+    var duplicates = 0;
+    var quarantined = 0;
+    var deferred = 0;
+    final pending = await pendingMultiDeviceIncoming();
+    for (final (index, envelope) in pending.indexed) {
+      try {
+        final deadline = envelope['not_after'] as int?;
+        if (deadline != null &&
+            DateTime.now().millisecondsSinceEpoch >= deadline) {
+          throw const AndroidMultiDeviceRejected(
+            'expired',
+            'Mailbox envelope expired before processing',
+          );
+        }
+        final next = index + 1 < pending.length ? pending[index + 1] : null;
+        if (await importEnvelope(envelope, next)) {
+          imported++;
+        } else {
+          duplicates++;
+        }
+      } on AndroidMultiDeviceRejected catch (error) {
+        try {
+          await rejectMultiDeviceIncoming(envelope, recipientKeyId, error);
+          quarantined++;
+          report?.call(envelope, error, true);
+        } catch (persistenceError) {
+          deferred++;
+          report?.call(envelope, persistenceError, false);
+        }
+      } catch (error) {
+        deferred++;
+        report?.call(envelope, error, false);
+      }
+    }
+    return {
+      'imported': imported,
+      'duplicates': duplicates,
+      'quarantined': quarantined,
+      'deferred_remaining': deferred,
+    };
+  }
+
+  Future<void> _touchMultiDeviceContactInExecutor(
+    DatabaseExecutor txn,
+    String keyId,
+    String authorDeviceId,
+  ) async {
+    final rows = await txn.query(
+      'contacts',
+      where: 'key_id = ?',
+      whereArgs: [keyId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return;
+    final contact = AndroidContactRecord.fromJson(rows.single);
+    final key = 'multi-device-contact-payload:$keyId';
+    final old = await _readMetadata(txn, {key, 'multi-device-logical-clock'});
+    final previous = old[key] == null
+        ? 0
+        : (multiDeviceMap(jsonDecode(old[key]!))['revision'] as num).toInt();
+    final revision =
+        max(
+          previous,
+          int.tryParse(old['multi-device-logical-clock'] ?? '') ?? 0,
+        ) +
+        1;
+    final item = {
+      'contact': jsonDecode(contact.contactJson),
+      'remark': contact.remark,
+      'revision': revision,
+      'author_device_id': authorDeviceId,
+      'deleted': false,
+    };
+    final stamp = multiDeviceContactStamp(item);
+    await txn.delete(
+      'metadata',
+      where: 'key = ?',
+      whereArgs: ['multi-device-contact-provisional:$keyId'],
+    );
+    await _writeMetadata(txn, key, jsonEncode(item));
+    await _writeMetadata(txn, 'multi-device-contact:$keyId', stamp);
+    await _writeMetadata(txn, _pendingContactSync, stamp);
+    await _writeMetadata(
+      txn,
+      'multi-device-logical-clock',
+      revision.toString(),
+    );
+  }
+
+  Future<void> touchMultiDeviceContact(String keyId, String authorDeviceId) =>
+      _getDb().transaction(
+        (txn) => _touchMultiDeviceContactInExecutor(txn, keyId, authorDeviceId),
+      );
+
+  static const _pendingContactSync = 'multi-device-contact-dirty';
+
+  Future<String?> pendingContactSync() async => (await _readMetadata(_getDb(), {
+    _pendingContactSync,
+  }))[_pendingContactSync];
+
+  // Clear the marker only when this exact revision has been queued durably
+  // (or the directory confirms there are no linked devices).
+  Future<void> _finishContactSync(
+    DatabaseExecutor executor,
+    String stamp,
+  ) async {
+    await executor.delete(
+      'metadata',
+      where: 'key = ? AND value = ?',
+      whereArgs: [_pendingContactSync, stamp],
+    );
+  }
+
+  Future<void> finishContactSyncWithoutPeers(String stamp) =>
+      _finishContactSync(_getDb(), stamp);
+
+  Future<void> updateMultiDeviceContactRemark(
+    String keyId,
+    String remark,
+    String authorDeviceId,
+  ) => _getDb().transaction((txn) async {
+    await txn.update(
+      'contacts',
+      {'remark': remark.trim().isEmpty ? null : remark.trim()},
+      where: 'key_id = ?',
+      whereArgs: [keyId],
+    );
+    await _touchMultiDeviceContactInExecutor(txn, keyId, authorDeviceId);
+  });
+
+  Future<List<Map<String, Object?>>> multiDeviceContactSnapshot(
+    String authorDeviceId, {
+    String? localAccountId,
+  }) async {
+    for (final contact in await getContacts()) {
+      if (contact.keyId == localAccountId) continue;
+      final key = 'multi-device-contact-payload:${contact.keyId}';
+      final provisional = 'multi-device-contact-provisional:${contact.keyId}';
+      final old = await _readMetadata(_getDb(), {key, provisional});
+      if (old[key] == null && old[provisional] == null) {
+        await touchMultiDeviceContact(contact.keyId, authorDeviceId);
+      }
+    }
+    final rows = await _getDb().query(
+      'metadata',
+      columns: ['value'],
+      where: 'key LIKE ? AND key <> ?',
+      whereArgs: [
+        'multi-device-contact-payload:%',
+        'multi-device-contact-payload:$localAccountId',
+      ],
+      orderBy: 'key ASC',
+    );
+    return [
+      for (final row in rows)
+        multiDeviceMap(jsonDecode(row['value'] as String)),
+    ];
+  }
+
+  Future<bool> deleteMultiDeviceContact(String keyId, String authorDeviceId) =>
+      _getDb().transaction((txn) async {
+        final present = await txn.query(
+          'contacts',
+          columns: ['key_id'],
+          where: 'key_id = ?',
+          whereArgs: [keyId],
+        );
+        if (present.isEmpty) return false;
+        await _touchMultiDeviceContactInExecutor(txn, keyId, authorDeviceId);
+        final key = 'multi-device-contact-payload:$keyId';
+        final stored = await _readMetadata(txn, {key});
+        final item = {
+          ...multiDeviceMap(jsonDecode(stored[key]!)),
+          'deleted': true,
+        };
+        await _writeMetadata(txn, key, jsonEncode(item));
+        await _writeMetadata(
+          txn,
+          'multi-device-contact:$keyId',
+          multiDeviceContactStamp(item),
+        );
+        await txn.delete('contacts', where: 'key_id = ?', whereArgs: [keyId]);
+        return true;
+      });
+
+  Future<bool> hasMultiDeviceContactTombstone(String keyId) async {
+    final key = 'multi-device-contact-payload:$keyId';
+    final stored = await _readMetadata(_getDb(), {key});
+    return stored[key] != null &&
+        multiDeviceMap(jsonDecode(stored[key]!))['deleted'] == true;
+  }
+
+  Future<void> init(String password) => ensureOpen(() async => password);
+
+  // Startup identity and chat reads share the entire attempt, including the
+  // Android Keystore request. Never store a password or a password future.
+  Future<void> ensureOpen(Future<String> Function() readPassword) {
+    if (_db != null) return Future<void>.value();
+    final pending = _initializing;
+    if (pending != null) return pending;
+
+    late final Future<void> attempt;
+    void checkActive() {
+      if (!identical(_initializing, attempt)) {
+        throw StateError('Database closed during initialization.');
+      }
     }
 
-    final nextOpening = _open(password);
-    _opening = nextOpening;
-    try {
-      final db = await nextOpening;
-      if (identical(_opening, nextOpening)) {
+    // Publish the attempt before invoking even a synchronous/throwing reader.
+    attempt = Future<void>.microtask(() async {
+      try {
+        checkActive();
+        final password = await readPassword();
+        checkActive();
+        final opening = _open(password);
+        _opening = opening;
+        final db = await opening;
+        checkActive();
         _db = db;
+      } finally {
+        if (identical(_initializing, attempt)) {
+          _opening = null;
+          _initializing = null;
+        }
       }
-    } finally {
-      if (identical(_opening, nextOpening)) {
-        _opening = null;
-      }
-    }
+    });
+    _initializing = attempt;
+    return attempt;
   }
 
   Future<Database> _open(String password) async {
@@ -246,6 +1023,31 @@ class AndroidDbStore {
           }
         },
         onOpen: (db) async {
+          await db.execute('''
+            CREATE INDEX IF NOT EXISTS idx_metadata_pending_inbox
+            ON metadata($_inboxPrefixExpression)
+            WHERE $_inboxPrefixCondition
+          ''');
+          await db.execute('''
+            CREATE INDEX IF NOT EXISTS idx_relay_ha_outbox_logical
+            ON relay_ha_outbox(logical_message_id, sender_key_id)
+          ''');
+          // Install after any legacy counter backfill, also on existing v15
+          // stores. Keep the two status indexes small as history grows.
+          await db.execute('''
+            CREATE INDEX IF NOT EXISTS idx_messages_peer_created
+            ON messages(peer_key_id, created_at_unix_ms DESC)
+          ''');
+          await db.execute('''
+            CREATE INDEX IF NOT EXISTS idx_messages_unread
+            ON messages(direction, peer_key_id, conversation_id)
+            WHERE is_read = 0
+          ''');
+          await db.execute('''
+            CREATE INDEX IF NOT EXISTS idx_messages_pending
+            ON messages(delivery_status, direction)
+            WHERE delivery_status = '${AndroidDeliveryStatus.pending}'
+          ''');
           await _normalizeMailboxReliability(
             db,
             DateTime.now().millisecondsSinceEpoch,
@@ -581,6 +1383,9 @@ class AndroidDbStore {
   }
 
   Future<void> close() async {
+    // Discard a pending key read. If native open already started, close its
+    // handle below and prevent the previous attempt publishing it again.
+    _initializing = null;
     final opening = _opening;
     _opening = null;
     final db = _db;
@@ -602,15 +1407,81 @@ class AndroidDbStore {
     return db;
   }
 
+  // Only batch adjacent reads. The caller can deactivate groups, load a page
+  // and migrate the message counter between these two phases. apply() does
+  // not start a transaction and the first query error aborts the batch.
+  static const _contactOrder =
+      "CASE WHEN remark IS NULL OR remark = '' THEN display_name ELSE remark END ASC";
+  static const _groupOrder =
+      "is_active DESC, CASE WHEN name IS NULL OR name = '' THEN group_id ELSE name END ASC";
+  static const _groupMemberOrder =
+      "group_id ASC, CASE role WHEN 'owner' THEN 0 ELSE 1 END ASC, display_name ASC";
+  static const _sealHistoryOrder = 'created_at_unix_ms DESC';
+  static const _defaultSealHistoryLimit = 100;
+
+  static List<Map<String, Object?>> _refreshRows(Object? result) =>
+      (result as List).cast<Map<String, Object?>>();
+
+  Future<
+    ({
+      List<AndroidContactRecord> contacts,
+      List<AndroidGroupRecord> groups,
+      List<AndroidGroupMemberRecord> groupMembers,
+    })
+  >
+  getChatDirectory() async {
+    final batch = _getDb().batch()
+      ..query('contacts', orderBy: _contactOrder)
+      ..query('groups', orderBy: _groupOrder)
+      ..query('group_members', orderBy: _groupMemberOrder);
+    final results = await batch.apply();
+    return (
+      contacts: _refreshRows(results[0])
+          .map(AndroidContactRecord.fromJson)
+          .toList(),
+      groups: _refreshRows(results[1])
+          .map(AndroidGroupRecord.fromJson)
+          .toList(),
+      groupMembers: _refreshRows(results[2])
+          .map(AndroidGroupMemberRecord.fromJson)
+          .toList(),
+    );
+  }
+
+  Future<
+    ({
+      Map<String, int> incomingCounts,
+      Map<String, int> incomingConversationCounts,
+      List<AndroidSealedEnvelopeRecord> sealHistory,
+    })
+  >
+  getChatActivity() async {
+    final batch = _getDb().batch()
+      ..rawQuery(_incomingByPeerSql, _incomingArgs)
+      ..rawQuery(_incomingByConversationSql, _incomingArgs)
+      ..query(
+        'sealed_envelopes',
+        orderBy: _sealHistoryOrder,
+        limit: _defaultSealHistoryLimit,
+      );
+    final results = await batch.apply();
+    return (
+      incomingCounts: _incomingCounts(_refreshRows(results[0]), 'peer_key_id'),
+      incomingConversationCounts: _incomingCounts(
+        _refreshRows(results[1]),
+        'conversation_id',
+      ),
+      sealHistory: _refreshRows(results[2])
+          .map(AndroidSealedEnvelopeRecord.fromJson)
+          .toList(),
+    );
+  }
+
   // --- Contacts ---
 
   Future<List<AndroidContactRecord>> getContacts() async {
     final db = _getDb();
-    final maps = await db.query(
-      'contacts',
-      orderBy:
-          "CASE WHEN remark IS NULL OR remark = '' THEN display_name ELSE remark END ASC",
-    );
+    final maps = await db.query('contacts', orderBy: _contactOrder);
     return maps.map((map) => AndroidContactRecord.fromJson(map)).toList();
   }
 
@@ -654,18 +1525,34 @@ class AndroidDbStore {
           ).toContactRecord();
   }
 
-  Future<void> upsertContact(AndroidContactRecord contact) async {
-    final db = _getDb();
-    final existing = await getContact(contact.keyId);
+  Future<void> upsertContact(
+    AndroidContactRecord contact, {
+    String? authorDeviceId,
+  }) => _getDb().transaction((txn) async {
+    final rows = await txn.query(
+      'contacts',
+      where: 'key_id = ?',
+      whereArgs: [contact.keyId],
+    );
+    final existing = rows.isEmpty
+        ? null
+        : AndroidContactRecord.fromJson(rows.single);
     final next = existing != null && !contact.hasRemark && existing.hasRemark
         ? contact.copyWith(remark: existing.remark)
         : contact;
-    await db.insert(
+    await txn.insert(
       'contacts',
       next.toJson(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
-  }
+    if (authorDeviceId != null) {
+      await _touchMultiDeviceContactInExecutor(
+        txn,
+        contact.keyId,
+        authorDeviceId,
+      );
+    }
+  });
 
   Future<void> updateContactRemark({
     required String keyId,
@@ -692,6 +1579,100 @@ class AndroidDbStore {
   }
 
   // --- Messages ---
+
+  // The old table scan encountered ties in ascending rowid order. Preserve
+  // that order before LIMIT/OFFSET and before reversing for the chat UI.
+  static const _messagePageOrder = 'created_at_unix_ms DESC, rowid ASC';
+
+  /// The visible page and its total must describe the same conversation and
+  /// snapshot, even when another path imports messages while the UI refreshes.
+  Future<({List<AndroidMessageRecord> messages, int total})> getChatPage({
+    String? peerKeyId,
+    String? groupId,
+    required int limit,
+  }) async {
+    final page = await _readChatPage(
+      peerKeyId: peerKeyId,
+      groupId: groupId,
+      limit: limit,
+      includePending: false,
+    );
+    return (messages: page.messages, total: page.total);
+  }
+
+  /// Only a full refresh needs the two global pending counts.
+  Future<({List<AndroidMessageRecord> messages, int total, int pendingCount})>
+  getChatPageWithPending({
+    String? peerKeyId,
+    String? groupId,
+    required int limit,
+  }) => _readChatPage(
+    peerKeyId: peerKeyId,
+    groupId: groupId,
+    limit: limit,
+    includePending: true,
+  );
+
+  Future<({List<AndroidMessageRecord> messages, int total, int pendingCount})>
+  _readChatPage({
+    required String? peerKeyId,
+    required String? groupId,
+    required int limit,
+    required bool includePending,
+  }) async {
+    final peer = peerKeyId?.trim() ?? '';
+    final group = groupId?.trim() ?? '';
+    if (peer.isEmpty == group.isEmpty || limit <= 0) {
+      throw ArgumentError('Expected one conversation and a positive page size');
+    }
+    final where = group.isNotEmpty
+        ? 'conversation_id = ?'
+        : 'peer_key_id = ? AND conversation_id NOT IN (SELECT group_id FROM groups)';
+    final args = [group.isNotEmpty ? group : peer];
+    final batch = _getDb().batch();
+    batch.query(
+      'messages',
+      where: where,
+      whereArgs: args,
+      orderBy: _messagePageOrder,
+      limit: limit,
+    );
+    if (peer.isEmpty) {
+      batch.rawQuery(
+        'SELECT COUNT(*) AS total FROM messages WHERE $where',
+        args,
+      );
+    } else {
+      // With no groups the peer index alone covers the count. Test existence
+      // inside this snapshot, including inactive groups, never from UI state.
+      batch.rawQuery('''
+        SELECT CASE WHEN EXISTS (SELECT 1 FROM groups)
+          THEN (SELECT COUNT(*) FROM messages WHERE $where)
+          ELSE (SELECT COUNT(*) FROM messages WHERE peer_key_id = ?)
+        END AS total
+      ''', [peer, peer]);
+    }
+    if (includePending) {
+      batch.query(
+        'messages',
+        columns: _messageCountColumns,
+        where: _pendingMessageWhere,
+        whereArgs: _pendingMessageArgs,
+      );
+      batch.rawQuery(_pendingGroupControlSql, _pendingGroupControlArgs);
+    }
+    final results = await batch.commit();
+    final rows = (results.first as List).cast<Map<Object?, Object?>>();
+    List<Map<Object?, Object?>> counts(int index) =>
+        (results[index] as List).cast<Map<Object?, Object?>>();
+    return (
+      messages: rows.reversed.map(AndroidMessageRecord.fromJson).toList(),
+      total: counts(1).single['total'] as int,
+      pendingCount: includePending
+          ? _messageCount(counts(2).first['count']) + _groupControlCount(counts(3))
+          : 0,
+    );
+  }
 
   Future<List<AndroidMessageRecord>> getMessages({
     String? peerKeyId,
@@ -720,7 +1701,7 @@ class AndroidDbStore {
       'messages',
       where: clauses.isEmpty ? null : clauses.join(' AND '),
       whereArgs: args.isEmpty ? null : args,
-      orderBy: 'created_at_unix_ms DESC',
+      orderBy: _messagePageOrder,
       limit: limit,
       offset: offset,
     );
@@ -757,47 +1738,47 @@ class AndroidDbStore {
     );
   }
 
-  Future<Map<String, int>> getIncomingMessageCountsByPeer() async {
-    final db = _getDb();
-    final maps = await db.rawQuery(
-      '''
+  static const _incomingArgs = ['incoming'];
+  static const _incomingByPeerSql = '''
       SELECT peer_key_id, COUNT(*) AS count
       FROM messages
       WHERE direction = ?
         AND is_read = 0
         AND conversation_id NOT IN (SELECT group_id FROM groups)
       GROUP BY peer_key_id
-    ''',
-      ['incoming'],
-    );
-    return {
-      for (final map in maps)
-        if ((map['peer_key_id']?.toString() ?? '').isNotEmpty)
-          map['peer_key_id'].toString(): map['count'] is int
-              ? map['count'] as int
-              : int.tryParse(map['count']?.toString() ?? '') ?? 0,
-    };
-  }
-
-  Future<Map<String, int>> getIncomingMessageCountsByConversation() async {
-    final db = _getDb();
-    final maps = await db.rawQuery(
-      '''
+    ''';
+  static const _incomingByConversationSql = '''
       SELECT conversation_id, COUNT(*) AS count
       FROM messages
       WHERE direction = ?
         AND is_read = 0
       GROUP BY conversation_id
-    ''',
-      ['incoming'],
-    );
+    ''';
+
+  static Map<String, int> _incomingCounts(
+    List<Map<String, Object?>> maps,
+    String key,
+  ) {
     return {
       for (final map in maps)
-        if ((map['conversation_id']?.toString() ?? '').isNotEmpty)
-          map['conversation_id'].toString(): map['count'] is int
+        if ((map[key]?.toString() ?? '').isNotEmpty)
+          map[key].toString(): map['count'] is int
               ? map['count'] as int
               : int.tryParse(map['count']?.toString() ?? '') ?? 0,
     };
+  }
+
+  Future<Map<String, int>> getIncomingMessageCountsByPeer() async {
+    final maps = await _getDb().rawQuery(_incomingByPeerSql, _incomingArgs);
+    return _incomingCounts(maps, 'peer_key_id');
+  }
+
+  Future<Map<String, int>> getIncomingMessageCountsByConversation() async {
+    final maps = await _getDb().rawQuery(
+      _incomingByConversationSql,
+      _incomingArgs,
+    );
+    return _incomingCounts(maps, 'conversation_id');
   }
 
   Future<AndroidMessageRecord?> getMessage(String envelopeId) async {
@@ -818,14 +1799,18 @@ class AndroidDbStore {
       'messages',
       where: 'direction = ? AND delivery_status = ?',
       whereArgs: ['outgoing', AndroidDeliveryStatus.pending],
-      orderBy: 'created_at_unix_ms ASC',
+      orderBy: 'created_at_unix_ms ASC, rowid ASC',
     );
     return maps.map((map) => AndroidMessageRecord.fromJson(map)).toList();
   }
 
+  static const _messageCountColumns = ['COUNT(*) AS count'];
+  static const _pendingMessageWhere = 'direction = ? AND delivery_status = ?';
+  static const _pendingMessageArgs = ['outgoing', AndroidDeliveryStatus.pending];
+
   Future<int> getPendingMessageCount() => _countMessages(
-    where: 'direction = ? AND delivery_status = ?',
-    whereArgs: ['outgoing', AndroidDeliveryStatus.pending],
+    where: _pendingMessageWhere,
+    whereArgs: _pendingMessageArgs,
   );
 
   Future<List<AndroidMessageRecord>> getServerMailboxMessages({
@@ -979,9 +1964,28 @@ class AndroidDbStore {
     );
   }
 
+  static const _pendingRead = 'multi-device-read-pending:';
+  static const _earlyRead = 'multi-device-read-early:';
+
+  Future<List<String>> pendingReadIds() async {
+    final rows = await _getDb().query('metadata', columns: ['key'],
+        where: 'key GLOB ?', whereArgs: ['$_pendingRead*'], orderBy: 'rowid', limit: 128);
+    return [for (final row in rows) (row['key'] as String).substring(_pendingRead.length)];
+  }
+
+  Future<void> _finishReadSync(DatabaseExecutor db, List<String> ids) async {
+    if (ids.isEmpty) return;
+    await db.delete('metadata', where: _metadataKeysWhere(ids.length),
+        whereArgs: [for (final id in ids) '$_pendingRead$id']);
+  }
+
+  Future<void> finishReadSyncWithoutPeers(List<String> ids) =>
+      _finishReadSync(_getDb(), ids);
+
   Future<int> markIncomingMessagesRead({
     String? peerKeyId,
     String? conversationId,
+    String? localAccountId,
   }) async {
     final normalizedPeerKeyId = peerKeyId?.trim() ?? '';
     final normalizedConversationId = conversationId?.trim() ?? '';
@@ -1002,6 +2006,24 @@ class AndroidDbStore {
       args.add(normalizedConversationId);
     }
     final db = _getDb();
+    if (localAccountId != null && normalizedPeerKeyId.isNotEmpty) {
+      return db.transaction((txn) async {
+        final rows = await txn.query('messages', columns: ['envelope_id'],
+            where: clauses.join(' AND '), whereArgs: args);
+        if (rows.isEmpty) return 0;
+        final batch = txn.batch();
+        for (final row in rows) {
+          final id = row['envelope_id'] as String;
+          if (isMultiDeviceReadId(id, localAccountId) && id.startsWith('$normalizedPeerKeyId:')) {
+            batch.insert('metadata', {'key': '$_pendingRead$id', 'value': '1'},
+                conflictAlgorithm: ConflictAlgorithm.ignore);
+          }
+        }
+        await batch.commit(noResult: true);
+        return txn.update('messages', {'is_read': 1},
+            where: clauses.join(' AND '), whereArgs: args);
+      });
+    }
     return db.update(
       'messages',
       {'is_read': 1},
@@ -1013,8 +2035,35 @@ class AndroidDbStore {
   Future<void> stageOutboundEnvelopeBatch({
     required AndroidMessageRecord logicalMessage,
     required List<AndroidPendingEnvelopeRecord> children,
+    required AndroidGroupAudience audience,
+    required int partsPerMember,
     AndroidGroupEventRecord? groupEvent,
   }) async {
+    final group = audience.group;
+    if (logicalMessage.conversationId != group.groupId ||
+        logicalMessage.peerKeyId != group.groupId ||
+        logicalMessage.direction != 'outgoing' ||
+        partsPerMember < 1 ||
+        children.length != partsPerMember * audience.recipients.length ||
+        (groupEvent != null &&
+            (groupEvent.groupId != group.groupId ||
+                groupEvent.type != 'group_message' ||
+                groupEvent.actorKeyId != audience.selfKeyId ||
+                groupEvent.epoch != group.epoch ||
+                partsPerMember != 1))) {
+      audience.changed();
+    }
+    final sealed = List<AndroidPendingEnvelopeRecord>.unmodifiable(children);
+    for (var i = 0; i < sealed.length; i++) {
+      final target = audience.recipients[i ~/ partsPerMember];
+      final child = sealed[i];
+      if (child.recipientKeyId != target.keyId ||
+          child.recipientContactJson != target.contactJson ||
+          child.childIndex != i ||
+          child.envelopeId.isEmpty) {
+        audience.changed();
+      }
+    }
     if (children.isEmpty) {
       throw ArgumentError.value(children, 'children', 'must not be empty');
     }
@@ -1028,7 +2077,7 @@ class AndroidDbStore {
               child.childIndex < 0 ||
               child.childIndex >= children.length,
         ) ||
-        children.map((child) => child.childIndex).toSet().length !=
+        children.map((child) => child.envelopeId).toSet().length !=
             children.length) {
       throw const FormatException(
         'outbound envelope batch metadata is invalid',
@@ -1037,10 +2086,10 @@ class AndroidDbStore {
 
     final db = _getDb();
     await db.transaction((txn) async {
+      await audience.verify(txn);
       await txn.insert(
         'messages',
         logicalMessage.toJson(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
       );
       if (groupEvent != null) {
         await txn.insert(
@@ -1049,15 +2098,37 @@ class AndroidDbStore {
           conflictAlgorithm: ConflictAlgorithm.ignore,
         );
       }
-      for (final child in children) {
+      for (final child in sealed) {
         await txn.insert(
           'pending_envelopes',
           child.toJson(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+      audience.checkSession();
     });
   }
+
+  String get privateSealDirectory => dirname(_getDb().path);
+
+  /// The publish callback only talks to the file bridge. It must not call
+  /// back into the database while membership changes are serialized.
+  Future<AndroidSealedEnvelopeRecord> publishGroupSeal({
+    required AndroidGroupAudience audience,
+    required Future<AndroidSealedEnvelopeRecord> Function() publish,
+  }) => _getDb().transaction((txn) async {
+    await audience.verify(txn);
+    final record = await publish();
+    audience.checkSession();
+    if (record.recipientKeyId != audience.group.groupId ||
+        (record.kind != 'group_file' && record.kind != 'group_text') ||
+        record.envelopeId.isEmpty ||
+        record.envelopeSize <= 0) {
+      audience.changed();
+    }
+    await txn.insert('sealed_envelopes', record.toJson());
+    audience.checkSession();
+    return record;
+  }, exclusive: true);
 
   Future<void> stageGroupControlTransition({
     required AndroidGroupRecord group,
@@ -1065,6 +2136,10 @@ class AndroidDbStore {
     required AndroidGroupEventRecord event,
     required List<AndroidPendingEnvelopeRecord> children,
   }) async {
+    // The caller may retain and mutate its lists while SQLite is awaiting
+    // the writer lock. Stage the very same rows validated below.
+    members = List.unmodifiable(members);
+    children = List.unmodifiable(children);
     final logicalMessageId = 'group-event:${event.eventId}';
     final memberKeys = members.map((member) => member.keyId).toSet();
     final childrenValid =
@@ -1072,6 +2147,7 @@ class AndroidDbStore {
         (children.every(
               (child) =>
                   child.logicalMessageId == logicalMessageId &&
+                  child.envelopeBase64.isNotEmpty &&
                   child.logicalKind ==
                       AndroidPendingEnvelopeKind.groupControl &&
                   child.childCount == children.length &&
@@ -1096,6 +2172,19 @@ class AndroidDbStore {
 
     final db = _getDb();
     await db.transaction((txn) async {
+      await verifyOutboundGroupControl(
+        txn,
+        group,
+        members,
+        event,
+        children.map(
+          (child) => (
+            envelopeId: child.envelopeId,
+            recipientKeyId: child.recipientKeyId,
+            recipientContactJson: child.recipientContactJson,
+          ),
+        ),
+      );
       await txn.insert(
         'groups',
         group.toJson(),
@@ -1111,13 +2200,13 @@ class AndroidDbStore {
       await txn.insert(
         'group_events',
         event.toJson(),
-        conflictAlgorithm: ConflictAlgorithm.ignore,
+        conflictAlgorithm: ConflictAlgorithm.abort,
       );
       for (final child in children) {
         await txn.insert(
           'pending_envelopes',
           child.toJson(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
+          conflictAlgorithm: ConflictAlgorithm.abort,
         );
       }
     });
@@ -1133,7 +2222,11 @@ class AndroidDbStore {
     required String recipientIdentityKeyId,
     bool createRelayResult = false,
   }) async {
+    members = List.unmodifiable(members);
     if (event.groupId != group.groupId ||
+        event.epoch != group.epoch ||
+        event.actorKeyId != message.peerKeyId ||
+        event.actorKeyId == recipientIdentityKeyId ||
         message.direction != 'incoming' ||
         members.any((member) => member.groupId != group.groupId)) {
       throw const AndroidInvalidEnvelopePayloadException('群组入站事务的群或消息标识不一致。');
@@ -1159,7 +2252,8 @@ class AndroidDbStore {
             existing.type != event.type ||
             existing.actorKeyId != event.actorKeyId ||
             existing.createdAtUnixMs != event.createdAtUnixMs ||
-            existing.signature != event.signature) {
+            existing.signature != event.signature ||
+            existing.payloadJson != event.payloadJson) {
           throw const AndroidInvalidEnvelopePayloadException(
             '同一群事件 id 对应不同的已签名事件。',
           );
@@ -1168,15 +2262,114 @@ class AndroidDbStore {
         // its replay record without reapplying an older membership snapshot.
         return true;
       }
+      final prior = await txn.query(
+        'groups',
+        columns: [
+          'policy',
+          'owner_key_id',
+          'epoch',
+          'is_active',
+          'updated_at_unix_ms',
+        ],
+        where: 'group_id = ?',
+        whereArgs: [group.groupId],
+      );
+      if (prior.isNotEmpty &&
+          (prior.single['policy'] != group.policy ||
+              prior.single['owner_key_id'] != group.ownerKeyId ||
+              (prior.single['epoch'] as int) > group.epoch)) {
+        throw const AndroidInvalidEnvelopePayloadException('群组状态已变化。');
+      }
+      // A message is never authority to restore a previous roster. P2P
+      // and mailbox imports may have interleaved since the initial lookup.
+      if (event.type == 'group_message') {
+        final active = await txn.query(
+          'group_members',
+          columns: ['key_id'],
+          where: 'group_id = ? AND status = ? AND key_id IN (?, ?)',
+          whereArgs: [
+            group.groupId,
+            AndroidGroupMemberStatus.active,
+            recipientIdentityKeyId,
+            message.peerKeyId,
+          ],
+        );
+        if (prior.isEmpty ||
+            prior.single['is_active'] != 1 ||
+            prior.single['epoch'] != group.epoch ||
+            event.actorKeyId != message.peerKeyId ||
+            active.length != 2) {
+          throw const AndroidInvalidEnvelopePayloadException('群组或成员已失效。');
+        }
+        await txn.insert('group_events', event.toJson());
+        return true;
+      }
+      await verifyInboundGroupControl(
+        txn,
+        group,
+        members,
+        event,
+        recipientIdentityKeyId,
+      );
+      // Membership is portable, but fingerprint confirmation belongs to
+      // this device. Resolve it at commit, even if a remote event claims trust.
+      final verified = group.policy == AndroidGroupPolicy.verified;
+      final local = <String, AndroidGroupMemberRecord>{};
+      if (verified && prior.isNotEmpty) {
+        for (final row in await txn.query(
+          'group_members',
+          where: 'group_id = ?',
+          whereArgs: [group.groupId],
+        )) {
+          final member = AndroidGroupMemberRecord.fromJson(row);
+          if (!_departed(member)) local[member.keyId] = member;
+        }
+      }
+      String localTrust(AndroidGroupMemberRecord member) {
+        if (_departed(member)) return AndroidGroupTrustState.unverified;
+        if (member.keyId == recipientIdentityKeyId) {
+          return AndroidGroupTrustState.verified;
+        }
+        if (prior.isEmpty &&
+            event.type == 'group_invite' &&
+            event.epoch == 1 &&
+            group.epoch == 1 &&
+            event.actorKeyId == group.ownerKeyId &&
+            member.keyId == group.ownerKeyId &&
+            member.isOwner &&
+            member.isActive) {
+          return AndroidGroupTrustState.inviter;
+        }
+        final previous = local[member.keyId];
+        return previous != null && previous.contactJson == member.contactJson
+            ? previous.trustState
+            : AndroidGroupTrustState.unverified;
+      }
+
+      final parallelAccept =
+          event.type == 'member_accepted' &&
+          prior.isNotEmpty &&
+          prior.single['epoch'] == group.epoch;
+      final committed = parallelAccept
+          ? group.copyWith(
+              updatedAtUnixMs: max(
+                prior.single['updated_at_unix_ms'] as int,
+                group.updatedAtUnixMs,
+              ),
+            )
+          : group;
       await txn.insert(
         'groups',
-        group.toJson(),
+        committed.toJson(),
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
       for (final member in members) {
+        if (parallelAccept && member.keyId != event.actorKeyId) continue;
         await txn.insert(
           'group_members',
-          member.toJson(),
+          verified
+              ? member.copyWith(trustState: localTrust(member)).toJson()
+              : member.toJson(),
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
@@ -1253,16 +2446,25 @@ class AndroidDbStore {
         .toSet();
   }
 
+  static const _pendingGroupControlSql = '''
+    SELECT COUNT(DISTINCT logical_message_id) AS total
+    FROM pending_envelopes
+    WHERE logical_kind = ? AND delivery_status = ? AND envelope_b64 <> ''
+  ''';
+  static const _pendingGroupControlArgs = [
+    AndroidPendingEnvelopeKind.groupControl,
+    AndroidDeliveryStatus.pending,
+  ];
+
   Future<int> getPendingGroupControlCount() async {
-    final db = _getDb();
-    final rows = await db.rawQuery(
-      '''
-      SELECT COUNT(DISTINCT logical_message_id) AS total
-      FROM pending_envelopes
-      WHERE logical_kind = ? AND delivery_status = ? AND envelope_b64 <> ''
-      ''',
-      [AndroidPendingEnvelopeKind.groupControl, AndroidDeliveryStatus.pending],
+    final rows = await _getDb().rawQuery(
+      _pendingGroupControlSql,
+      _pendingGroupControlArgs,
     );
+    return _groupControlCount(rows);
+  }
+
+  static int _groupControlCount(List<Map<Object?, Object?>> rows) {
     if (rows.isEmpty) return 0;
     return (rows.first['total'] as num?)?.toInt() ?? 0;
   }
@@ -1947,11 +3149,7 @@ class AndroidDbStore {
 
   Future<List<AndroidGroupRecord>> getGroups() async {
     final db = _getDb();
-    final maps = await db.query(
-      'groups',
-      orderBy:
-          "is_active DESC, CASE WHEN name IS NULL OR name = '' THEN group_id ELSE name END ASC",
-    );
+    final maps = await db.query('groups', orderBy: _groupOrder);
     return maps.map((map) => AndroidGroupRecord.fromJson(map)).toList();
   }
 
@@ -1985,8 +3183,7 @@ class AndroidDbStore {
       'group_members',
       where: normalizedGroupId.isEmpty ? null : 'group_id = ?',
       whereArgs: normalizedGroupId.isEmpty ? null : [normalizedGroupId],
-      orderBy:
-          "group_id ASC, CASE role WHEN 'owner' THEN 0 ELSE 1 END ASC, display_name ASC",
+      orderBy: _groupMemberOrder,
     );
     return maps.map((map) => AndroidGroupMemberRecord.fromJson(map)).toList();
   }
@@ -2091,25 +3288,53 @@ class AndroidDbStore {
     });
   }
 
-  Future<void> updateGroupMemberState({
-    required String groupId,
-    required String keyId,
-    required String status,
-    required String trustState,
-    int? joinedAtUnixMs,
-  }) async {
-    final db = _getDb();
-    await db.update(
+  static bool _departed(AndroidGroupMemberRecord member) =>
+      member.status == AndroidGroupMemberStatus.removed ||
+      member.status == AndroidGroupMemberStatus.left;
+
+  Future<void> verifyGroupMember(
+    AndroidGroupRecord group,
+    AndroidGroupMemberRecord member,
+  ) async {
+    if (member.groupId != group.groupId ||
+        !group.isActive ||
+        group.policy == AndroidGroupPolicy.consensus ||
+        _departed(member) ||
+        member.contactJson.trim().isEmpty) {
+      throw StateError('请重新确认群组和成员。');
+    }
+    // A stale confirmation must never restore a removed member or confirm
+    // a contact substituted while the fingerprint prompt was visible.
+    final changed = await _getDb().update(
       'group_members',
       {
-        'status': AndroidGroupMemberStatus.normalize(status),
-        'trust_state': AndroidGroupTrustState.normalize(trustState),
-        'joined_at_unix_ms': joinedAtUnixMs,
+        'trust_state': AndroidGroupTrustState.verified,
         'updated_at_unix_ms': DateTime.now().millisecondsSinceEpoch,
       },
-      where: 'group_id = ? AND key_id = ?',
-      whereArgs: [groupId, keyId],
+      where: '''
+        group_id = ? AND key_id = ? AND status = ? AND contact_json = ?
+        AND joined_at_unix_ms IS ? AND trust_state = ?
+        AND EXISTS (
+          SELECT 1 FROM groups WHERE group_id = ? AND is_active = 1
+          AND epoch = ? AND policy = ? AND owner_key_id = ?
+          AND created_at_unix_ms = ?
+        )
+      ''',
+      whereArgs: [
+        group.groupId,
+        member.keyId,
+        member.status,
+        member.contactJson,
+        member.joinedAtUnixMs,
+        member.trustState,
+        group.groupId,
+        group.epoch,
+        group.policy,
+        group.ownerKeyId,
+        group.createdAtUnixMs,
+      ],
     );
+    if (changed != 1) throw StateError('成员已变化，请重新核对指纹。');
   }
 
   Future<void> updateGroupName({
@@ -2153,12 +3378,12 @@ class AndroidDbStore {
   }
 
   Future<List<AndroidSealedEnvelopeRecord>> getSealedEnvelopes({
-    int limit = 100,
+    int limit = _defaultSealHistoryLimit,
   }) async {
     final db = _getDb();
     final maps = await db.query(
       'sealed_envelopes',
-      orderBy: 'created_at_unix_ms DESC',
+      orderBy: _sealHistoryOrder,
       limit: limit,
     );
     return maps.map(AndroidSealedEnvelopeRecord.fromJson).toList();
@@ -2193,11 +3418,14 @@ class AndroidDbStore {
     final db = _getDb();
     final maps = await db.query(
       'messages',
-      columns: ['COUNT(*) AS count'],
+      columns: _messageCountColumns,
       where: where,
       whereArgs: whereArgs,
     );
-    final value = maps.first['count'];
+    return _messageCount(maps.first['count']);
+  }
+
+  static int _messageCount(Object? value) {
     if (value is int) return value;
     return int.tryParse(value?.toString() ?? '') ?? 0;
   }
@@ -2208,81 +3436,90 @@ class AndroidDbStore {
     return (await getCounterLaneState()).nextMessageCounter;
   }
 
-  Future<void> setNextMessageCounter(int counter) async {
-    final db = _getDb();
-    final lane = await getCounterLaneState();
-    if (!androidHasValidCounterLane(
-          nextMessageCounter: counter,
-          counterNamespace: lane.counterNamespace,
-          counterNamespaceBits: lane.counterNamespaceBits,
-        ) ||
-        counter < lane.nextMessageCounter) {
-      throw ArgumentError.value(
-        counter,
-        'counter',
-        'must advance the current namespaced counter lane',
-      );
-    }
-    await _writeMetadata(db, 'next_message_counter', counter.toString());
-  }
-
-  Future<AndroidChatStore> getCounterLaneState() async {
-    final db = _getDb();
-    return db.transaction((txn) async {
-      final metadata = await _readMetadata(txn, const {
-        'next_message_counter',
-        'counter_namespace',
-        'counter_namespace_bits',
-        'counter_device_id',
-        'counter_retired_namespaces',
+  Future<void> setNextMessageCounter(int counter) =>
+      _getDb().transaction((txn) async {
+        final lane = await _counterLaneInTransaction(txn);
+        if (!androidHasValidCounterLane(
+              nextMessageCounter: counter,
+              counterNamespace: lane.counterNamespace,
+              counterNamespaceBits: lane.counterNamespaceBits,
+            ) ||
+            counter < lane.nextMessageCounter) {
+          throw ArgumentError.value(
+            counter,
+            'counter',
+            'must advance the current namespaced counter lane',
+          );
+        }
+        await _writeMetadata(txn, 'next_message_counter', counter.toString());
       });
-      final nextCounter =
-          int.tryParse(metadata['next_message_counter'] ?? '') ?? 1;
-      final counterNamespace =
-          int.tryParse(metadata['counter_namespace'] ?? '') ?? 0;
-      final counterNamespaceBits =
-          int.tryParse(metadata['counter_namespace_bits'] ?? '') ?? 0;
-      final counterDeviceId = metadata['counter_device_id']?.trim() ?? '';
-      final retired = _parseRetiredCounterNamespaces(
-        metadata['counter_retired_namespaces'],
-      );
-      final current = AndroidChatStore.empty().copyWith(
-        nextMessageCounter: nextCounter,
-        counterNamespace: counterNamespace,
-        counterNamespaceBits: counterNamespaceBits,
-        counterDeviceId: counterDeviceId,
-        retiredCounterNamespaces: retired.toList(),
-      );
-      if (current.hasValidCounterLane && counterDeviceId.isNotEmpty) {
-        return current.normalized();
-      }
 
-      final excluded = androidCounterNamespacesToExclude([current]);
-      final newNamespace = _randomCounterNamespace(excluded);
-      final highWater = androidMessageCounterSequence(nextCounter);
-      final nextSequence =
-          highWater <=
-              androidMaximumMessageCounterSequence -
-                  androidPortableRestoreCounterReservation
-          ? (highWater + androidPortableRestoreCounterReservation)
-                .clamp(1, androidMaximumMessageCounterSequence)
-                .toInt()
-          : 1;
-      final migrated = current
-          .copyWith(
-            nextMessageCounter: androidComposeMessageCounter(
-              nextSequence,
-              newNamespace,
-            ),
-            counterNamespace: newNamespace,
-            counterNamespaceBits: androidMessageCounterNamespaceBits,
-            counterDeviceId: _randomCounterDeviceId(),
-            retiredCounterNamespaces: excluded.toList(),
-          )
-          .normalized();
-      await _writeCounterLaneMetadata(txn, migrated);
-      return migrated;
+  Future<int> reserveMessageCounter([int count = 1]) => _getDb().transaction((
+    txn,
+  ) async {
+    final counter = (await _counterLaneInTransaction(txn)).nextMessageCounter;
+    final next = androidAdvanceMessageCounter(counter, count);
+    await _writeMetadata(txn, 'next_message_counter', next.toString());
+    return counter;
+  });
+
+  Future<AndroidChatStore> getCounterLaneState() =>
+      _getDb().transaction(_counterLaneInTransaction);
+
+  Future<AndroidChatStore> _counterLaneInTransaction(Transaction txn) async {
+    final metadata = await _readMetadata(txn, const {
+      'next_message_counter',
+      'counter_namespace',
+      'counter_namespace_bits',
+      'counter_device_id',
+      'counter_retired_namespaces',
     });
+    final nextCounter =
+        int.tryParse(metadata['next_message_counter'] ?? '') ?? 1;
+    final counterNamespace =
+        int.tryParse(metadata['counter_namespace'] ?? '') ?? 0;
+    final counterNamespaceBits =
+        int.tryParse(metadata['counter_namespace_bits'] ?? '') ?? 0;
+    final counterDeviceId = metadata['counter_device_id']?.trim() ?? '';
+    final retired = _parseRetiredCounterNamespaces(
+      metadata['counter_retired_namespaces'],
+    );
+    final current = AndroidChatStore.empty().copyWith(
+      nextMessageCounter: nextCounter,
+      counterNamespace: counterNamespace,
+      counterNamespaceBits: counterNamespaceBits,
+      counterDeviceId: counterDeviceId,
+      retiredCounterNamespaces: retired.toList(),
+    );
+    if (current.hasValidCounterLane && counterDeviceId.isNotEmpty) {
+      return current.normalized();
+    }
+
+    final excluded = androidCounterNamespacesToExclude([current]);
+    final newNamespace = _randomCounterNamespace(excluded);
+    final highWater = androidMessageCounterSequence(nextCounter);
+    final nextSequence =
+        highWater <=
+            androidMaximumMessageCounterSequence -
+                androidPortableRestoreCounterReservation
+        ? (highWater + androidPortableRestoreCounterReservation)
+              .clamp(1, androidMaximumMessageCounterSequence)
+              .toInt()
+        : 1;
+    final migrated = current
+        .copyWith(
+          nextMessageCounter: androidComposeMessageCounter(
+            nextSequence,
+            newNamespace,
+          ),
+          counterNamespace: newNamespace,
+          counterNamespaceBits: androidMessageCounterNamespaceBits,
+          counterDeviceId: _randomCounterDeviceId(),
+          retiredCounterNamespaces: excluded.toList(),
+        )
+        .normalized();
+    await _writeCounterLaneMetadata(txn, migrated);
+    return migrated;
   }
 
   Future<void> bindLegacyReceivedCountersToIdentity(
@@ -2531,9 +3768,16 @@ class AndroidDbStore {
     final rows = await db.query(
       'metadata',
       columns: ['key', 'value'],
-      where: 'key IN (${List.filled(ordered.length, '?').join(',')})',
+      where: _metadataKeysWhere(ordered.length),
       whereArgs: ordered,
     );
+    return _metadataValues(rows);
+  }
+
+  static String _metadataKeysWhere(int count) =>
+      'key IN (${List.filled(count, '?').join(',')})';
+
+  static Map<String, String> _metadataValues(List<Map<String, Object?>> rows) {
     return {
       for (final row in rows)
         if (row['key'] != null && row['value'] != null)
@@ -2544,12 +3788,23 @@ class AndroidDbStore {
   Future<void> _writeMetadata(
     DatabaseExecutor db,
     String key,
-    String value,
-  ) async {
-    await db.insert('metadata', {
-      'key': key,
-      'value': value,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    String value, {
+    Batch? batch,
+  }) async {
+    final values = {'key': key, 'value': value};
+    if (batch != null) {
+      batch.insert(
+        'metadata',
+        values,
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } else {
+      await db.insert(
+        'metadata',
+        values,
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
   }
 
   Future<void> _writeCounterLaneMetadata(

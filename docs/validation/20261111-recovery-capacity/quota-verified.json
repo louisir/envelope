@@ -1,0 +1,24 @@
+{
+  "app_device_acceptance": false,
+  "concurrent_admission_fenced": true,
+  "deferred_retains": true,
+  "failover_ledger": true,
+  "legacy_terminal_migration": true,
+  "limits": {
+    "database_bytes": 67108864,
+    "global_bytes": 8192,
+    "mailbox_bytes": 4096,
+    "mailbox_messages": 2
+  },
+  "mailbox_and_global_bytes_reusable": true,
+  "outstanding_not_lifetime": true,
+  "policy_mismatch_rejected": true,
+  "quorum_only_result_retains_quota": true,
+  "replicated_expiry": true,
+  "result_before_body": true,
+  "stage_upgrade_once": true,
+  "staged_expiry": true,
+  "staged_expiry_without_body": true,
+  "storage_budget_preserves_terminal_progress": true,
+  "terminal_releases_once": true
+}

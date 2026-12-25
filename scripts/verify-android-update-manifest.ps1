@@ -43,24 +43,9 @@ if ($manifest.signature.alg -ne "RSA-PSS-SHA256") {
 }
 
 if ([string]::IsNullOrWhiteSpace($PublicKeyPath)) {
-    $manifestPublicKey = [string]$manifest.signature.public_key
-    if (-not [string]::IsNullOrWhiteSpace($manifestPublicKey)) {
-        if ([System.IO.Path]::IsPathRooted($manifestPublicKey)) {
-            $candidatePublicKeyPath = $manifestPublicKey
-        }
-        else {
-            $manifestDir = Split-Path -Parent (Resolve-Path -LiteralPath $ManifestPath).Path
-            $candidatePublicKeyPath = Join-Path $manifestDir $manifestPublicKey
-        }
-
-        if (Test-Path -LiteralPath $candidatePublicKeyPath -PathType Leaf) {
-            $PublicKeyPath = $candidatePublicKeyPath
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($PublicKeyPath)) {
-        $PublicKeyPath = Join-Path $RepoRoot "apps\envelope_app\android\signing\update-manifest-public.pem"
-    }
+    # The manifest's public_key field is an unsigned distribution hint.
+    # Verification always starts from an independently selected key.
+    $PublicKeyPath = Join-Path $RepoRoot "apps\envelope_app\android\signing\update-manifest-public.pem"
 }
 
 if (-not (Test-Path -LiteralPath $PublicKeyPath -PathType Leaf)) {
@@ -68,6 +53,11 @@ if (-not (Test-Path -LiteralPath $PublicKeyPath -PathType Leaf)) {
 }
 
 $publicPem = Get-Content -LiteralPath $PublicKeyPath -Raw
+$publicHash = [System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($publicPem))
+$keyId = -join ($publicHash[0..15] | ForEach-Object { $_.ToString("x2") })
+if ($manifest.signature.key_id -cne $keyId) {
+    throw "Update manifest key ID does not match the trusted key."
+}
 $signedJson = $manifest.signed | ConvertTo-Json -Depth 16 -Compress
 $signatureBytes = ConvertFrom-Base64Url $manifest.signature.value
 $rsa = [System.Security.Cryptography.RSA]::Create()
@@ -87,8 +77,16 @@ finally {
 if (-not $verified) {
     throw "Update manifest signature verification failed."
 }
+if ($manifest.signed.schema -cne 'com.iamlouis.envelope.update.v1' -or
+    $manifest.signed.product -cne 'envelope' -or $manifest.signed.platform -cne 'android' -or
+    $manifest.signed.package -cne 'com.iamlouis.envelope') {
+    throw "Unexpected Android update manifest target."
+}
 
 if (-not [string]::IsNullOrWhiteSpace($ApkPath)) {
+    if ((Get-Item -LiteralPath $ApkPath).Length -ne $manifest.signed.size_bytes) {
+        throw "APK size mismatch."
+    }
     $expectedHash = $manifest.signed.sha256.ToString().ToLowerInvariant()
     $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ApkPath).Hash.ToLowerInvariant()
     if ($actualHash -ne $expectedHash) {

@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Envelope.Windows.Acceptance</AssemblyName>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../apps/envelope_windows/Envelope.Windows/Envelope.Windows.csproj" />
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
+  </ItemGroup>
+  <Target Name="OmitBundledSecretsAndEntrypoint" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.RelativePath)' == 'envelope-ha.json' or '%(ResolvedFileToPublish.RelativePath)' == 'Envelope.Windows.exe' or '%(ResolvedFileToPublish.RelativePath)' == 'envelope_ffi.dll'" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -35,6 +35,17 @@ StoreEnvelope acknowledgments, one replica, early expiration, old commit index,
 or untrusted historical keys cannot authorize expiration. The ninth valid
 vector is `expired_commit_receipt`.
 
+`expired_staged_commit_receipt` covers expiration of a single-copy reservation,
+including loss of its only ciphertext disk. Its storage state stays
+`staged_single`, with one original storage ACK and a positive staged guard
+revision. A separate expiry decision still requires two distinct replica ACKs.
+Its `expected_object_version` is `"0"` and its logical hash uses the distinct
+`EnvelopeHA/V2/ExpireStagedEnvelope` domain (with the same NUL separator).
+Ordinary replicated expiry still requires a positive prior object version.
+The terminal decision does not prove two stored ciphertext copies. Rust, the
+Android native gate/store, and the Windows verifier cover this distinction;
+clients must ship the updated shared FFI together with this server extension.
+
 The signature does not replace policy checks. The Rust tests also check stale
 challenges, data watermarks, configuration/term rollback, distinct replica keys,
 fixed TTL/content binding, recipient identity, result ordering, and terminal

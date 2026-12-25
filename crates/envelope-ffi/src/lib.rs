@@ -4,13 +4,31 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 use std::time::{SystemTime, UNIX_EPOCH};
 mod ha;
+#[cfg(test)]
+mod multidevice_tests;
+
+/// Root-authorized independent-device account commands. Returned strings use
+/// the same ownership/free convention and response wrapper as the other APIs.
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn envelope_ffi_multidevice_command(
+    request_json: *const c_char,
+) -> *mut c_char {
+    into_response(|| {
+        let input = unsafe { read_c_string(request_json, "request_json")? };
+        envelope_core::multidevice::command(&input)
+    })
+}
 
 /// Shared HA v2 signing and proof validation for Android and Windows.
 /// Returned strings use the same ownership/free convention as the v1 API.
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_ha_v2(request_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn envelope_ffi_ha_v2(request_json: *const c_char) -> *mut c_char {
     into_response(|| {
-        let input = read_c_string(request_json, "request_json")?;
+        let input = unsafe { read_c_string(request_json, "request_json")? };
         anyhow::ensure!(input.len() <= 32 * 1024 * 1024, "HA FFI request too large");
         ha::dispatch(&input)
     })
@@ -162,8 +180,10 @@ struct ProtocolInfo {
     contexts: Vec<&'static str>,
 }
 
+/// # Safety
+/// Pass null or an unmodified string returned by this library, exactly once.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn envelope_ffi_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
@@ -201,14 +221,16 @@ pub extern "C" fn envelope_ffi_generate_recovery_phrase() -> *mut c_char {
     into_response(envelope_core::generate_recovery_phrase)
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_recover_identity(
+pub unsafe extern "C" fn envelope_ffi_recover_identity(
     display_name: *const c_char,
     recovery_phrase: *const c_char,
 ) -> *mut c_char {
     into_response(|| {
-        let display_name = read_c_string(display_name, "display_name")?;
-        let recovery_phrase = read_c_string(recovery_phrase, "recovery_phrase")?;
+        let display_name = unsafe { read_c_string(display_name, "display_name")? };
+        let recovery_phrase = unsafe { read_c_string(recovery_phrase, "recovery_phrase")? };
         let identity =
             envelope_core::Identity::from_recovery_phrase(display_name, &recovery_phrase)?;
         let contact = identity.contact();
@@ -221,48 +243,61 @@ pub extern "C" fn envelope_ffi_recover_identity(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_encrypt_local_backup(
+pub unsafe extern "C" fn envelope_ffi_encrypt_local_backup(
     recovery_phrase: *const c_char,
     backup_plaintext_json: *const c_char,
 ) -> *mut c_char {
     into_response(|| {
-        let recovery_phrase = read_c_string(recovery_phrase, "recovery_phrase")?;
-        let backup_plaintext_json = read_c_string(backup_plaintext_json, "backup_plaintext_json")?;
+        let recovery_phrase = unsafe { read_c_string(recovery_phrase, "recovery_phrase")? };
+        let backup_plaintext_json =
+            unsafe { read_c_string(backup_plaintext_json, "backup_plaintext_json")? };
         envelope_core::encrypt_local_backup(&recovery_phrase, backup_plaintext_json.as_bytes())
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_decrypt_local_backup(
+pub unsafe extern "C" fn envelope_ffi_decrypt_local_backup(
     recovery_phrase: *const c_char,
     backup_json: *const c_char,
 ) -> *mut c_char {
     into_response(|| {
-        let recovery_phrase = read_c_string(recovery_phrase, "recovery_phrase")?;
-        let backup_json = read_c_string(backup_json, "backup_json")?;
+        let recovery_phrase = unsafe { read_c_string(recovery_phrase, "recovery_phrase")? };
+        let backup_json = unsafe { read_c_string(backup_json, "backup_json")? };
         let plaintext = envelope_core::decrypt_local_backup(&recovery_phrase, &backup_json)?;
         String::from_utf8(plaintext)
             .map_err(|_| anyhow::anyhow!("local backup plaintext is not valid UTF-8"))
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_contact_from_identity(identity_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn envelope_ffi_contact_from_identity(
+    identity_json: *const c_char,
+) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
+        identity.validate()?;
         envelope_core::to_pretty_json(&identity.contact())
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_parse_contact(contact_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn envelope_ffi_parse_contact(contact_json: *const c_char) -> *mut c_char {
     into_response(|| {
-        let contact_json = read_c_string(contact_json, "contact_json")?;
+        let contact_json = unsafe { read_c_string(contact_json, "contact_json")? };
         let contact: envelope_core::Contact =
             envelope_core::from_json_slice(contact_json.as_bytes())?;
+        contact.validate()?;
         Ok(ContactSummary {
             key_id: contact.key_id.clone(),
             display_name: contact.display_name.clone(),
@@ -271,17 +306,19 @@ pub extern "C" fn envelope_ffi_parse_contact(contact_json: *const c_char) -> *mu
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_create_intro_bundle(
+pub unsafe extern "C" fn envelope_ffi_create_intro_bundle(
     identity_json: *const c_char,
     device_id: *const c_char,
     p2p_ticket: *const c_char,
     ttl_seconds: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let device_id = read_c_string(device_id, "device_id")?;
-        let p2p_ticket = read_c_string(p2p_ticket, "p2p_ticket")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let device_id = unsafe { read_c_string(device_id, "device_id")? };
+        let p2p_ticket = unsafe { read_c_string(p2p_ticket, "p2p_ticket")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let bundle = envelope_core::create_intro_bundle(
@@ -305,10 +342,14 @@ pub extern "C" fn envelope_ffi_create_intro_bundle(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_verify_intro_bundle(bundle_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn envelope_ffi_verify_intro_bundle(
+    bundle_json: *const c_char,
+) -> *mut c_char {
     into_response(|| {
-        let bundle_json = read_c_string(bundle_json, "bundle_json")?;
+        let bundle_json = unsafe { read_c_string(bundle_json, "bundle_json")? };
         let bundle: envelope_core::EnvelopeIntroBundle =
             envelope_core::from_json_slice(bundle_json.as_bytes())?;
         envelope_core::verify_intro_bundle(&bundle)?;
@@ -316,16 +357,18 @@ pub extern "C" fn envelope_ffi_verify_intro_bundle(bundle_json: *const c_char) -
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_sign_context_payload(
+pub unsafe extern "C" fn envelope_ffi_sign_context_payload(
     identity_json: *const c_char,
     context: *const c_char,
     payload: *const c_char,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let context = read_c_string(context, "context")?;
-        let payload = read_c_string(payload, "payload")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let context = unsafe { read_c_string(context, "context")? };
+        let payload = unsafe { read_c_string(payload, "payload")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let signature =
@@ -337,18 +380,20 @@ pub extern "C" fn envelope_ffi_sign_context_payload(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_verify_contact_signature(
+pub unsafe extern "C" fn envelope_ffi_verify_contact_signature(
     contact_json: *const c_char,
     context: *const c_char,
     payload: *const c_char,
     signature: *const c_char,
 ) -> *mut c_char {
     into_response(|| {
-        let contact_json = read_c_string(contact_json, "contact_json")?;
-        let context = read_c_string(context, "context")?;
-        let payload = read_c_string(payload, "payload")?;
-        let signature = read_c_string(signature, "signature")?;
+        let contact_json = unsafe { read_c_string(contact_json, "contact_json")? };
+        let context = unsafe { read_c_string(context, "context")? };
+        let payload = unsafe { read_c_string(payload, "payload")? };
+        let signature = unsafe { read_c_string(signature, "signature")? };
         let contact: envelope_core::Contact =
             envelope_core::from_json_slice(contact_json.as_bytes())?;
         envelope_core::verify_contact_signature(
@@ -364,16 +409,18 @@ pub extern "C" fn envelope_ffi_verify_contact_signature(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_verify_node_set_manifest(
+pub unsafe extern "C" fn envelope_ffi_verify_node_set_manifest(
     manifest_json: *const c_char,
     manifest_signing_public: *const c_char,
     now_unix_ms: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let manifest_json = read_c_string(manifest_json, "manifest_json")?;
+        let manifest_json = unsafe { read_c_string(manifest_json, "manifest_json")? };
         let manifest_signing_public =
-            read_c_string(manifest_signing_public, "manifest_signing_public")?;
+            unsafe { read_c_string(manifest_signing_public, "manifest_signing_public")? };
         let manifest: envelope_server_core::NodeSetManifest =
             envelope_core::from_json_slice(manifest_json.as_bytes())?;
         manifest.verify(&manifest_signing_public, timestamp_or_now(now_unix_ms)?)?;
@@ -386,8 +433,10 @@ pub extern "C" fn envelope_ffi_verify_node_set_manifest(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_verify_node_challenge(
+pub unsafe extern "C" fn envelope_ffi_verify_node_challenge(
     request_json: *const c_char,
     response_json: *const c_char,
     node_public_key: *const c_char,
@@ -395,9 +444,9 @@ pub extern "C" fn envelope_ffi_verify_node_challenge(
     max_clock_skew_ms: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let request_json = read_c_string(request_json, "request_json")?;
-        let response_json = read_c_string(response_json, "response_json")?;
-        let node_public_key = read_c_string(node_public_key, "node_public_key")?;
+        let request_json = unsafe { read_c_string(request_json, "request_json")? };
+        let response_json = unsafe { read_c_string(response_json, "response_json")? };
+        let node_public_key = unsafe { read_c_string(node_public_key, "node_public_key")? };
         let request: envelope_server_core::NodeChallengeRequest =
             envelope_core::from_json_slice(request_json.as_bytes())?;
         let response: envelope_server_core::NodeChallengeResponse =
@@ -415,18 +464,20 @@ pub extern "C" fn envelope_ffi_verify_node_challenge(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_encrypt_opaque_text(
+pub unsafe extern "C" fn envelope_ffi_encrypt_opaque_text(
     identity_json: *const c_char,
     recipient_contact_json: *const c_char,
     text: *const c_char,
     message_counter: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
         let recipient_contact_json =
-            read_c_string(recipient_contact_json, "recipient_contact_json")?;
-        let text = read_c_string(text, "text")?;
+            unsafe { read_c_string(recipient_contact_json, "recipient_contact_json")? };
+        let text = unsafe { read_c_string(text, "text")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let recipient: envelope_core::Contact =
@@ -451,8 +502,11 @@ pub extern "C" fn envelope_ffi_encrypt_opaque_text(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
+/// A non-null payload must be readable for `payload_len` bytes in one allocation.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_encrypt_opaque_file(
+pub unsafe extern "C" fn envelope_ffi_encrypt_opaque_file(
     identity_json: *const c_char,
     recipient_contact_json: *const c_char,
     filename: *const c_char,
@@ -462,11 +516,14 @@ pub extern "C" fn envelope_ffi_encrypt_opaque_file(
     message_counter: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
         let recipient_contact_json =
-            read_c_string(recipient_contact_json, "recipient_contact_json")?;
-        let filename = read_c_string(filename, "filename")?;
-        let mime = read_c_string(mime, "mime")?;
+            unsafe { read_c_string(recipient_contact_json, "recipient_contact_json")? };
+        let filename = unsafe { read_c_string(filename, "filename")? };
+        let mime = unsafe { read_c_string(mime, "mime")? };
+        if payload_len > isize::MAX as usize {
+            anyhow::bail!("payload length exceeds slice limit");
+        }
         if payload_len > 0 && payload_bytes.is_null() {
             anyhow::bail!("payload_bytes is null");
         }
@@ -514,16 +571,19 @@ pub extern "C" fn envelope_ffi_encrypt_opaque_file(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_decrypt_opaque_text(
+pub unsafe extern "C" fn envelope_ffi_decrypt_opaque_text(
     identity_json: *const c_char,
     sender_contact_json: *const c_char,
     envelope_b64: *const c_char,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let sender_contact_json = read_c_string(sender_contact_json, "sender_contact_json")?;
-        let envelope_b64 = read_c_string(envelope_b64, "envelope_b64")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let sender_contact_json =
+            unsafe { read_c_string(sender_contact_json, "sender_contact_json")? };
+        let envelope_b64 = unsafe { read_c_string(envelope_b64, "envelope_b64")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let sender: envelope_core::Contact =
@@ -554,16 +614,19 @@ pub extern "C" fn envelope_ffi_decrypt_opaque_text(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_decrypt_opaque_payload(
+pub unsafe extern "C" fn envelope_ffi_decrypt_opaque_payload(
     identity_json: *const c_char,
     sender_contact_json: *const c_char,
     envelope_b64: *const c_char,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let sender_contact_json = read_c_string(sender_contact_json, "sender_contact_json")?;
-        let envelope_b64 = read_c_string(envelope_b64, "envelope_b64")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let sender_contact_json =
+            unsafe { read_c_string(sender_contact_json, "sender_contact_json")? };
+        let envelope_b64 = unsafe { read_c_string(envelope_b64, "envelope_b64")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let sender: envelope_core::Contact =
@@ -587,8 +650,10 @@ pub extern "C" fn envelope_ffi_decrypt_opaque_payload(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_create_device_endpoint_update(
+pub unsafe extern "C" fn envelope_ffi_create_device_endpoint_update(
     identity_json: *const c_char,
     device_id: *const c_char,
     p2p_ticket: *const c_char,
@@ -597,10 +662,10 @@ pub extern "C" fn envelope_ffi_create_device_endpoint_update(
     ttl_seconds: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let device_id = read_c_string(device_id, "device_id")?;
-        let p2p_ticket = read_c_string(p2p_ticket, "p2p_ticket")?;
-        let session_id = read_c_string(session_id, "session_id")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let device_id = unsafe { read_c_string(device_id, "device_id")? };
+        let p2p_ticket = unsafe { read_c_string(p2p_ticket, "p2p_ticket")? };
+        let session_id = unsafe { read_c_string(session_id, "session_id")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let endpoint = envelope_core::create_device_endpoint_update(
@@ -622,14 +687,16 @@ pub extern "C" fn envelope_ffi_create_device_endpoint_update(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_create_mailbox_pull_request(
+pub unsafe extern "C" fn envelope_ffi_create_mailbox_pull_request(
     identity_json: *const c_char,
     limit: u32,
     requested_at_unix_ms: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let created_at_unix_ms = timestamp_or_now(requested_at_unix_ms)?;
@@ -646,8 +713,10 @@ pub extern "C" fn envelope_ffi_create_mailbox_pull_request(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_create_envelope_submit_request(
+pub unsafe extern "C" fn envelope_ffi_create_envelope_submit_request(
     identity_json: *const c_char,
     recipient_key_id: *const c_char,
     envelope_id: *const c_char,
@@ -656,10 +725,10 @@ pub extern "C" fn envelope_ffi_create_envelope_submit_request(
     submitted_at_unix_ms: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let recipient_key_id = read_c_string(recipient_key_id, "recipient_key_id")?;
-        let envelope_id = read_c_string(envelope_id, "envelope_id")?;
-        let envelope_b64 = read_c_string(envelope_b64, "envelope_b64")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let recipient_key_id = unsafe { read_c_string(recipient_key_id, "recipient_key_id")? };
+        let envelope_id = unsafe { read_c_string(envelope_id, "envelope_id")? };
+        let envelope_b64 = unsafe { read_c_string(envelope_b64, "envelope_b64")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let created_at_unix_ms = timestamp_or_now(submitted_at_unix_ms)?;
@@ -683,15 +752,17 @@ pub extern "C" fn envelope_ffi_create_envelope_submit_request(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_create_mailbox_ack_request(
+pub unsafe extern "C" fn envelope_ffi_create_mailbox_ack_request(
     identity_json: *const c_char,
     envelope_ids_json: *const c_char,
     acked_at_unix_ms: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let envelope_ids_json = read_c_string(envelope_ids_json, "envelope_ids_json")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let envelope_ids_json = unsafe { read_c_string(envelope_ids_json, "envelope_ids_json")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let envelope_ids: Vec<String> = serde_json::from_str(&envelope_ids_json)?;
@@ -709,15 +780,17 @@ pub extern "C" fn envelope_ffi_create_mailbox_ack_request(
     })
 }
 
+/// # Safety
+/// Non-null string pointers must refer to live NUL-terminated strings for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn envelope_ffi_create_delivery_status_request(
+pub unsafe extern "C" fn envelope_ffi_create_delivery_status_request(
     identity_json: *const c_char,
     envelope_ids_json: *const c_char,
     requested_at_unix_ms: u64,
 ) -> *mut c_char {
     into_response(|| {
-        let identity_json = read_c_string(identity_json, "identity_json")?;
-        let envelope_ids_json = read_c_string(envelope_ids_json, "envelope_ids_json")?;
+        let identity_json = unsafe { read_c_string(identity_json, "identity_json")? };
+        let envelope_ids_json = unsafe { read_c_string(envelope_ids_json, "envelope_ids_json")? };
         let identity: envelope_core::Identity =
             envelope_core::from_json_slice(identity_json.as_bytes())?;
         let envelope_ids: Vec<String> = serde_json::from_str(&envelope_ids_json)?;
@@ -750,7 +823,7 @@ fn intro_bundle_summary(
     })
 }
 
-fn read_c_string(ptr: *const c_char, field: &str) -> anyhow::Result<String> {
+unsafe fn read_c_string(ptr: *const c_char, field: &str) -> anyhow::Result<String> {
     if ptr.is_null() {
         anyhow::bail!("{field} is null");
     }
@@ -810,11 +883,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_buffers_fail_without_constructing_a_slice() {
+        let empty = c"".as_ptr();
+        for size in [1, usize::MAX] {
+            let ptr = unsafe {
+                envelope_ffi_encrypt_opaque_file(
+                    empty,
+                    empty,
+                    empty,
+                    empty,
+                    std::ptr::null(),
+                    size,
+                    1,
+                )
+            };
+            assert!(!ptr.is_null());
+            let response: serde_json::Value =
+                serde_json::from_slice(unsafe { CStr::from_ptr(ptr) }.to_bytes()).unwrap();
+            unsafe { envelope_ffi_free_string(ptr) };
+            assert_eq!(response["ok"], false);
+            assert!(response["error"].as_str().unwrap().contains("payload"));
+        }
+        unsafe { envelope_ffi_free_string(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn ffi_contact_import_rejects_mismatched_key_ids() {
+        let mut identity = envelope_core::Identity::generate("Alice");
+        identity.public.key_id = "unrelated".to_owned();
+        let contact = CString::new(serde_json::to_string(&identity.public).unwrap()).unwrap();
+        let private = CString::new(serde_json::to_string(&identity).unwrap()).unwrap();
+        for ptr in [
+            unsafe { envelope_ffi_parse_contact(contact.as_ptr()) },
+            unsafe { envelope_ffi_contact_from_identity(private.as_ptr()) },
+        ] {
+            assert!(!ptr.is_null());
+            let response: serde_json::Value =
+                serde_json::from_slice(unsafe { CStr::from_ptr(ptr) }.to_bytes()).unwrap();
+            unsafe { envelope_ffi_free_string(ptr) };
+            assert_eq!(response["ok"], false);
+            assert!(response["value"].is_null());
+        }
+    }
+
+    #[test]
     fn ffi_generates_json_response() {
         let ptr = envelope_ffi_generate_recovery_phrase();
         assert!(!ptr.is_null());
         let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
-        envelope_ffi_free_string(ptr);
+        unsafe { envelope_ffi_free_string(ptr) };
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(
@@ -839,7 +956,7 @@ mod tests {
         let ptr = into_response(|| Ok(FailingSerialize));
         assert!(!ptr.is_null());
         let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
-        envelope_ffi_free_string(ptr);
+        unsafe { envelope_ffi_free_string(ptr) };
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"], "Internal FFI serialization error");
@@ -849,10 +966,10 @@ mod tests {
     fn ffi_recovers_identity() {
         let name = CString::new("Alice").unwrap();
         let phrase = CString::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art").unwrap();
-        let ptr = envelope_ffi_recover_identity(name.as_ptr(), phrase.as_ptr());
+        let ptr = unsafe { envelope_ffi_recover_identity(name.as_ptr(), phrase.as_ptr()) };
         assert!(!ptr.is_null());
         let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
-        envelope_ffi_free_string(ptr);
+        unsafe { envelope_ffi_free_string(ptr) };
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["ok"], true);
         assert!(value["value"]["key_id"].as_str().unwrap().len() > 16);
@@ -870,18 +987,20 @@ mod tests {
             CString::new(envelope_core::to_pretty_json(&alice.contact()).unwrap()).unwrap();
         let text = CString::new("hello opaque android").unwrap();
 
-        let encrypted_ptr = envelope_ffi_encrypt_opaque_text(
-            alice_json.as_ptr(),
-            bob_contact_json.as_ptr(),
-            text.as_ptr(),
-            9,
-        );
+        let encrypted_ptr = unsafe {
+            envelope_ffi_encrypt_opaque_text(
+                alice_json.as_ptr(),
+                bob_contact_json.as_ptr(),
+                text.as_ptr(),
+                9,
+            )
+        };
         assert!(!encrypted_ptr.is_null());
         let encrypted_json = unsafe { CStr::from_ptr(encrypted_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(encrypted_ptr);
+        unsafe { envelope_ffi_free_string(encrypted_ptr) };
         let encrypted: serde_json::Value = serde_json::from_str(&encrypted_json).unwrap();
         assert_eq!(encrypted["ok"], true);
         assert_eq!(encrypted["value"]["message_counter"], 9);
@@ -895,17 +1014,19 @@ mod tests {
         let envelope_b64 =
             CString::new(encrypted["value"]["envelope_b64"].as_str().unwrap()).unwrap();
 
-        let decrypted_ptr = envelope_ffi_decrypt_opaque_text(
-            bob_json.as_ptr(),
-            alice_contact_json.as_ptr(),
-            envelope_b64.as_ptr(),
-        );
+        let decrypted_ptr = unsafe {
+            envelope_ffi_decrypt_opaque_text(
+                bob_json.as_ptr(),
+                alice_contact_json.as_ptr(),
+                envelope_b64.as_ptr(),
+            )
+        };
         assert!(!decrypted_ptr.is_null());
         let decrypted_json = unsafe { CStr::from_ptr(decrypted_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(decrypted_ptr);
+        unsafe { envelope_ffi_free_string(decrypted_ptr) };
         let decrypted: serde_json::Value = serde_json::from_str(&decrypted_json).unwrap();
         assert_eq!(decrypted["ok"], true);
         assert_eq!(decrypted["value"]["text"], "hello opaque android");
@@ -927,21 +1048,23 @@ mod tests {
         let mime = CString::new("image/png").unwrap();
         let bytes = b"fake image bytes";
 
-        let encrypted_ptr = envelope_ffi_encrypt_opaque_file(
-            alice_json.as_ptr(),
-            bob_contact_json.as_ptr(),
-            filename.as_ptr(),
-            mime.as_ptr(),
-            bytes.as_ptr(),
-            bytes.len(),
-            10,
-        );
+        let encrypted_ptr = unsafe {
+            envelope_ffi_encrypt_opaque_file(
+                alice_json.as_ptr(),
+                bob_contact_json.as_ptr(),
+                filename.as_ptr(),
+                mime.as_ptr(),
+                bytes.as_ptr(),
+                bytes.len(),
+                10,
+            )
+        };
         assert!(!encrypted_ptr.is_null());
         let encrypted_json = unsafe { CStr::from_ptr(encrypted_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(encrypted_ptr);
+        unsafe { envelope_ffi_free_string(encrypted_ptr) };
         let encrypted: serde_json::Value = serde_json::from_str(&encrypted_json).unwrap();
         assert_eq!(encrypted["ok"], true);
         assert_eq!(encrypted["value"]["message_counter"], 10);
@@ -958,17 +1081,19 @@ mod tests {
 
         let envelope_b64 =
             CString::new(encrypted["value"]["envelope_b64"].as_str().unwrap()).unwrap();
-        let decrypted_ptr = envelope_ffi_decrypt_opaque_payload(
-            bob_json.as_ptr(),
-            alice_contact_json.as_ptr(),
-            envelope_b64.as_ptr(),
-        );
+        let decrypted_ptr = unsafe {
+            envelope_ffi_decrypt_opaque_payload(
+                bob_json.as_ptr(),
+                alice_contact_json.as_ptr(),
+                envelope_b64.as_ptr(),
+            )
+        };
         assert!(!decrypted_ptr.is_null());
         let decrypted_json = unsafe { CStr::from_ptr(decrypted_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(decrypted_ptr);
+        unsafe { envelope_ffi_free_string(decrypted_ptr) };
         let decrypted: serde_json::Value = serde_json::from_str(&decrypted_json).unwrap();
         assert_eq!(decrypted["ok"], true);
         assert_eq!(decrypted["value"]["mime"], "image/png");
@@ -992,17 +1117,19 @@ mod tests {
         )
         .unwrap();
 
-        let request_ptr = envelope_ffi_create_delivery_status_request(
-            alice_json.as_ptr(),
-            ids_json.as_ptr(),
-            1_700_000_000_000,
-        );
+        let request_ptr = unsafe {
+            envelope_ffi_create_delivery_status_request(
+                alice_json.as_ptr(),
+                ids_json.as_ptr(),
+                1_700_000_000_000,
+            )
+        };
         assert!(!request_ptr.is_null());
         let request_json = unsafe { CStr::from_ptr(request_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(request_ptr);
+        unsafe { envelope_ffi_free_string(request_ptr) };
         let request: serde_json::Value = serde_json::from_str(&request_json).unwrap();
         assert_eq!(request["ok"], true);
         assert_eq!(request["value"]["key_id"], alice.public.key_id);
@@ -1021,30 +1148,32 @@ mod tests {
         let device_id = CString::new("android-debug-device").unwrap();
         let ticket = CString::new("").unwrap();
 
-        let created_ptr = envelope_ffi_create_intro_bundle(
-            alice_json.as_ptr(),
-            device_id.as_ptr(),
-            ticket.as_ptr(),
-            300,
-        );
+        let created_ptr = unsafe {
+            envelope_ffi_create_intro_bundle(
+                alice_json.as_ptr(),
+                device_id.as_ptr(),
+                ticket.as_ptr(),
+                300,
+            )
+        };
         assert!(!created_ptr.is_null());
         let created_json = unsafe { CStr::from_ptr(created_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(created_ptr);
+        unsafe { envelope_ffi_free_string(created_ptr) };
         let created: serde_json::Value = serde_json::from_str(&created_json).unwrap();
         assert_eq!(created["ok"], true);
         assert_eq!(created["value"]["key_id"], alice.public.key_id);
 
         let bundle_json = CString::new(created["value"]["bundle_json"].as_str().unwrap()).unwrap();
-        let verified_ptr = envelope_ffi_verify_intro_bundle(bundle_json.as_ptr());
+        let verified_ptr = unsafe { envelope_ffi_verify_intro_bundle(bundle_json.as_ptr()) };
         assert!(!verified_ptr.is_null());
         let verified_json = unsafe { CStr::from_ptr(verified_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(verified_ptr);
+        unsafe { envelope_ffi_free_string(verified_ptr) };
         let verified: serde_json::Value = serde_json::from_str(&verified_json).unwrap();
         assert_eq!(verified["ok"], true);
         assert_eq!(verified["value"]["key_id"], alice.public.key_id);
@@ -1062,34 +1191,38 @@ mod tests {
         )
         .unwrap();
 
-        let signed_ptr = envelope_ffi_sign_context_payload(
-            alice_json.as_ptr(),
-            context.as_ptr(),
-            payload.as_ptr(),
-        );
+        let signed_ptr = unsafe {
+            envelope_ffi_sign_context_payload(
+                alice_json.as_ptr(),
+                context.as_ptr(),
+                payload.as_ptr(),
+            )
+        };
         assert!(!signed_ptr.is_null());
         let signed_json = unsafe { CStr::from_ptr(signed_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(signed_ptr);
+        unsafe { envelope_ffi_free_string(signed_ptr) };
         let signed: serde_json::Value = serde_json::from_str(&signed_json).unwrap();
         assert_eq!(signed["ok"], true);
         assert_eq!(signed["value"]["key_id"], alice.public.key_id);
         let signature = CString::new(signed["value"]["signature"].as_str().unwrap()).unwrap();
 
-        let verified_ptr = envelope_ffi_verify_contact_signature(
-            alice_contact_json.as_ptr(),
-            context.as_ptr(),
-            payload.as_ptr(),
-            signature.as_ptr(),
-        );
+        let verified_ptr = unsafe {
+            envelope_ffi_verify_contact_signature(
+                alice_contact_json.as_ptr(),
+                context.as_ptr(),
+                payload.as_ptr(),
+                signature.as_ptr(),
+            )
+        };
         assert!(!verified_ptr.is_null());
         let verified_json = unsafe { CStr::from_ptr(verified_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(verified_ptr);
+        unsafe { envelope_ffi_free_string(verified_ptr) };
         let verified: serde_json::Value = serde_json::from_str(&verified_json).unwrap();
         assert_eq!(verified["ok"], true);
         assert_eq!(verified["value"]["valid"], true);
@@ -1098,18 +1231,20 @@ mod tests {
             r#"{"version":1,"group_id":"grp-1","candidate_key_id":"other","endorser_key_id":"alice"}"#,
         )
         .unwrap();
-        let tampered_ptr = envelope_ffi_verify_contact_signature(
-            alice_contact_json.as_ptr(),
-            context.as_ptr(),
-            tampered.as_ptr(),
-            signature.as_ptr(),
-        );
+        let tampered_ptr = unsafe {
+            envelope_ffi_verify_contact_signature(
+                alice_contact_json.as_ptr(),
+                context.as_ptr(),
+                tampered.as_ptr(),
+                signature.as_ptr(),
+            )
+        };
         assert!(!tampered_ptr.is_null());
         let tampered_json = unsafe { CStr::from_ptr(tampered_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(tampered_ptr);
+        unsafe { envelope_ffi_free_string(tampered_ptr) };
         let tampered_value: serde_json::Value = serde_json::from_str(&tampered_json).unwrap();
         assert_eq!(tampered_value["ok"], false);
     }
@@ -1122,17 +1257,19 @@ mod tests {
         let ticket = CString::new("envelope-p2p-tcp-v1.test").unwrap();
         let session_id = CString::new("session-1").unwrap();
 
-        let ptr = envelope_ffi_create_device_endpoint_update(
-            alice_json.as_ptr(),
-            device_id.as_ptr(),
-            ticket.as_ptr(),
-            session_id.as_ptr(),
-            1,
-            300,
-        );
+        let ptr = unsafe {
+            envelope_ffi_create_device_endpoint_update(
+                alice_json.as_ptr(),
+                device_id.as_ptr(),
+                ticket.as_ptr(),
+                session_id.as_ptr(),
+                1,
+                300,
+            )
+        };
         assert!(!ptr.is_null());
         let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
-        envelope_ffi_free_string(ptr);
+        unsafe { envelope_ffi_free_string(ptr) };
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["ok"], true);
         let endpoint_json = value["value"]["endpoint_json"].as_str().unwrap();
@@ -1147,13 +1284,14 @@ mod tests {
         let alice_json = CString::new(envelope_core::to_pretty_json(&alice).unwrap()).unwrap();
         let now = 1_700_000_000_000u64;
 
-        let pull_ptr = envelope_ffi_create_mailbox_pull_request(alice_json.as_ptr(), 25, now);
+        let pull_ptr =
+            unsafe { envelope_ffi_create_mailbox_pull_request(alice_json.as_ptr(), 25, now) };
         assert!(!pull_ptr.is_null());
         let pull_json = unsafe { CStr::from_ptr(pull_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(pull_ptr);
+        unsafe { envelope_ffi_free_string(pull_ptr) };
         let pull_value: serde_json::Value = serde_json::from_str(&pull_json).unwrap();
         assert_eq!(pull_value["ok"], true);
         let pull_request: envelope_server_core::MailboxPullRequest =
@@ -1167,17 +1305,15 @@ mod tests {
             .unwrap();
 
         let envelope_ids = CString::new(r#"["00000000-0000-4000-8000-000000000001"]"#).unwrap();
-        let ack_ptr = envelope_ffi_create_mailbox_ack_request(
-            alice_json.as_ptr(),
-            envelope_ids.as_ptr(),
-            now,
-        );
+        let ack_ptr = unsafe {
+            envelope_ffi_create_mailbox_ack_request(alice_json.as_ptr(), envelope_ids.as_ptr(), now)
+        };
         assert!(!ack_ptr.is_null());
         let ack_json = unsafe { CStr::from_ptr(ack_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(ack_ptr);
+        unsafe { envelope_ffi_free_string(ack_ptr) };
         let ack_value: serde_json::Value = serde_json::from_str(&ack_json).unwrap();
         assert_eq!(ack_value["ok"], true);
         let ack_request: envelope_server_core::MailboxAckRequest =
@@ -1198,23 +1334,25 @@ mod tests {
         let alice_json = CString::new(envelope_core::to_pretty_json(&alice).unwrap()).unwrap();
         let recipient_key_id = CString::new(bob.public.key_id.clone()).unwrap();
         let envelope_id = CString::new("00000000-0000-4000-8000-000000000001").unwrap();
-        let envelope_b64 = CString::new(envelope_core::encode_bytes(&vec![7u8; 65])).unwrap();
+        let envelope_b64 = CString::new(envelope_core::encode_bytes(&[7u8; 65])).unwrap();
         let now = 1_700_000_000_000u64;
 
-        let submit_ptr = envelope_ffi_create_envelope_submit_request(
-            alice_json.as_ptr(),
-            recipient_key_id.as_ptr(),
-            envelope_id.as_ptr(),
-            envelope_b64.as_ptr(),
-            60,
-            now,
-        );
+        let submit_ptr = unsafe {
+            envelope_ffi_create_envelope_submit_request(
+                alice_json.as_ptr(),
+                recipient_key_id.as_ptr(),
+                envelope_id.as_ptr(),
+                envelope_b64.as_ptr(),
+                60,
+                now,
+            )
+        };
         assert!(!submit_ptr.is_null());
         let submit_json = unsafe { CStr::from_ptr(submit_ptr) }
             .to_str()
             .unwrap()
             .to_string();
-        envelope_ffi_free_string(submit_ptr);
+        unsafe { envelope_ffi_free_string(submit_ptr) };
         let submit_value: serde_json::Value = serde_json::from_str(&submit_json).unwrap();
         assert_eq!(submit_value["ok"], true);
         let submit_request: envelope_server_core::EnvelopeSubmitRequest =

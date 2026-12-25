@@ -1,0 +1,10 @@
+{
+  "fault": "runtime_session_shutdown",
+  "mode": "degraded",
+  "new_term": "14",
+  "old_leader": 0,
+  "old_term": 3,
+  "replicated_body_preserved": true,
+  "rto_ms": 2927,
+  "session_drop_revokes_lease": true
+}

@@ -505,6 +505,7 @@ Future<void> _writeFrame(Socket socket, List<int> payload) async {
 Future<Uint8List> _readFrame(
   Socket socket, {
   Duration timeout = const Duration(seconds: 15),
+  int maxBytes = _maxFrameBytes,
 }) async {
   final builder = BytesBuilder(copy: false);
   int? frameLength;
@@ -515,7 +516,7 @@ Future<Uint8List> _readFrame(
     if (frameLength == null && bytes.length >= 4) {
       final data = ByteData.sublistView(bytes, 0, 4);
       frameLength = data.getUint32(0, Endian.big);
-      if (frameLength > _maxFrameBytes) {
+      if (frameLength > maxBytes) {
         throw AndroidP2pException('P2P frame too large: $frameLength');
       }
     }
@@ -525,4 +526,60 @@ Future<Uint8List> _readFrame(
     }
   }
   throw const AndroidP2pException('P2P connection closed before full frame');
+}
+
+
+/// Framing for a single authenticated device exchange. The caller supplies
+/// an already authorized socket and must verify the returned recipient
+/// signature against the original staged binding before marking delivery.
+abstract final class AndroidDeviceFrame {
+  static void _checkResult(Map<String, Object?> result, String envelopeId) {
+    final signature = result['signature'];
+    if (envelopeId.isEmpty ||
+        result['envelope_id'] != envelopeId ||
+        result['version'] != 2 ||
+        signature is! String ||
+        signature.trim().isEmpty) {
+      throw const FormatException('Missing or mismatched device result');
+    }
+  }
+
+  static Future<Uint8List> receive(Socket socket) => _readFrame(socket);
+
+  static Future<void> acknowledge(
+    Socket socket,
+    String envelopeId,
+    Map<String, Object?> result,
+  ) async {
+    _checkResult(result, envelopeId);
+    await _writeFrame(socket, utf8.encode(jsonEncode({
+      'version': _protocolVersion,
+      'status': 'ok',
+      'envelope_id': envelopeId,
+      'detail': 'received',
+      'recipient_result': result,
+      'capabilities': ['recipient-result-v2'],
+    })));
+  }
+
+  static Future<String> exchange(
+    Socket socket,
+    Uint8List original,
+    String envelopeId,
+  ) async {
+    await _writeFrame(socket, original);
+    final bytes = await _readFrame(socket, maxBytes: 16384);
+    final value = decodeRelayJson(utf8.decode(bytes));
+    if (value is! Map<String, Object?> ||
+        value['version'] != _protocolVersion ||
+        value['status'] != 'ok' ||
+        value['envelope_id'] != envelopeId ||
+        value['recipient_result'] is! Map<String, Object?> ||
+        value['recipient_results'] != null) {
+      throw const FormatException('Missing or ambiguous device receipt');
+    }
+    final result = value['recipient_result'] as Map<String, Object?>;
+    _checkResult(result, envelopeId);
+    return jsonEncode(result);
+  }
 }

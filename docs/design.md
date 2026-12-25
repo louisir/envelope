@@ -6,6 +6,8 @@ This document is the single design baseline for the Envelope repository. It refl
 
 最后更新 / Last updated: 2026-09-20
 
+2026-10-08 开发阶段追加：[多设备实现记录](multi-device-implementation.md) 与 [双端 FFI 契约](multi-device-contract.md) 定义根账户授权独立设备的首阶段实现。本次不要求旧设备、旧信封或旧本地状态兼容；A/W 新开发账户使用下述多设备模型。
+
 2026-09-20 首版目标已收敛为 [VPS 主备中继协议](relay-ha-protocol.md) 与 [专项验收标准](relay-ha-acceptance.md)：P2P 优先、主备同步与自动切换、离线信封保留。[多来源发现与客户端选点](vps-discovery-and-selection.md) 延后。目标尚未实现，本文保留现有代码基线；下文 best-effort 同步描述不能作为新首版高可用放行标准。
 
 阅读约定：第 1～14 节保留原有实现基线及既有平台目标；第 16 节是本次新增的首版 HA 实现设计，全部标记为待实现。新发布的通信/确认/切换行为以主备协议及第 16 节为目标，不能把设计选型当成已部署能力。首版正式产品验收仍限 Android 与 Windows，Linux CLI 的既有目标不在本次扩大范围。
@@ -86,30 +88,21 @@ First-phase supported-platform target:
 - Linux CLI 正式版；必须提供预编译发布包，不要求用户安装 Rust、Cargo 或自行编译。 / Production Linux CLI, distributed as prebuilt releases without requiring users to install Rust, Cargo, or compile from source.
 - iOS 暂不支持；在客户端入口、邀请页和文档中明确说明，不展示无法完成的安装或打开流程。 / iOS is not currently supported; client entry points, invitation pages, and documentation must state this clearly and must not present an installation or open flow that cannot be completed.
 
-第一阶段采用“多平台可选、单设备激活”模型：
+2026-10-08 起，A/W 开发账户采用稳定根身份授权独立设备的模型：
 
-The first phase uses a multi-platform-choice, single-active-device model:
+From 2026-10-08, development Android/Windows accounts use a stable root identity authorizing independent devices:
 
-> 一个 Envelope 身份目前只能绑定一个活跃消息终端。你可以选择 Android、Windows 或 Linux，但不需要、也不应让同一身份在多个终端同时处于活跃消息状态。
+- 根 Contact 保持账户身份和好友指纹；各设备独立持有签名及加密私钥。关联设备没有根私钥。 / The root Contact remains the account identity and contact fingerprint; each device holds independent signing and encryption keys. Linked devices hold no root secret.
+- 绑定请求经过用户核对后由根管理设备批准，根签名设备名单在 HA 双副本事务中发布。设备公钥索引与名单同时提交。 / A confirmed pairing request is approved by a root-management device. The root-signed roster and device public-key indexes commit atomically through HA replication.
+- Android 和 Windows 使用共享 Rust 多设备 FFI；日常 HA actor、route、mailbox 和接收结果按设备分离。任一端关闭不影响另一端收发。 / Android and Windows share Rust multi-device FFI. Daily HA actors, routes, mailboxes and recipient results are per device; either device can operate independently while the other is off.
+- 单聊文字按好友所有有效设备和自己的其他设备分别加密。逻辑账户会话与消息去重不依赖传输设备 ID。联系人增删及备注使用持久逻辑版本同步。 / Private text is encrypted separately for every active peer device and own sibling device. Logical account conversations and deduplication are independent of transport device IDs. Contact additions, deletions and remarks converge using persisted logical revisions.
+- 撤销由根管理设备更新签名名单；服务器和客户端拒绝已撤销设备的后续访问。恢复词恢复会授权新设备，不复用旧设备密钥。 / Revocation updates the root-signed roster; servers and clients reject subsequent use of revoked devices. Recovery authorizes a fresh device without reusing an old device key.
+- Windows 使用 DPAPI 保护的本地加密状态，Android 使用 Keystore 与 SQLCipher；私钥、恢复词和消息正文不能进入诊断日志。 / Windows uses DPAPI-protected encrypted local state; Android uses Keystore and SQLCipher. Diagnostics must exclude private keys, recovery phrases and message plaintext.
+- 本次不兼容旧设备、旧信封或旧本地状态。群聊、文件、跨端已读、完整历史和新协议备份尚未接入；Linux CLI 尚未接入这套多设备账户流程。 / This development protocol does not support legacy devices, envelopes or local state. Groups, files, cross-device read state, full history, new-protocol backups and Linux CLI multi-device onboarding remain outside this phase.
 
-> An Envelope identity can currently be bound to only one active messaging endpoint. A user may choose Android, Windows, or Linux, but the same identity is neither required nor expected to remain active on multiple endpoints at the same time.
+具体协议、范围和本地测试证据见 [多设备实现记录](multi-device-implementation.md)；自动测试和构建通过不能代替真实 A/W 与部署服务的端到端验收。
 
-该模型的产品和实现要求：
-
-Product and implementation requirements for this model:
-
-- 身份创建或恢复前必须先明确选择当前活跃终端；平台选择是客户端入口流程的一部分。 / The active endpoint must be selected before identity creation or recovery; platform choice is part of client onboarding.
-- Android、Windows 和 Linux CLI 使用相同的身份、Contact、IntroBundle 和 opaque envelope 协议格式，保证跨平台互操作。 / Android, Windows, and Linux CLI use the same identity, Contact, IntroBundle, and opaque-envelope protocol formats for cross-platform interoperability.
-- 第一阶段的“多平台支持”不等于多 active messaging device、聊天记录实时同步或多端同时收信。 / First-phase multi-platform support does not imply multiple active messaging devices, real-time chat-history sync, or simultaneous delivery to multiple endpoints.
-- 切换终端必须走明确的迁移或重新激活流程；系统不得通过静默复制裸私钥来制造多端同时在线。 / Endpoint changes require an explicit migration or reactivation flow; the system must not create simultaneous multi-device operation by silently copying raw private keys.
-- 新终端激活后，旧终端不得继续发布新的 route 或作为当前消息投递目标；旧终端本地数据是否删除由明确的迁移和撤销流程决定。 / After a new endpoint is activated, the old endpoint must not continue publishing new routes or remain the current delivery target; deletion of its local data is governed by an explicit migration and revocation flow.
-- 当前不承诺聊天记录和文件缓存随身份自动迁移；客户端必须在切换前清楚说明哪些状态能够恢复、哪些状态只存在于旧设备。 / Automatic migration of chat history and file caches is not promised; before switching, clients must clearly state which state is recoverable and which remains only on the old device.
-- Windows 正式版不得继续以裸 JSON 私钥和开发 CLI 代理作为生产存储路径；必须使用受操作系统保护的密钥或加密存储。 / The production Windows client must not retain raw JSON private keys or a development CLI proxy as its production storage path; it must use OS-protected key material or encrypted storage.
-- Linux CLI 必须覆盖身份创建/恢复、联系人导入与指纹核对、离线信封导入、消息收发、备份以及可脚本化的错误码，并安全保存或加密私有身份。 / The Linux CLI must cover identity creation/recovery, contact import and fingerprint verification, offline-envelope import, message send/receive, backup, scriptable exit codes, and protected or encrypted private-identity storage.
-
-真正的多设备同时在线属于后续阶段。协议和数据模型应保留 `device_id`、设备授权、设备列表版本和撤销状态，以便未来演进为“稳定根身份授权独立设备密钥”的模型；在该模型接入完整消息链路之前，不得把现有设备结构描述为已经完成的多设备支持。
-
-True simultaneous multi-device operation belongs to a later phase. Protocol and data models should retain `device_id`, device authorization, device-list versioning, and revocation state so the system can evolve toward a stable root identity authorizing independent device keys. Existing device structures must not be described as completed multi-device support until that model is integrated into the full messaging path.
+See the [implementation record](multi-device-implementation.md) for the exact contract, scope and local evidence. Automated tests and builds do not replace acceptance with actual Android/Windows devices and the deployed service.
 
 ## 3. Android 客户端结构 / Android Client Structure
 

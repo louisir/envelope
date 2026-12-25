@@ -593,7 +593,7 @@ impl Control {
         self.validate_session_snapshot(session, &snapshot, require_ready)?;
         Ok(snapshot)
     }
-    fn validate_session_snapshot(
+    pub(super) fn validate_session_snapshot(
         &self,
         session: &LeaderSession,
         snapshot: &ControlSnapshot,

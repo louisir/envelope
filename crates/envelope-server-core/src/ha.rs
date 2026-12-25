@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const HA_PROTOCOL_VERSION: u16 = 2;
+/// The signed compact JSON must fit in one control-plane metadata value.
+pub const MAX_CLUSTER_CONFIG_BYTES: usize = 16 * 1024;
 pub const MAX_STATUS_LIFETIME_MS: u64 = 5_000;
 pub const MAX_RECIPIENT_RESULT_BYTES: usize = 4 * 1024;
 
@@ -138,9 +140,9 @@ pub struct ClusterConfigV2 {
     pub cluster_id: String,
     pub control_generation: DecimalU64,
     pub config_epoch: DecimalU64,
-    /// Exactly two business nodes, sorted by node_id; keys must be distinct.
+    /// At least two relays, sorted by node_id with distinct keys and origins.
     pub business_nodes: Vec<BusinessNode>,
-    /// Three distinct voting member IDs, sorted. Q has no business endpoint.
+    /// Independently provisioned control voters, sorted by node_id.
     pub control_node_ids: Vec<String>,
     pub issued_at: DecimalU64,
     pub not_after: DecimalU64,
@@ -296,6 +298,8 @@ pub enum RequestKind {
     IntroPublish,
     IntroRespond,
     IntroLookup,
+    PublishDeviceRoster,
+    LookupDeviceRoster,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -359,6 +363,24 @@ pub struct DeliveryStatusBody {
 pub struct LookupRouteBody {
     pub owner_key_id: String,
     pub device_id: String,
+}
+
+/// Root-authorized public device directory. Message payloads remain encrypted
+/// separately for each device and use the existing HA mailbox protocol.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublishDeviceRosterBody {
+    pub roster: envelope_core::multidevice::DeviceRoster,
+    pub expected_version: DecimalU64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LookupDeviceRosterBody {
+    #[serde(default)]
+    pub owner_key_id: String,
+    #[serde(default)]
+    pub device_key_id: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -671,6 +693,19 @@ pub fn sha256_b64(bytes: &[u8]) -> String {
 pub fn expiry_actor(cluster_id: &str) -> String {
     format!("system:expiry:{cluster_id}")
 }
+/// Expiry of a reservation whose ciphertext was never dual-replica committed.
+/// A separate domain prevents reinterpreting this as replicated storage proof.
+pub fn staged_expiry_logical_hash(operation_id:&str,binding:&EnvelopeBinding,expired_at:DecimalU64)->HaResult<String> {
+    token("expiry operation_id",operation_id)?;
+    binding.validate()?;
+    if expired_at < binding.not_after {return Err(HaError::InvalidTransition)}
+    let mut bytes=b"EnvelopeHA/V2/ExpireStagedEnvelope\0".to_vec();
+    bytes.extend(serde_json::to_vec(&json!([operation_id,[binding.operation_id,binding.sender_key_id,
+        binding.recipient_key_id,binding.envelope_id,binding.envelope_sha256,binding.not_after],expired_at]))
+        .map_err(|e|invalid("expiry payload",&e.to_string()))?);
+    Ok(sha256_b64(&bytes))
+}
+
 pub fn expiry_logical_hash(
     operation_id: &str,
     binding: &EnvelopeBinding,
@@ -761,11 +796,19 @@ impl ClusterConfigV2 {
         if self.not_after <= self.issued_at {
             return Err(invalid("not_after", "must follow issued_at"));
         }
-        if self.business_nodes.len() != 2 || self.control_node_ids.len() != 3 {
+        if self.business_nodes.len() < 2 {
+            return Err(invalid("business_nodes", "require at least two replicas"));
+        }
+        let voters = self.control_node_ids.len();
+        if voters < 3 || voters.is_multiple_of(2) {
             return Err(invalid(
-                "members",
-                "require two business replicas and three control voters",
+                "control_node_ids",
+                "require an odd number of at least three voters",
             ));
+        }
+        let bytes = serde_json::to_vec(self).map_err(|e| invalid("config", &e.to_string()))?;
+        if bytes.len() > MAX_CLUSTER_CONFIG_BYTES {
+            return Err(invalid("config", "exceeds control metadata limit"));
         }
         sorted_distinct(
             "business_nodes",
@@ -775,9 +818,16 @@ impl ClusterConfigV2 {
             "control_node_ids",
             self.control_node_ids.iter().map(String::as_str),
         )?;
+        let mut keys = std::collections::BTreeSet::new();
+        let mut origins = std::collections::BTreeSet::new();
         for node in &self.business_nodes {
             token("node_incarnation", &node.node_incarnation)?;
-            fixed_bytes::<32>("signing_public", &node.signing_public)?;
+            let key = fixed_bytes::<32>("signing_public", &node.signing_public)?;
+            let verifying_key = VerifyingKey::from_bytes(&key)
+                .map_err(|_| invalid("signing_public", "invalid node verification key"))?;
+            if verifying_key.is_weak() {
+                return Err(invalid("signing_public", "invalid node verification key"));
+            }
             let url = url::Url::parse(&node.public_url)
                 .map_err(|_| invalid("public_url", "invalid URL"))?;
             if url.scheme() != "https"
@@ -793,21 +843,12 @@ impl ClusterConfigV2 {
                     "expected HTTPS origin without credentials, query or fragment",
                 ));
             }
-            if !self.control_node_ids.contains(&node.node_id) {
+            if !keys.insert(&node.signing_public) || !origins.insert(url) {
                 return Err(invalid(
-                    "control_node_ids",
-                    "business nodes must also be control voters",
+                    "business_nodes",
+                    "distinct keys and HTTPS origins required",
                 ));
             }
-        }
-        if self.business_nodes[0].signing_public == self.business_nodes[1].signing_public
-            || url::Url::parse(&self.business_nodes[0].public_url).ok()
-                == url::Url::parse(&self.business_nodes[1].public_url).ok()
-        {
-            return Err(invalid(
-                "business_nodes",
-                "distinct keys and HTTPS origins required",
-            ));
         }
         Ok(())
     }
@@ -815,6 +856,11 @@ impl ClusterConfigV2 {
     /// never learned from this untrusted config document itself.
     pub fn verify(&self, administrator_public: &str, now_ms: u64) -> HaResult<()> {
         self.verify_archived(administrator_public)?;
+        self.check_validity_window(now_ms)
+    }
+    /// Recheck the lifetime of an already authenticated live configuration.
+    /// Durable history is intentionally verified through verify_archived.
+    pub fn check_validity_window(&self, now_ms: u64) -> HaResult<()> {
         if now_ms < self.issued_at.0 || now_ms >= self.not_after.0 {
             return Err(HaError::Expired);
         }
@@ -924,9 +970,7 @@ impl ClusterStatus {
         if self.nonce != expected_nonce {
             return Err(HaError::IdConflict);
         }
-        if now_ms >= config.not_after.0 || now_ms < config.issued_at.0 {
-            return Err(HaError::Expired);
-        }
+        config.check_validity_window(now_ms)?;
         if self.expires_at <= self.issued_at
             || self.expires_at.0 - self.issued_at.0 > MAX_STATUS_LIFETIME_MS
             || now_ms >= self.expires_at.0
@@ -1077,6 +1121,8 @@ impl CommitReceipt {
             archived.verify_archived(administrator_public)?;
             if archived.control_generation > current.control_generation
                 || archived.config_epoch > current.config_epoch
+                || (archived.control_generation < current.control_generation
+                    && archived.config_epoch == current.config_epoch)
             {
                 return Err(HaError::Rollback);
             }
@@ -1163,20 +1209,11 @@ impl CommitReceipt {
                 return Err(HaError::IdConflict);
             }
         }
-        if self.storage_state == StorageState::Replicated
-            && self.proof_config.is_none()
-            && !self
-                .replica_evidence
-                .iter()
-                .any(|a| a.node_id == self.node_id)
-        {
-            return Err(invalid(
-                "node_id",
-                "issuer must be one of the durable replicas",
-            ));
-        }
+        // The current issuer may have taken over after the original decision.
+        // Its signature is mandatory and never substitutes for a storage ack.
+        let issuer = issuer_config.node(&self.node_id)?;
         self.verify_expiry(issuer_config, proof_config, expected, administrator_public)?;
-        self.verify_signature(&issuer_config.node(&self.node_id)?.signing_public)
+        self.verify_signature(&issuer.signing_public)
     }
 
     fn verify_expiry(
@@ -1196,12 +1233,16 @@ impl CommitReceipt {
                 Ok(())
             };
         };
+        let staged_expiry = self.storage_state == StorageState::StagedSingle && expiry.expected_object_version.0 == 0;
+        // A staged envelope has no storage commit to compare with, but
+        // its separate expiry decision must still have a real log index.
+        nonzero("expiry_evidence.commit_index", expiry.commit_index)?;
         if self.delivery_state != DeliveryState::Expired
-            || self.storage_state != StorageState::Replicated
+            || !(staged_expiry || (self.storage_state == StorageState::Replicated && expiry.expected_object_version.0 > 0))
         {
             return Err(invalid(
                 "expiry_evidence",
-                "only a replicated expired receipt carries expiration evidence",
+                "expiry scope must match committed storage or an uncommitted reservation",
             ));
         }
         if expiry.replica_evidence.len() != 2 {
@@ -1237,6 +1278,12 @@ impl CommitReceipt {
             {
                 return Err(HaError::Rollback);
             }
+            if archive.control_generation == storage_config.control_generation
+                && archive.config_epoch == storage_config.config_epoch
+                && archive != storage_config
+            {
+                return Err(HaError::IdConflict);
+            }
             archive
         } else if first.control_generation == current.control_generation
             && first.config_epoch == current.config_epoch
@@ -1257,12 +1304,14 @@ impl CommitReceipt {
             first.control_generation,
             first.config_epoch,
         )?;
-        let expected_hash = expiry_logical_hash(
+        let expected_hash = if staged_expiry {
+            staged_expiry_logical_hash(&expiry.operation_id,binding,expiry.expired_at)?
+        } else { expiry_logical_hash(
             &expiry.operation_id,
             binding,
             expiry.expected_object_version,
             expiry.expired_at,
-        )?;
+        )? };
         let actor = expiry_actor(&self.cluster_id);
         for ack in &expiry.replica_evidence {
             ack.verify(proof_config)?;
@@ -1329,6 +1378,11 @@ impl RecipientResult {
         {
             return Err(HaError::IdConflict);
         }
+        // The sweep may lag behind the fixed deadline. A sender must apply
+        // the same delivery rule before and after the expiry decision.
+        if self.outcome == RecipientOutcome::Delivered && self.received_at >= binding.not_after {
+            return Err(HaError::InvalidTransition);
+        }
         self.verify_signature(&recipient.signing_public)
     }
 }
@@ -1345,6 +1399,7 @@ impl RequestAuth {
     ) -> HaResult<()> {
         version(self.protocol_version)?;
         config.scope(&self.cluster_id, self.control_generation, self.config_epoch)?;
+        config.check_validity_window(now_ms)?;
         actor
             .validate()
             .map_err(|_| invalid("contact", "invalid contact identity"))?;
@@ -1516,7 +1571,7 @@ impl MessageState {
         now_ms: u64,
     ) -> HaResult<()> {
         receipt.verify(config, binding)?;
-        if receipt.storage_state != StorageState::Replicated
+        if (self.storage_state == StorageState::Replicated && receipt.storage_state != StorageState::Replicated)
             || receipt.delivery_state != DeliveryState::Expired
             || now_ms < binding.not_after.0
             || matches!(
@@ -1527,7 +1582,7 @@ impl MessageState {
             return Err(HaError::InvalidTransition);
         }
         self.delivery_state = DeliveryState::Expired;
-        self.storage_state = StorageState::Replicated;
+        self.storage_state = receipt.storage_state;
         Ok(())
     }
     /// First release retains even replicated pending bodies until terminal

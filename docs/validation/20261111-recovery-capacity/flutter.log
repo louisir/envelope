@@ -1,0 +1,150 @@
+Resolving dependencies...
+Downloading packages...
+  clock 1.1.2 (1.1.3 available)
+  code_assets 1.2.1 (2.2.0 available)
+  crypto 3.0.7 (3.0.8 available)
+  cupertino_icons 1.0.9 (2.0.0 available)
+  hooks 2.0.2 (2.2.0 available)
+  intl 0.20.2 (0.20.3 available)
+  matcher 0.12.19 (0.12.20 available)
+  material_color_utilities 0.13.0 (0.13.1 available)
+  meta 1.18.0 (1.19.0 available)
+  mobile_scanner 7.2.0 (7.5.0 available)
+  native_toolchain_c 0.19.2 (0.19.6 available)
+  qr 3.0.2 (4.0.1 available)
+  record_use 0.6.0 (1.1.1 available)
+  sqflite_common 2.5.9 (2.5.17 available)
+  sqflite_common_ffi 2.4.1 (2.4.6 available)
+  sqflite_sqlcipher 3.4.0 (3.4.1 available)
+  sqlite3 3.5.2 (3.9.1 available)
+  stack_trace 1.12.1 (1.12.2 available)
+  synchronized 3.4.1 (3.6.1+1 available)
+  test_api 0.7.11 (0.7.15 available)
+  vector_math 2.2.0 (2.4.4 available)
+  vm_service 15.2.0 (15.4.0 available)
+  web 1.1.1 (1.1.2 available)
+  webview_flutter 4.14.0 (4.14.1 available)
+  webview_flutter_android 4.13.0 (4.14.1 available)
+  webview_flutter_wkwebview 3.26.0 (3.27.2 available)
+Got dependencies!
+26 packages have newer versions incompatible with dependency constraints.
+Try `flutter pub outdated` for more information.
+00:00 +0: loading D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart
+00:00 +0: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +1: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +2: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +3: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +4: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +5: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +6: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +7: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +8: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +9: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +10: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +11: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +12: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +13: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +14: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +15: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +16: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +17: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +18: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +19: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +20: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +21: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +22: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:00 +23: D:/workspace/github/envelope/apps/envelope_app/test/account_recovery_actions_test.dart: standard recovery accepts a phrase without a backup; resume does not need the phrase
+00:02 +24: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: v11 database migrates to v15 without losing data
+00:02 +25: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: v13 database migrates to v15 without losing data
+00:03 +26: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: outbound group transaction rolls back all children and state
+00:03 +27: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: partial fanout restarts with only failed children and stable ciphertext
+00:03 +28: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: zero-recipient control still commits its local group event
+00:03 +29: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: inbound failure rolls back epoch, membership, message and replay counter
+00:03 +30: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +31: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +32: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +33: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +34: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +35: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +36: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +37: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +38: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +39: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +40: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:03 +41: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: duplicate event does not roll back newer state; conflicting id is atomic
+00:04 +42: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: deferred raw body survives restart, then imports after prerequisite
+00:04 +43: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: quarantine retains only metadata and ACK state across restart
+00:04 +44: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: failed deferred-to-quarantine write preserves the original raw body
+00:04 +45: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: startup prunes expired and excess deferred rows without rewriting survivors
+00:04 +46: D:/workspace/github/envelope/apps/envelope_app/test/android_db_reliability_integration_test.dart: evicting a deferred ciphertext atomically advances its recipient result
+00:04 +47: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: two verified accounts sharing a wire logical ID both commit; own mirror deduplicates
+00:05 +48: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_native_test.dart: real shared C ABI authorizes linked device, encrypted snapshot, peer delivery and own outgoing mirror
+00:05 +49: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +50: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +51: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +52: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +53: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +54: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +55: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +56: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +57: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +58: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +59: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +60: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +61: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: counter and logical content conflicts roll back without Delivered
+00:05 +62: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: durable fanout and message survive reopen; raw inbox survives before business commit
+00:05 +63: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: Lamport merge handles reverse order, concurrent authors and stale snapshots without clocks
+00:06 +64: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +65: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +66: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +67: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +68: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +69: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +70: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +71: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: poison first item is Rejected and good next is Delivered; network failure remains durable
+00:06 +72: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: private conversation injection and foreign contact sync are rejected before DB effects
+00:07 +73: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: delete tombstones survive stale snapshot, delayed mirror and explicit re-add
+00:07 +74: D:/workspace/github/envelope/apps/envelope_app/test/android_multi_device_db_test.dart: contact authors accept active and revoked historical devices but reject invented authors
+00:07 +75: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: temporary busy recovers without changing the operation or rediscovering
+00:08 +76: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: persistent busy stays bounded and is not reported as quorum loss
+00:08 +77: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: a long Retry-After is honored without retrying early
+00:08 +78: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: a temporarily unready leader is freshly verified once more
+00:09 +79: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: outbox ciphertext and immutable operation survive crash/reopen
+00:09 +80: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: concurrent calls share discovery and configuration never sets active address
+00:09 +81: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:09 +82: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:09 +83: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:09 +84: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:09 +85: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:09 +86: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:09 +87: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:09 +88: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:10 +89: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: business/outbox batch rolls back together on write failure
+00:10 +90: D:/workspace/github/envelope/apps/envelope_app/test/android_server_test.dart: server route response parses optional endpoint update
+00:10 +91: D:/workspace/github/envelope/apps/envelope_app/test/android_server_test.dart: mailbox pull response parses envelopes
+00:10 +92: D:/workspace/github/envelope/apps/envelope_app/test/android_server_test.dart: intro session poll response preserves responder bundle JSON
+00:10 +93: D:/workspace/github/envelope/apps/envelope_app/test/android_server_test.dart: delivery status response parses delivered receipts
+00:10 +94: D:/workspace/github/envelope/apps/envelope_app/test/android_server_test.dart: HTTP missing device route error is classified for auto register
+00:10 +95: D:/workspace/github/envelope/apps/envelope_app/test/android_server_test.dart: unrelated HTTP 404 is not treated as missing device route
+00:10 +96: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: rate limit and auth conflict never evade policy through another node
+00:10 +97: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: rate limit and auth conflict never evade policy through another node
+00:10 +98: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: chat deletion preserves hidden HA recovery outbox
+00:11 +99: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_client_test.dart: persisted higher term refuses stale leader after restart
+00:11 +100: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: verified staged expiry persists without inventing replicated storage
+00:11 +101: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: prepared batch retains unattempted parts before any transport starts
+00:11 +102: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: expiry needs independent proof and accepts a late pre-expiry delivered result
+00:11 +103: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: retry backoff and terminal validation failure survive restart
+00:11 +104: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: recipient trust for outstanding messages survives address-book changes
+00:11 +105: D:/workspace/github/envelope/apps/envelope_app/test/diagnostic_log_test.dart: writes sanitized jsonl and exports logs
+00:12 +106: D:/workspace/github/envelope/apps/envelope_app/test/diagnostic_log_test.dart: writes sanitized jsonl and exports logs
+00:12 +107: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: result descriptor and business write commit atomically and dedup
+00:12 +108: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: result descriptor and business write commit atomically and dedup
+00:12 +109: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: result descriptor and business write commit atomically and dedup
+00:12 +110: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: result descriptor and business write commit atomically and dedup
+00:12 +111: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: cannot sign unknown descriptor or changed outcome after local commit
+00:12 +112: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: deferred keeps body and final signed result permits cleanup only once
+00:12 +113: D:/workspace/github/envelope/apps/envelope_app/test/android_relay_ha_store_test.dart: file completion upgrades all parts only after durable file/chat reference
+00:13 +114: D:/workspace/github/envelope/apps/envelope_app/test/relay_ha_native_vectors_test.dart: shared signed vectors verify through the same C ABI used by Android
+00:13 +115: D:/workspace/github/envelope/apps/envelope_app/test/widget_test.dart: renders Envelope shell
+00:15 +116: D:/workspace/github/envelope/apps/envelope_app/test/widget_test.dart: message input has no placeholder text
+00:16 +117: All tests passed!

@@ -114,6 +114,7 @@ struct NodeIdentity {
 struct NodeSyncConfig {
     interval: Duration,
     max_records_per_table: u32,
+    max_http_body_bytes: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -316,6 +317,7 @@ async fn main() -> Result<()> {
             .saturating_mul(2)
             .saturating_add(64 * 1024)
     });
+    let _lock = envelope_server::storage::lock_database(&args.database)?;
     let pool = open_database(&args.database).await?;
     migrate(&pool).await?;
     let node_manifest_path = path_arg_or_env(args.node_manifest, ENV_NODE_MANIFEST);
@@ -332,6 +334,7 @@ async fn main() -> Result<()> {
         args.disable_node_sync,
         args.node_sync_interval_seconds,
         args.node_sync_max_records_per_table,
+        max_http_body_bytes,
     )?;
 
     let state = AppState {
@@ -391,11 +394,30 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn get_node_manifest(State(state): State<AppState>) -> AppResult<Json<NodeSetManifest>> {
+    Ok(Json(current_manifest(&state, now_unix_ms()?)?.clone()))
+}
+
+fn current_manifest(state: &AppState, now: u128) -> AppResult<&NodeSetManifest> {
     let manifest = state
         .node_manifest
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| AppError::NotFound("node manifest is not configured".to_string()))?;
-    Ok(Json((**manifest).clone()))
+    if now < manifest.valid_from_unix_ms || now >= manifest.valid_until_unix_ms {
+        return Err(AppError::BadRequest(
+            "node manifest outside validity window".into(),
+        ));
+    }
+    if let Some(local) = &state.node_identity
+        && (manifest.revoked_node_ids.contains(&local.node_id)
+            || manifest
+                .node(&local.node_id)
+                .is_none_or(|node| node.valid_until_unix_ms <= now))
+    {
+        return Err(AppError::BadRequest(
+            "local node is not active in manifest".into(),
+        ));
+    }
+    Ok(manifest)
 }
 
 async fn node_challenge(
@@ -403,6 +425,7 @@ async fn node_challenge(
     Json(request): Json<NodeChallengeRequest>,
 ) -> AppResult<Json<NodeChallengeResponse>> {
     let now = now_unix_ms()?;
+    current_manifest(&state, now)?;
     let node_identity = state
         .node_identity
         .as_ref()
@@ -451,10 +474,7 @@ fn validate_node_sync_push(
             request.version
         )));
     }
-    let manifest = state
-        .node_manifest
-        .as_ref()
-        .ok_or_else(|| AppError::NotFound("node manifest is not configured".to_string()))?;
+    let manifest = current_manifest(state, now_unix_ms)?;
     if request.manifest_id != manifest.manifest_id {
         return Err(AppError::BadRequest(
             "node sync manifest_id does not match this node".to_string(),
@@ -465,12 +485,12 @@ fn validate_node_sync_push(
             "node sync manifest_epoch does not match this node".to_string(),
         ));
     }
-    if let Some(identity) = &state.node_identity {
-        if request.source_node_id == identity.node_id {
-            return Err(AppError::BadRequest(
-                "node sync source_node_id must not be this node".to_string(),
-            ));
-        }
+    if let Some(identity) = &state.node_identity
+        && request.source_node_id == identity.node_id
+    {
+        return Err(AppError::BadRequest(
+            "node sync source_node_id must not be this node".to_string(),
+        ));
     }
     if manifest
         .revoked_node_ids
@@ -484,7 +504,7 @@ fn validate_node_sync_push(
     let source_node = manifest
         .node(&request.source_node_id)
         .ok_or_else(|| AppError::BadRequest("node sync source_node_id is unknown".to_string()))?;
-    if source_node.valid_until_unix_ms < now_unix_ms {
+    if source_node.valid_until_unix_ms <= now_unix_ms {
         return Err(AppError::BadRequest(
             "node sync source node is expired".to_string(),
         ));
@@ -539,13 +559,59 @@ async fn apply_node_sync_push(
     request: &NodeSyncPushRequest,
     now_unix_ms: u128,
 ) -> AppResult<NodeSyncAppliedCounts> {
-    let mut transaction = state.pool.begin().await?;
+    let mut transaction = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut applied = NodeSyncAppliedCounts::default();
     let now = to_i64_ms(now_unix_ms, "now_unix_ms")?;
 
-    for tombstone in &request.mailbox_ack_tombstones {
-        if tombstone.expires_at_unix_ms < now_unix_ms {
+    // Peer pages advance receipts and tombstones independently. A receipt
+    // can arrive first and must already suppress delivery of the same body.
+    // A later ACK may have a shorter TTL on another node. Merge the two
+    // maxima independently so replay can never shorten an existing deadline.
+    let receipts = request
+        .delivery_receipts
+        .iter()
+        .map(|receipt| NodeSyncMailboxAckTombstone {
+            recipient_key_id: receipt.recipient_key_id.clone(),
+            envelope_id: receipt.envelope_id.clone(),
+            sender_key_id: Some(receipt.sender_key_id.clone()),
+            acked_at_unix_ms: receipt.delivered_at_unix_ms,
+            expires_at_unix_ms: receipt.expires_at_unix_ms,
+        });
+    for tombstone in request
+        .mailbox_ack_tombstones
+        .iter()
+        .cloned()
+        .chain(receipts)
+    {
+        if tombstone.expires_at_unix_ms <= now_unix_ms {
             continue;
+        }
+        let skew = state.limits.max_control_clock_skew_ms;
+        let ttl = u128::from(state.limits.default_envelope_ttl_seconds) * 1000;
+        if tombstone.acked_at_unix_ms > now_unix_ms.saturating_add(skew)
+            || tombstone.expires_at_unix_ms <= tombstone.acked_at_unix_ms
+            || tombstone.expires_at_unix_ms - tombstone.acked_at_unix_ms > ttl.saturating_add(skew)
+        {
+            return Err(AppError::BadRequest("invalid synced ACK lifetime".into()));
+        }
+        if let Some(sender) = &tombstone.sender_key_id {
+            let wrong_sender: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM mailbox_envelopes WHERE recipient_key_id=?1 AND envelope_id=?2 AND sender_key_id<>?3 AND expires_at_unix_ms>?4
+                 UNION ALL SELECT 1 FROM mailbox_ack_tombstones WHERE recipient_key_id=?1 AND envelope_id=?2 AND sender_key_id<>?3 AND expires_at_unix_ms>?4)",
+            ).bind(&tombstone.recipient_key_id).bind(&tombstone.envelope_id).bind(sender).bind(now).fetch_one(&mut *transaction).await?;
+            if wrong_sender {
+                return Err(AppError::Conflict(
+                    "synced ACK belongs to another sender".into(),
+                ));
+            }
+            check_destination(
+                &mut transaction,
+                sender,
+                &tombstone.envelope_id,
+                &tombstone.recipient_key_id,
+                now,
+            )
+            .await?;
         }
         let result = sqlx::query(
             r#"
@@ -558,10 +624,13 @@ async fn apply_node_sync_push(
             )
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(recipient_key_id, envelope_id) DO UPDATE SET
-                sender_key_id = COALESCE(excluded.sender_key_id, mailbox_ack_tombstones.sender_key_id),
-                acked_at_unix_ms = excluded.acked_at_unix_ms,
-                expires_at_unix_ms = excluded.expires_at_unix_ms
+                sender_key_id = CASE WHEN mailbox_ack_tombstones.expires_at_unix_ms <= ?
+                    THEN excluded.sender_key_id ELSE COALESCE(excluded.sender_key_id, mailbox_ack_tombstones.sender_key_id) END,
+                acked_at_unix_ms = MAX(excluded.acked_at_unix_ms, mailbox_ack_tombstones.acked_at_unix_ms),
+                expires_at_unix_ms = MAX(excluded.expires_at_unix_ms, mailbox_ack_tombstones.expires_at_unix_ms)
             WHERE excluded.acked_at_unix_ms >= mailbox_ack_tombstones.acked_at_unix_ms
+               OR excluded.expires_at_unix_ms > mailbox_ack_tombstones.expires_at_unix_ms
+               OR (mailbox_ack_tombstones.sender_key_id IS NULL AND excluded.sender_key_id IS NOT NULL)
             "#,
         )
         .bind(&tombstone.recipient_key_id)
@@ -569,6 +638,7 @@ async fn apply_node_sync_push(
         .bind(tombstone.sender_key_id.as_deref())
         .bind(to_i64_ms(tombstone.acked_at_unix_ms, "acked_at_unix_ms")?)
         .bind(to_i64_ms(tombstone.expires_at_unix_ms, "expires_at_unix_ms")?)
+        .bind(now)
         .execute(&mut *transaction)
         .await?;
         applied.mailbox_ack_tombstones = applied
@@ -590,119 +660,78 @@ async fn apply_node_sync_push(
     }
 
     for route in &request.device_routes {
-        if route.expires_at_unix_ms < now_unix_ms {
+        if route.expires_at_unix_ms <= now_unix_ms {
             continue;
         }
-        serde_json::from_str::<Contact>(&route.owner_contact_json)
-            .context("parse synced owner contact")
-            .map_err(AppError::Internal)?;
-        serde_json::from_str::<DeviceEndpointUpdate>(&route.endpoint_json)
-            .context("parse synced endpoint")
-            .map_err(AppError::Internal)?;
-        let result = sqlx::query(
-            r#"
-            INSERT INTO device_routes (
-                owner_key_id,
-                device_id,
-                owner_contact_json,
-                endpoint_json,
-                expires_at_unix_ms,
-                updated_at_unix_ms
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(owner_key_id, device_id) DO UPDATE SET
-                owner_contact_json = excluded.owner_contact_json,
-                endpoint_json = excluded.endpoint_json,
-                expires_at_unix_ms = excluded.expires_at_unix_ms,
-                updated_at_unix_ms = excluded.updated_at_unix_ms
-            WHERE excluded.updated_at_unix_ms >= device_routes.updated_at_unix_ms
-            "#,
-        )
-        .bind(&route.owner_key_id)
-        .bind(&route.device_id)
-        .bind(&route.owner_contact_json)
-        .bind(&route.endpoint_json)
-        .bind(to_i64_ms(route.expires_at_unix_ms, "expires_at_unix_ms")?)
-        .bind(to_i64_ms(route.updated_at_unix_ms, "updated_at_unix_ms")?)
-        .execute(&mut *transaction)
-        .await?;
-        applied.device_routes = applied.device_routes.saturating_add(result.rows_affected());
+        let registration = DeviceRegistrationRequest {
+            version: SERVER_PROTOCOL_VERSION,
+            owner_contact: serde_json::from_str(&route.owner_contact_json)
+                .map_err(|_| AppError::BadRequest("invalid synced owner contact".into()))?,
+            endpoint: serde_json::from_str(&route.endpoint_json)
+                .map_err(|_| AppError::BadRequest("invalid synced endpoint".into()))?,
+        };
+        registration
+            .validate(now_unix_ms, &state.limits)
+            .map_err(AppError::from_core)?;
+        if registration.owner_contact.key_id != route.owner_key_id
+            || registration.endpoint.device_id != route.device_id
+            || registration.endpoint.expires_at_unix_ms != route.expires_at_unix_ms
+            || route.updated_at_unix_ms
+                > now_unix_ms.saturating_add(state.limits.max_control_clock_skew_ms)
+        {
+            return Err(AppError::BadRequest(
+                "synced route does not match signed endpoint".into(),
+            ));
+        }
+        let outcome = store_route(&mut transaction, &registration, now).await?;
+        applied.device_routes += u64::from(matches!(outcome, RouteWrite::Stored));
     }
 
     for envelope in &request.mailbox_envelopes {
-        if envelope.expires_at_unix_ms < now_unix_ms {
+        if envelope.expires_at_unix_ms <= now_unix_ms {
             continue;
         }
-        let acked = sqlx::query(
-            r#"
-            SELECT 1
-            FROM mailbox_ack_tombstones
-            WHERE recipient_key_id = ? AND envelope_id = ? AND expires_at_unix_ms >= ?
-            "#,
+        let bytes = envelope_core::decode_bytes(&envelope.envelope_b64, "envelope_b64")
+            .map_err(|_| AppError::BadRequest("invalid synced envelope encoding".into()))?;
+        let hash = envelope_core::sha256_hex(&bytes);
+        if envelope
+            .envelope_sha256
+            .as_ref()
+            .is_some_and(|h| *h != hash)
+        {
+            return Err(AppError::BadRequest("synced envelope hash mismatch".into()));
+        }
+        if bytes.len() <= envelope_core::OPAQUE_OFFLINE_ENVELOPE_EPHEMERAL_PUBLIC_BYTES
+            || envelope.received_at_unix_ms
+                > now_unix_ms.saturating_add(state.limits.max_control_clock_skew_ms)
+            || envelope.expires_at_unix_ms <= envelope.received_at_unix_ms
+            || envelope.expires_at_unix_ms - envelope.received_at_unix_ms
+                > u128::from(state.limits.default_envelope_ttl_seconds) * 1000
+        {
+            return Err(AppError::BadRequest(
+                "invalid synced envelope size or lifetime".into(),
+            ));
+        }
+        let (inserted, _) = enqueue_mail(
+            &mut transaction,
+            &state.limits,
+            now,
+            MailEntry {
+                recipient: &envelope.recipient_key_id,
+                sender: &envelope.sender_key_id,
+                id: &envelope.envelope_id,
+                hash: &hash,
+                bytes: &bytes,
+                received_at: envelope.received_at_unix_ms,
+                expires_at: envelope.expires_at_unix_ms,
+            },
         )
-        .bind(&envelope.recipient_key_id)
-        .bind(&envelope.envelope_id)
-        .bind(now)
-        .fetch_optional(&mut *transaction)
         .await?;
-        if acked.is_some() {
-            continue;
-        }
-        let envelope_bytes = envelope_core::decode_bytes(&envelope.envelope_b64, "envelope_b64")
-            .context("decode synced mailbox envelope")
-            .map_err(AppError::Internal)?;
-        if envelope_bytes.len() > state.limits.max_envelope_bytes {
-            return Err(AppError::PayloadTooLarge(format!(
-                "synced envelope is too large: {} > {} bytes",
-                envelope_bytes.len(),
-                state.limits.max_envelope_bytes
-            )));
-        }
-        if let Some(expected_hash) = &envelope.envelope_sha256 {
-            let actual_hash = envelope_core::sha256_hex(&envelope_bytes);
-            if expected_hash != &actual_hash {
-                return Err(AppError::BadRequest(
-                    "synced envelope_sha256 does not match envelope bytes".to_string(),
-                ));
-            }
-        }
-        let result = sqlx::query(
-            r#"
-            INSERT INTO mailbox_envelopes (
-                recipient_key_id,
-                envelope_id,
-                sender_key_id,
-                envelope_sha256,
-                envelope_bytes,
-                received_at_unix_ms,
-                expires_at_unix_ms
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(recipient_key_id, envelope_id) DO NOTHING
-            "#,
-        )
-        .bind(&envelope.recipient_key_id)
-        .bind(&envelope.envelope_id)
-        .bind(&envelope.sender_key_id)
-        .bind(envelope.envelope_sha256.as_deref())
-        .bind(envelope_bytes)
-        .bind(to_i64_ms(
-            envelope.received_at_unix_ms,
-            "received_at_unix_ms",
-        )?)
-        .bind(to_i64_ms(
-            envelope.expires_at_unix_ms,
-            "expires_at_unix_ms",
-        )?)
-        .execute(&mut *transaction)
-        .await?;
-        applied.mailbox_envelopes = applied
-            .mailbox_envelopes
-            .saturating_add(result.rows_affected());
+        applied.mailbox_envelopes += u64::from(inserted);
     }
 
     for receipt in &request.delivery_receipts {
-        if receipt.expires_at_unix_ms < now_unix_ms {
+        if receipt.expires_at_unix_ms <= now_unix_ms {
             continue;
         }
         let result = sqlx::query(
@@ -717,9 +746,10 @@ async fn apply_node_sync_push(
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(sender_key_id, envelope_id) DO UPDATE SET
                 recipient_key_id = excluded.recipient_key_id,
-                delivered_at_unix_ms = excluded.delivered_at_unix_ms,
-                expires_at_unix_ms = excluded.expires_at_unix_ms
+                delivered_at_unix_ms = MAX(excluded.delivered_at_unix_ms, delivery_receipts.delivered_at_unix_ms),
+                expires_at_unix_ms = MAX(excluded.expires_at_unix_ms, delivery_receipts.expires_at_unix_ms)
             WHERE excluded.delivered_at_unix_ms >= delivery_receipts.delivered_at_unix_ms
+               OR excluded.expires_at_unix_ms > delivery_receipts.expires_at_unix_ms
             "#,
         )
         .bind(&receipt.sender_key_id)
@@ -750,6 +780,55 @@ async fn register_device(
         .validate(now, &state.limits)
         .map_err(AppError::from_core)?;
 
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if matches!(
+        store_route(&mut tx, &request, to_i64_ms(now, "now_unix_ms")?).await?,
+        RouteWrite::Stale
+    ) {
+        return Err(AppError::Conflict(
+            "a newer signed endpoint is active".into(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(Json(request.accepted_response()))
+}
+
+enum RouteWrite {
+    Stored,
+    Duplicate,
+    Stale,
+}
+
+/// The signed generation and creation time determine freshness. Receipt times
+/// from clients or other nodes must not allow replaying a superseded ticket.
+async fn store_route(
+    tx: &mut sqlx::SqliteConnection,
+    request: &DeviceRegistrationRequest,
+    now: i64,
+) -> AppResult<RouteWrite> {
+    let prior: Option<String> = sqlx::query_scalar(
+        "SELECT endpoint_json FROM device_routes WHERE owner_key_id=? AND device_id=? AND expires_at_unix_ms>?"
+    ).bind(&request.owner_contact.key_id).bind(&request.endpoint.device_id).bind(now).fetch_optional(&mut *tx).await?;
+    if let Some(prior) = prior {
+        let prior: DeviceEndpointUpdate = serde_json::from_str(&prior)
+            .context("parse stored endpoint")
+            .map_err(AppError::Internal)?;
+        let incoming = &request.endpoint;
+        if incoming.signature == prior.signature {
+            return Ok(RouteWrite::Duplicate);
+        }
+        if (
+            incoming.device_list_version,
+            incoming.created_at_unix_ms,
+            &incoming.signature,
+        ) < (
+            prior.device_list_version,
+            prior.created_at_unix_ms,
+            &prior.signature,
+        ) {
+            return Ok(RouteWrite::Stale);
+        }
+    }
     let owner_contact_json = serde_json::to_string(&request.owner_contact)
         .context("serialize owner contact")
         .map_err(AppError::Internal)?;
@@ -782,11 +861,10 @@ async fn register_device(
         request.endpoint.expires_at_unix_ms,
         "expires_at_unix_ms",
     )?)
-    .bind(to_i64_ms(now, "updated_at_unix_ms")?)
-    .execute(&state.pool)
+    .bind(now)
+    .execute(tx)
     .await?;
-
-    Ok(Json(request.accepted_response()))
+    Ok(RouteWrite::Stored)
 }
 
 async fn lookup_route(
@@ -798,7 +876,7 @@ async fn lookup_route(
         r#"
         SELECT endpoint_json
         FROM device_routes
-        WHERE owner_key_id = ? AND device_id = ? AND expires_at_unix_ms >= ?
+        WHERE owner_key_id = ? AND device_id = ? AND expires_at_unix_ms > ?
         "#,
     )
     .bind(&owner_key_id)
@@ -831,125 +909,167 @@ async fn submit_envelope(
 ) -> AppResult<Json<EnvelopeSubmitResponse>> {
     let now = now_unix_ms()?;
     let client_ip = rate_limit_client_ip(remote_addr, &headers);
-    check_submit_rate_limits(&state, &client_ip, &request.sender_key_id, now)?;
+    check_submit_rate_limit(&state, SubmitSource::Ip(&client_ip), now)?;
     let sender_contact = load_contact(&state.pool, &request.sender_key_id).await?;
     let envelope_bytes = request
         .verify(&sender_contact, now, &state.limits)
         .map_err(AppError::from_core)?;
+    check_submit_rate_limit(&state, SubmitSource::Sender(&request.sender_key_id), now)?;
     let stored_until = request
         .stored_until_unix_ms(now, &state.limits)
         .map_err(AppError::from_core)?;
 
-    let acked = sqlx::query(
-        r#"
-        SELECT 1
-        FROM mailbox_ack_tombstones
-        WHERE recipient_key_id = ? AND envelope_id = ? AND expires_at_unix_ms >= ?
-        "#,
+    // Acquire the SQLite write lock before reading tombstones or usage.
+    // ACK, peer sync and competing submissions must observe one serial order.
+    let mut transaction = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (_, deadline) = enqueue_mail(
+        &mut transaction,
+        &state.limits,
+        to_i64_ms(now, "now_unix_ms")?,
+        MailEntry {
+            recipient: &request.recipient_key_id,
+            sender: &request.sender_key_id,
+            id: &request.envelope_id,
+            hash: &request.envelope_sha256,
+            bytes: &envelope_bytes,
+            received_at: now,
+            expires_at: stored_until,
+        },
     )
-    .bind(&request.recipient_key_id)
-    .bind(&request.envelope_id)
-    .bind(to_i64_ms(now, "now_unix_ms")?)
-    .fetch_optional(&state.pool)
     .await?;
-    if acked.is_some() {
-        return Ok(Json(request.stored_response(stored_until)));
-    }
+    transaction.commit().await?;
+    Ok(Json(request.stored_response(deadline)))
+}
 
-    let duplicate = sqlx::query(
-        r#"
-        SELECT sender_key_id, envelope_sha256
-        FROM mailbox_envelopes
-        WHERE recipient_key_id = ? AND envelope_id = ?
-        "#,
-    )
-    .bind(&request.recipient_key_id)
-    .bind(&request.envelope_id)
-    .fetch_optional(&state.pool)
-    .await?;
-    if let Some(row) = duplicate {
-        let existing_sender: String = row.get("sender_key_id");
-        let existing_hash: Option<String> = row.get("envelope_sha256");
-        let same_submitter = existing_sender == request.sender_key_id;
-        let same_hash = existing_hash
-            .as_deref()
-            .map(|hash| hash == request.envelope_sha256)
-            .unwrap_or(true);
-        if same_submitter && same_hash {
-            return Ok(Json(request.stored_response(stored_until)));
-        }
+struct MailEntry<'a> {
+    recipient: &'a str,
+    sender: &'a str,
+    id: &'a str,
+    hash: &'a str,
+    bytes: &'a [u8],
+    received_at: u128,
+    expires_at: u128,
+}
+
+async fn check_destination(
+    tx: &mut sqlx::SqliteConnection,
+    sender: &str,
+    id: &str,
+    recipient: &str,
+    now: i64,
+) -> AppResult<()> {
+    // The status API identifies delivery by (sender, envelope_id), while
+    // recipient-side operations identify it by (recipient, envelope_id).
+    // A sender-bound tombstone may arrive one sync page before the receipt.
+    let other_recipient: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mailbox_envelopes WHERE sender_key_id=?1 AND envelope_id=?2 AND recipient_key_id<>?3 AND expires_at_unix_ms>?4
+          UNION ALL SELECT 1 FROM delivery_receipts WHERE sender_key_id=?1 AND envelope_id=?2 AND recipient_key_id<>?3 AND expires_at_unix_ms>?4
+          UNION ALL SELECT 1 FROM mailbox_ack_tombstones WHERE sender_key_id=?1 AND envelope_id=?2 AND recipient_key_id<>?3 AND expires_at_unix_ms>?4)",
+    ).bind(sender).bind(id).bind(recipient).bind(now).fetch_one(&mut *tx).await?;
+    if other_recipient {
         return Err(AppError::Conflict(
-            "envelope_id already exists for this recipient with different submit metadata"
-                .to_string(),
+            "envelope ID already has a different recipient".into(),
         ));
     }
+    Ok(())
+}
 
-    let stats = sqlx::query(
-        r#"
-        SELECT COUNT(*) AS envelope_count, COALESCE(SUM(LENGTH(envelope_bytes)), 0) AS mailbox_bytes
-        FROM mailbox_envelopes
-        WHERE recipient_key_id = ? AND expires_at_unix_ms >= ?
-        "#,
+/// Shared by authenticated submissions and node sync. The returned deadline
+/// always comes from the winning record, including retries with a different TTL.
+async fn enqueue_mail(
+    tx: &mut sqlx::SqliteConnection,
+    limits: &AntiAbuseLimits,
+    now: i64,
+    mail: MailEntry<'_>,
+) -> AppResult<(bool, u128)> {
+    if mail.bytes.len() > limits.max_envelope_bytes {
+        return Err(AppError::PayloadTooLarge(
+            "mailbox envelope exceeds size limit".into(),
+        ));
+    }
+    check_destination(tx, mail.sender, mail.id, mail.recipient, now).await?;
+    if let Some(row) = sqlx::query(
+        "SELECT sender_key_id, expires_at_unix_ms FROM mailbox_ack_tombstones
+         WHERE recipient_key_id = ? AND envelope_id = ? AND expires_at_unix_ms > ?",
     )
-    .bind(&request.recipient_key_id)
-    .bind(to_i64_ms(now, "now_unix_ms")?)
-    .fetch_one(&state.pool)
+    .bind(mail.recipient)
+    .bind(mail.id)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if row
+            .get::<Option<String>, _>("sender_key_id")
+            .is_some_and(|s| s != mail.sender)
+        {
+            return Err(AppError::Conflict(
+                "acknowledged envelope belongs to another sender".into(),
+            ));
+        }
+        return Ok((false, from_i64_ms(row.get("expires_at_unix_ms"))));
+    }
+    if let Some(row) = sqlx::query(
+        "SELECT sender_key_id, envelope_sha256, expires_at_unix_ms,
+                CASE WHEN envelope_sha256 IS NULL THEN envelope_bytes END AS legacy_bytes
+         FROM mailbox_envelopes WHERE recipient_key_id = ? AND envelope_id = ? AND expires_at_unix_ms > ?"
+    ).bind(mail.recipient).bind(mail.id).bind(now).fetch_optional(&mut *tx).await? {
+        let hash = row.get::<Option<String>,_>("envelope_sha256")
+            .unwrap_or_else(|| envelope_core::sha256_hex(&row.get::<Vec<u8>,_>("legacy_bytes")));
+        if row.get::<String,_>("sender_key_id") != mail.sender || hash != mail.hash {
+            return Err(AppError::Conflict("envelope ID already has a different sender or content".into()));
+        }
+        return Ok((false, from_i64_ms(row.get("expires_at_unix_ms"))));
+    }
+
+    let (count, bytes): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(envelope_bytes)), 0) FROM mailbox_envelopes
+         WHERE recipient_key_id = ? AND expires_at_unix_ms > ?",
+    )
+    .bind(mail.recipient)
+    .bind(now)
+    .fetch_one(&mut *tx)
     .await?;
-    let envelope_count: i64 = stats.get("envelope_count");
-    let mailbox_bytes: i64 = stats.get("mailbox_bytes");
     validate_mailbox_capacity(
-        usize::try_from(envelope_count).unwrap_or(usize::MAX),
-        usize::try_from(mailbox_bytes).unwrap_or(usize::MAX),
-        envelope_bytes.len(),
-        &state.limits,
+        usize::try_from(count).unwrap_or(usize::MAX),
+        usize::try_from(bytes).unwrap_or(usize::MAX),
+        mail.bytes.len(),
+        limits,
     )
     .map_err(AppError::from_core)?;
-
-    let global_mailbox_bytes: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COALESCE(SUM(LENGTH(envelope_bytes)), 0)
-        FROM mailbox_envelopes
-        WHERE expires_at_unix_ms >= ?
-        "#,
-    )
-    .bind(to_i64_ms(now, "now_unix_ms")?)
-    .fetch_one(&state.pool)
-    .await?;
-    let global_mailbox_bytes = usize::try_from(global_mailbox_bytes).unwrap_or(usize::MAX);
-    if global_mailbox_bytes.saturating_add(envelope_bytes.len())
-        > state.limits.max_global_mailbox_bytes
+    let global: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(LENGTH(envelope_bytes)), 0) FROM mailbox_envelopes WHERE expires_at_unix_ms > ?"
+    ).bind(now).fetch_one(&mut *tx).await?;
+    if usize::try_from(global)
+        .unwrap_or(usize::MAX)
+        .saturating_add(mail.bytes.len())
+        > limits.max_global_mailbox_bytes
     {
         return Err(AppError::TooManyRequests(format!(
             "global mailbox bytes would exceed {}",
-            state.limits.max_global_mailbox_bytes
+            limits.max_global_mailbox_bytes
         )));
     }
 
+    // Expired rows can remain for a cleanup interval. They no longer reserve
+    // the primary key and must never be reported as a successful fresh write.
     sqlx::query(
-        r#"
-        INSERT INTO mailbox_envelopes (
-            recipient_key_id,
-            envelope_id,
-            sender_key_id,
-            envelope_sha256,
-            envelope_bytes,
-            received_at_unix_ms,
-            expires_at_unix_ms
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        "#,
+        "DELETE FROM mailbox_envelopes WHERE recipient_key_id = ? AND envelope_id = ? AND expires_at_unix_ms <= ?"
+    ).bind(mail.recipient).bind(mail.id).bind(now).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO mailbox_envelopes (recipient_key_id, envelope_id, sender_key_id,
+            envelope_sha256, envelope_bytes, received_at_unix_ms, expires_at_unix_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&request.recipient_key_id)
-    .bind(&request.envelope_id)
-    .bind(&request.sender_key_id)
-    .bind(&request.envelope_sha256)
-    .bind(envelope_bytes)
-    .bind(to_i64_ms(now, "received_at_unix_ms")?)
-    .bind(to_i64_ms(stored_until, "expires_at_unix_ms")?)
-    .execute(&state.pool)
+    .bind(mail.recipient)
+    .bind(mail.id)
+    .bind(mail.sender)
+    .bind(mail.hash)
+    .bind(mail.bytes)
+    .bind(to_i64_ms(mail.received_at, "received_at_unix_ms")?)
+    .bind(to_i64_ms(mail.expires_at, "expires_at_unix_ms")?)
+    .execute(tx)
     .await?;
-
-    Ok(Json(request.stored_response(stored_until)))
+    Ok((true, mail.expires_at))
 }
 
 async fn pull_mailbox(
@@ -970,16 +1090,26 @@ async fn pull_mailbox(
     let limit = bounded_pull_limit(&request);
     let rows = sqlx::query(
         r#"
+        WITH page AS (
+            SELECT rowid AS id, received_at_unix_ms, envelope_id, length(envelope_bytes) AS size
+            FROM mailbox_envelopes
+            WHERE recipient_key_id = ? AND expires_at_unix_ms > ?
+            ORDER BY received_at_unix_ms, envelope_id
+            LIMIT ?
+        ), ranked AS (
+            SELECT id, size, SUM(size) OVER (ORDER BY received_at_unix_ms, envelope_id) AS total
+            FROM page
+        )
         SELECT envelope_id, sender_key_id, recipient_key_id, envelope_bytes, received_at_unix_ms, expires_at_unix_ms
         FROM mailbox_envelopes
-        WHERE recipient_key_id = ? AND expires_at_unix_ms >= ?
-        ORDER BY received_at_unix_ms ASC
-        LIMIT ?
+        WHERE rowid IN (SELECT id FROM ranked WHERE total <= ? OR total = size)
+        ORDER BY received_at_unix_ms, envelope_id
         "#,
     )
     .bind(&recipient_key_id)
     .bind(to_i64_ms(now, "now_unix_ms")?)
     .bind(i64::from(limit))
+    .bind(i64::try_from(state.limits.max_envelope_bytes).unwrap_or(i64::MAX))
     .fetch_all(&state.pool)
     .await?;
 
@@ -1021,7 +1151,7 @@ async fn ack_mailbox(
         .verify(&recipient_contact, now, &state.limits)
         .map_err(AppError::from_core)?;
 
-    let mut transaction = state.pool.begin().await?;
+    let mut transaction = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut deleted_count = 0;
     let receipt_expires_at = now
         .saturating_add(u128::from(state.limits.default_envelope_ttl_seconds).saturating_mul(1000));
@@ -1031,11 +1161,12 @@ async fn ack_mailbox(
             r#"
             SELECT sender_key_id, recipient_key_id
             FROM mailbox_envelopes
-            WHERE recipient_key_id = ? AND envelope_id = ?
+            WHERE recipient_key_id = ? AND envelope_id = ? AND expires_at_unix_ms > ?
             "#,
         )
         .bind(&recipient_key_id)
         .bind(envelope_id)
+        .bind(to_i64_ms(now, "now_unix_ms")?)
         .fetch_optional(&mut *transaction)
         .await?;
         let sender_key_id = row
@@ -1054,8 +1185,8 @@ async fn ack_mailbox(
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(sender_key_id, envelope_id) DO UPDATE SET
                     recipient_key_id = excluded.recipient_key_id,
-                    delivered_at_unix_ms = excluded.delivered_at_unix_ms,
-                    expires_at_unix_ms = excluded.expires_at_unix_ms
+                    delivered_at_unix_ms = MAX(excluded.delivered_at_unix_ms, delivery_receipts.delivered_at_unix_ms),
+                    expires_at_unix_ms = MAX(excluded.expires_at_unix_ms, delivery_receipts.expires_at_unix_ms)
                 "#,
             )
             .bind(row.get::<String, _>("sender_key_id"))
@@ -1077,16 +1208,20 @@ async fn ack_mailbox(
             )
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(recipient_key_id, envelope_id) DO UPDATE SET
-                sender_key_id = COALESCE(excluded.sender_key_id, mailbox_ack_tombstones.sender_key_id),
-                acked_at_unix_ms = excluded.acked_at_unix_ms,
-                expires_at_unix_ms = excluded.expires_at_unix_ms
+                sender_key_id = CASE WHEN mailbox_ack_tombstones.expires_at_unix_ms <= ?
+                    THEN excluded.sender_key_id ELSE COALESCE(excluded.sender_key_id, mailbox_ack_tombstones.sender_key_id) END,
+                acked_at_unix_ms = MAX(excluded.acked_at_unix_ms, mailbox_ack_tombstones.acked_at_unix_ms),
+                expires_at_unix_ms = MAX(excluded.expires_at_unix_ms, mailbox_ack_tombstones.expires_at_unix_ms)
             "#,
         )
         .bind(&recipient_key_id)
         .bind(envelope_id)
         .bind(sender_key_id.as_deref())
-        .bind(to_i64_ms(request.acked_at_unix_ms, "acked_at_unix_ms")?)
+        // Sync cursors advance in local commit order. A client's skewed
+        // timestamp must not place a fresh ACK behind an existing cursor.
+        .bind(to_i64_ms(now, "acked_at_unix_ms")?)
         .bind(to_i64_ms(tombstone_expires_at, "expires_at_unix_ms")?)
+        .bind(to_i64_ms(now, "now_unix_ms")?)
         .execute(&mut *transaction)
         .await?;
         let result = sqlx::query(
@@ -1126,19 +1261,22 @@ async fn delivery_status(
         .verify(&sender_contact, now, &state.limits)
         .map_err(AppError::from_core)?;
 
+    // Read queue and receipts together. A concurrent ACK must not turn
+    // "queued" into "unknown" between the two reads.
+    let mut tx = state.pool.begin().await?;
     let mut items = Vec::with_capacity(request.envelope_ids.len());
     for envelope_id in &request.envelope_ids {
         let receipt = sqlx::query(
             r#"
             SELECT recipient_key_id, delivered_at_unix_ms
             FROM delivery_receipts
-            WHERE sender_key_id = ? AND envelope_id = ? AND expires_at_unix_ms >= ?
+            WHERE sender_key_id = ? AND envelope_id = ? AND expires_at_unix_ms > ?
             "#,
         )
         .bind(&sender_key_id)
         .bind(envelope_id)
         .bind(to_i64_ms(now, "now_unix_ms")?)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = receipt {
             items.push(DeliveryStatusItem {
@@ -1154,13 +1292,13 @@ async fn delivery_status(
             r#"
             SELECT recipient_key_id
             FROM mailbox_envelopes
-            WHERE sender_key_id = ? AND envelope_id = ? AND expires_at_unix_ms >= ?
+            WHERE sender_key_id = ? AND envelope_id = ? AND expires_at_unix_ms > ?
             "#,
         )
         .bind(&sender_key_id)
         .bind(envelope_id)
         .bind(to_i64_ms(now, "now_unix_ms")?)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = queued {
             items.push(DeliveryStatusItem {
@@ -1179,6 +1317,7 @@ async fn delivery_status(
         }
     }
 
+    tx.commit().await?;
     Ok(Json(DeliveryStatusResponse {
         version: SERVER_PROTOCOL_VERSION,
         sender_key_id,
@@ -1198,6 +1337,18 @@ async fn publish_intro_session(
     let owner_bundle_json = serde_json::to_string(&request.owner_bundle)
         .context("serialize owner intro bundle")
         .map_err(AppError::Internal)?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let active: Option<String> = sqlx::query_scalar(
+        "SELECT owner_bundle_json FROM intro_sessions WHERE session_id = ? AND expires_at_unix_ms > ?"
+    ).bind(&session_id).bind(to_i64_ms(now, "now_unix_ms")?).fetch_optional(&mut *tx).await?;
+    if let Some(existing) = active {
+        if existing != owner_bundle_json {
+            return Err(AppError::Conflict("intro session already exists".into()));
+        }
+        // A replay after the respondent has replied must keep that reply intact.
+        tx.commit().await?;
+        return Ok(Json(request.accepted_response(session_id)));
+    }
     sqlx::query(
         r#"
         INSERT INTO intro_sessions (
@@ -1227,9 +1378,9 @@ async fn publish_intro_session(
         "expires_at_unix_ms",
     )?)
     .bind(to_i64_ms(now, "updated_at_unix_ms")?)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
-
+    tx.commit().await?;
     Ok(Json(request.accepted_response(session_id)))
 }
 
@@ -1242,19 +1393,20 @@ async fn respond_intro_session(
     let responder = request
         .validate(&session_id, now, &state.limits)
         .map_err(AppError::from_core)?;
-    let owner_key_id: Option<String> = sqlx::query_scalar(
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let session: Option<(String, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT owner_key_id
+        SELECT owner_key_id, responder_bundle_json
         FROM intro_sessions
-        WHERE session_id = ? AND expires_at_unix_ms >= ?
+        WHERE session_id = ? AND expires_at_unix_ms > ?
         "#,
     )
     .bind(&session_id)
     .bind(to_i64_ms(now, "now_unix_ms")?)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    let owner_key_id =
-        owner_key_id.ok_or_else(|| AppError::NotFound("intro session not found".to_string()))?;
+    let (owner_key_id, prior) =
+        session.ok_or_else(|| AppError::NotFound("intro session not found".to_string()))?;
     if owner_key_id == responder.key_id {
         return Err(AppError::BadRequest(
             "responder must be different from intro session owner".to_string(),
@@ -1263,13 +1415,20 @@ async fn respond_intro_session(
     let responder_bundle_json = serde_json::to_string(&request.responder_bundle)
         .context("serialize responder intro bundle")
         .map_err(AppError::Internal)?;
+    if let Some(existing) = prior {
+        if responder_bundle_json != existing {
+            return Err(AppError::Conflict("intro session already answered".into()));
+        }
+        tx.commit().await?;
+        return Ok(Json(request.accepted_response(session_id)));
+    }
     sqlx::query(
         r#"
         UPDATE intro_sessions
         SET responder_key_id = ?,
             responder_bundle_json = ?,
             updated_at_unix_ms = ?
-        WHERE session_id = ? AND expires_at_unix_ms >= ?
+        WHERE session_id = ? AND expires_at_unix_ms > ?
         "#,
     )
     .bind(&responder.key_id)
@@ -1277,9 +1436,9 @@ async fn respond_intro_session(
     .bind(to_i64_ms(now, "updated_at_unix_ms")?)
     .bind(&session_id)
     .bind(to_i64_ms(now, "now_unix_ms")?)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
-
+    tx.commit().await?;
     Ok(Json(request.accepted_response(session_id)))
 }
 
@@ -1292,7 +1451,7 @@ async fn poll_intro_session(
         r#"
         SELECT owner_key_id, responder_bundle_json, updated_at_unix_ms
         FROM intro_sessions
-        WHERE session_id = ? AND expires_at_unix_ms >= ?
+        WHERE session_id = ? AND expires_at_unix_ms > ?
         "#,
     )
     .bind(&session_id)
@@ -1302,10 +1461,11 @@ async fn poll_intro_session(
     let row = row.ok_or_else(|| AppError::NotFound("intro session not found".to_string()))?;
     let responder_bundle = row
         .get::<Option<String>, _>("responder_bundle_json")
-        .map(|bundle_json| serde_json::from_str(&bundle_json))
+        .map(|bundle_json| serde_json::from_str::<envelope_core::EnvelopeIntroBundle>(&bundle_json))
         .transpose()
         .context("parse responder intro bundle")
-        .map_err(AppError::Internal)?;
+        .map_err(AppError::Internal)?
+        .filter(|bundle| bundle.expires_at_unix_ms > now);
 
     Ok(Json(IntroSessionPollResponse {
         version: SERVER_PROTOCOL_VERSION,
@@ -1320,6 +1480,7 @@ fn node_sync_config_from_args(
     disabled: bool,
     interval_seconds: u64,
     max_records_per_table: u32,
+    max_http_body_bytes: usize,
 ) -> Result<Option<NodeSyncConfig>> {
     if disabled {
         return Ok(None);
@@ -1333,6 +1494,7 @@ fn node_sync_config_from_args(
     Ok(Some(NodeSyncConfig {
         interval: Duration::from_secs(interval_seconds),
         max_records_per_table,
+        max_http_body_bytes,
     }))
 }
 
@@ -1370,6 +1532,7 @@ fn start_expired_cleanup_worker(state: AppState) {
 
 async fn run_node_sync_worker(state: AppState, config: NodeSyncConfig) -> Result<()> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(NODE_SYNC_HTTP_TIMEOUT_SECONDS))
         .build()
         .context("build node sync HTTP client")?;
@@ -1394,10 +1557,7 @@ async fn push_node_sync_once(
     config: &NodeSyncConfig,
 ) -> AppResult<()> {
     let now = now_unix_ms()?;
-    let manifest = state
-        .node_manifest
-        .as_ref()
-        .ok_or_else(|| AppError::NotFound("node manifest is not configured".to_string()))?;
+    let manifest = current_manifest(state, now)?;
     let identity = state
         .node_identity
         .as_ref()
@@ -1406,16 +1566,31 @@ async fn push_node_sync_once(
     if peers.is_empty() {
         return Ok(());
     }
-    for peer in peers {
+    'peers: for peer in peers {
         let cursor = load_node_sync_cursor(state, &peer.node_id).await?;
-        let snapshot =
-            load_node_sync_snapshot(state, now, config.max_records_per_table, &cursor).await?;
-        if snapshot.is_empty() {
-            continue;
-        }
-        let next_cursor = snapshot.next_cursor.clone();
-        let request = build_node_sync_push_request(manifest, identity, now, snapshot)?;
-        if let Err(error) = push_node_sync_to_peer(client, &peer, &request).await {
+        // Routes and ciphertext share one serialized HTTP limit. On a large
+        // page reduce the batch and keep the cursor at the last included row.
+        let mut limit = config.max_records_per_table;
+        let (bytes, next_cursor) = loop {
+            let snapshot = load_node_sync_snapshot(state, now, limit, &cursor).await?;
+            if snapshot.is_empty() {
+                continue 'peers;
+            }
+            let next = snapshot.next_cursor.clone();
+            let request = build_node_sync_push_request(manifest, identity, now, snapshot)?;
+            let bytes = serde_json::to_vec(&request)
+                .context("serialize node sync")
+                .map_err(AppError::Internal)?;
+            if bytes.len() <= config.max_http_body_bytes {
+                break (bytes, next);
+            }
+            if limit == 1 {
+                tracing::warn!("node sync record exceeds HTTP limit for {}", peer.node_id);
+                continue 'peers;
+            }
+            limit /= 2;
+        };
+        if let Err(error) = push_node_sync_to_peer(client, &peer, bytes).await {
             tracing::warn!(
                 "node sync push to {} ({}) failed: {error:#}",
                 peer.node_id,
@@ -1462,12 +1637,13 @@ fn build_node_sync_push_request(
 async fn push_node_sync_to_peer(
     client: &reqwest::Client,
     peer: &NodeDescriptor,
-    request: &NodeSyncPushRequest,
+    request: Vec<u8>,
 ) -> Result<()> {
     let endpoint = format!("{}/{}", peer.base_url.trim_end_matches('/'), NODE_SYNC_PATH);
     let response = client
         .post(&endpoint)
-        .json(request)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(request)
         .send()
         .await
         .with_context(|| format!("POST {endpoint}"))?;
@@ -1480,6 +1656,9 @@ async fn push_node_sync_to_peer(
         .json()
         .await
         .with_context(|| format!("parse node sync response from {endpoint}"))?;
+    if response.version != SERVER_PROTOCOL_VERSION || response.status != STATUS_OK {
+        bail!("peer {} did not acknowledge node sync", peer.node_id);
+    }
     tracing::debug!(
         "node sync pushed to {}: route={}, mailbox={}, receipt={}, tombstone={}, deleted={}",
         peer.node_id,
@@ -1505,7 +1684,7 @@ async fn load_node_sync_snapshot(
         r#"
         SELECT owner_key_id, device_id, owner_contact_json, endpoint_json, expires_at_unix_ms, updated_at_unix_ms
         FROM device_routes
-        WHERE expires_at_unix_ms >= ?
+        WHERE expires_at_unix_ms > ?
           AND (
             updated_at_unix_ms > ?
             OR (
@@ -1558,9 +1737,10 @@ async fn load_node_sync_snapshot(
 
     let mailbox_envelopes = sqlx::query(
         r#"
-        SELECT recipient_key_id, envelope_id, sender_key_id, envelope_sha256, envelope_bytes, received_at_unix_ms, expires_at_unix_ms
+        WITH page AS (
+        SELECT rowid AS id, received_at_unix_ms, recipient_key_id, envelope_id, length(envelope_bytes) AS size
         FROM mailbox_envelopes
-        WHERE expires_at_unix_ms >= ?
+        WHERE expires_at_unix_ms > ?
           AND (
             received_at_unix_ms > ?
             OR (
@@ -1571,8 +1751,16 @@ async fn load_node_sync_snapshot(
               )
             )
           )
-        ORDER BY received_at_unix_ms ASC, recipient_key_id ASC, envelope_id ASC
+        ORDER BY received_at_unix_ms, recipient_key_id, envelope_id
         LIMIT ?
+        ), ranked AS (
+            SELECT id, size, SUM(size) OVER (ORDER BY received_at_unix_ms, recipient_key_id, envelope_id) AS total
+            FROM page
+        )
+        SELECT recipient_key_id, envelope_id, sender_key_id, envelope_sha256, envelope_bytes, received_at_unix_ms, expires_at_unix_ms
+        FROM mailbox_envelopes
+        WHERE rowid IN (SELECT id FROM ranked WHERE total <= ? OR total = size)
+        ORDER BY received_at_unix_ms, recipient_key_id, envelope_id
         "#,
     )
     .bind(now)
@@ -1588,6 +1776,7 @@ async fn load_node_sync_snapshot(
     .bind(&cursor.mailbox_envelopes_after_recipient_key_id)
     .bind(&cursor.mailbox_envelopes_after_envelope_id)
     .bind(limit)
+    .bind(i64::try_from(state.limits.max_envelope_bytes).unwrap_or(i64::MAX))
     .fetch_all(&state.pool)
     .await?
     .into_iter()
@@ -1617,7 +1806,7 @@ async fn load_node_sync_snapshot(
         r#"
         SELECT sender_key_id, envelope_id, recipient_key_id, delivered_at_unix_ms, expires_at_unix_ms
         FROM delivery_receipts
-        WHERE expires_at_unix_ms >= ?
+        WHERE expires_at_unix_ms > ?
           AND (
             delivered_at_unix_ms > ?
             OR (
@@ -1671,7 +1860,7 @@ async fn load_node_sync_snapshot(
         r#"
         SELECT recipient_key_id, envelope_id, sender_key_id, acked_at_unix_ms, expires_at_unix_ms
         FROM mailbox_ack_tombstones
-        WHERE expires_at_unix_ms >= ?
+        WHERE expires_at_unix_ms > ?
           AND (
             acked_at_unix_ms > ?
             OR (
@@ -1891,7 +2080,7 @@ fn node_sync_peers(
         .iter()
         .filter(|node| node.node_id != self_node_id)
         .filter(|node| !revoked.contains(node.node_id.as_str()))
-        .filter(|node| node.valid_until_unix_ms >= now_unix_ms)
+        .filter(|node| node.valid_until_unix_ms > now_unix_ms)
         .filter(|node| node_supports_sync(node))
         .cloned()
         .collect()
@@ -1973,6 +2162,11 @@ async fn load_configured_node_identity(
             let descriptor = manifest
                 .node(&node_id)
                 .ok_or_else(|| anyhow::anyhow!("node_id {node_id} is not present in manifest"))?;
+            if manifest.revoked_node_ids.contains(&node_id)
+                || descriptor.valid_until_unix_ms <= system_now_unix_ms()?
+            {
+                bail!("local node {node_id} is revoked or expired");
+            }
             if descriptor.public_key != signing_public {
                 bail!(
                     "node signing secret public key does not match manifest public_key for {node_id}"
@@ -1988,11 +2182,6 @@ async fn load_configured_node_identity(
 }
 
 async fn open_database(path: &FsPath) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("create {}", parent.display()))?;
-    }
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
@@ -2006,6 +2195,14 @@ async fn open_database(path: &FsPath) -> Result<SqlitePool> {
 }
 
 async fn migrate(pool: &SqlitePool) -> Result<()> {
+    let has_ha_tables: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'ha_*')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if has_ha_tables {
+        bail!("refusing to open a v2 database in the v1 server");
+    }
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS device_routes (
@@ -2058,6 +2255,8 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     .await
     .context("create mailbox_envelopes table")?;
     add_column_if_missing(pool, "mailbox_envelopes", "envelope_sha256", "TEXT").await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_mailbox_status ON mailbox_envelopes(sender_key_id,envelope_id)")
+        .execute(pool).await.context("create sender status index")?;
     sqlx::query(
         r#"
         CREATE INDEX IF NOT EXISTS idx_mailbox_expiry
@@ -2133,6 +2332,10 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await
     .context("create mailbox ack tombstones expiry index")?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_mailbox_ack_sender ON mailbox_ack_tombstones(sender_key_id, envelope_id) WHERE sender_key_id IS NOT NULL")
+        .execute(pool)
+        .await
+        .context("create mailbox ack sender index")?;
     sqlx::query(
         r#"
         CREATE INDEX IF NOT EXISTS idx_mailbox_ack_tombstones_sync
@@ -2275,23 +2478,23 @@ async fn add_column_if_missing(
 
 async fn cleanup_expired(pool: &SqlitePool, now_unix_ms: u128) -> AppResult<()> {
     let now = to_i64_ms(now_unix_ms, "now_unix_ms")?;
-    sqlx::query("DELETE FROM device_routes WHERE expires_at_unix_ms < ?")
+    sqlx::query("DELETE FROM device_routes WHERE expires_at_unix_ms <= ?")
         .bind(now)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM mailbox_envelopes WHERE expires_at_unix_ms < ?")
+    sqlx::query("DELETE FROM mailbox_envelopes WHERE expires_at_unix_ms <= ?")
         .bind(now)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM delivery_receipts WHERE expires_at_unix_ms < ?")
+    sqlx::query("DELETE FROM delivery_receipts WHERE expires_at_unix_ms <= ?")
         .bind(now)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM mailbox_ack_tombstones WHERE expires_at_unix_ms < ?")
+    sqlx::query("DELETE FROM mailbox_ack_tombstones WHERE expires_at_unix_ms <= ?")
         .bind(now)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM intro_sessions WHERE expires_at_unix_ms < ?")
+    sqlx::query("DELETE FROM intro_sessions WHERE expires_at_unix_ms <= ?")
         .bind(now)
         .execute(pool)
         .await?;
@@ -2300,10 +2503,10 @@ async fn cleanup_expired(pool: &SqlitePool, now_unix_ms: u128) -> AppResult<()> 
 
 fn rate_limit_client_ip(remote_addr: SocketAddr, headers: &HeaderMap) -> String {
     let remote_ip = remote_addr.ip();
-    if remote_ip.is_loopback() {
-        if let Some(forwarded_ip) = trusted_forwarded_client_ip(headers) {
-            return forwarded_ip.to_string();
-        }
+    if remote_ip.is_loopback()
+        && let Some(forwarded_ip) = trusted_forwarded_client_ip(headers)
+    {
+        return forwarded_ip.to_string();
     }
     remote_ip.to_string()
 }
@@ -2335,31 +2538,36 @@ fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
     without_brackets.parse().ok()
 }
 
-fn check_submit_rate_limits(
+enum SubmitSource<'a> {
+    Ip(&'a str),
+    Sender(&'a str),
+}
+
+fn check_submit_rate_limit(
     state: &AppState,
-    client_ip: &str,
-    sender_key_id: &str,
+    source: SubmitSource<'_>,
     now_unix_ms: u128,
 ) -> AppResult<()> {
     let mut limiter = state
         .submit_rate_limiter
         .lock()
         .map_err(|_| AppError::Internal(anyhow::anyhow!("submit rate limiter poisoned")))?;
-    check_rate_bucket(
-        &mut limiter.by_ip,
-        client_ip,
-        now_unix_ms,
-        state.limits.max_submit_per_ip_per_minute,
-        "source IP",
-    )?;
-    check_rate_bucket(
-        &mut limiter.by_sender,
-        sender_key_id,
-        now_unix_ms,
-        state.limits.max_submit_per_sender_per_minute,
-        "sender",
-    )?;
-    Ok(())
+    match source {
+        SubmitSource::Ip(ip) => check_rate_bucket(
+            &mut limiter.by_ip,
+            ip,
+            now_unix_ms,
+            state.limits.max_submit_per_ip_per_minute,
+            "source IP",
+        ),
+        SubmitSource::Sender(id) => check_rate_bucket(
+            &mut limiter.by_sender,
+            id,
+            now_unix_ms,
+            state.limits.max_submit_per_sender_per_minute,
+            "sender",
+        ),
+    }
 }
 
 fn check_rate_bucket(
@@ -2393,6 +2601,110 @@ fn check_rate_bucket(
     bucket.count = bucket.count.saturating_add(1);
     Ok(())
 }
+
+async fn load_contact(pool: &SqlitePool, key_id: &str) -> AppResult<Contact> {
+    let row = sqlx::query(
+        r#"
+        SELECT owner_contact_json
+        FROM device_routes
+        WHERE owner_key_id = ? AND expires_at_unix_ms > ?
+        ORDER BY updated_at_unix_ms DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(key_id)
+    .bind(to_i64_ms(now_unix_ms()?, "now_unix_ms")?)
+    .fetch_optional(pool)
+    .await?;
+    let row = row
+        .ok_or_else(|| AppError::NotFound("identity has no registered device route".to_string()))?;
+    let contact_json: String = row.get("owner_contact_json");
+    serde_json::from_str(&contact_json)
+        .context("parse stored contact")
+        .map_err(AppError::Internal)
+}
+
+fn now_unix_ms() -> AppResult<u128> {
+    system_now_unix_ms().map_err(AppError::Internal)
+}
+
+fn system_now_unix_ms() -> Result<u128> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system time is before unix epoch")?
+        .as_millis())
+}
+
+fn to_i64_ms(value: u128, field: &'static str) -> AppResult<i64> {
+    i64::try_from(value).map_err(|_| AppError::BadRequest(format!("{field} does not fit i64")))
+}
+
+fn from_i64_ms(value: i64) -> u128 {
+    u128::try_from(value).unwrap_or(0)
+}
+
+async fn shutdown_signal() {
+    if let Err(error) = signal::ctrl_c().await {
+        tracing::warn!("failed to install Ctrl+C handler: {error}");
+    }
+}
+
+impl AppError {
+    fn from_core(error: ServerCoreError) -> Self {
+        match error {
+            ServerCoreError::InvalidEnvelope(detail) if detail.contains("too large") => {
+                Self::PayloadTooLarge(detail)
+            }
+            ServerCoreError::MailboxLimitExceeded(detail) => Self::TooManyRequests(detail),
+            other => Self::BadRequest(other.to_string()),
+        }
+    }
+
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::BadRequest(message)
+            | Self::Conflict(message)
+            | Self::NotFound(message)
+            | Self::PayloadTooLarge(message)
+            | Self::TooManyRequests(message) => message.clone(),
+            Self::Internal(error) => error.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        let error = if let AppError::Internal(error) = &self {
+            tracing::warn!("internal server error: {error:#}");
+            "internal server error".to_string()
+        } else {
+            self.message()
+        };
+        let body = Json(ErrorResponse { error });
+        (status, body).into_response()
+    }
+}
+
+impl From<sqlx::Error> for AppError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2631,101 +2943,5 @@ mod tests {
             .await
             .unwrap();
         assert!(third_page.device_routes.is_empty());
-    }
-}
-
-async fn load_contact(pool: &SqlitePool, key_id: &str) -> AppResult<Contact> {
-    let row = sqlx::query(
-        r#"
-        SELECT owner_contact_json
-        FROM device_routes
-        WHERE owner_key_id = ?
-        ORDER BY updated_at_unix_ms DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(key_id)
-    .fetch_optional(pool)
-    .await?;
-    let row = row
-        .ok_or_else(|| AppError::NotFound("identity has no registered device route".to_string()))?;
-    let contact_json: String = row.get("owner_contact_json");
-    serde_json::from_str(&contact_json)
-        .context("parse stored contact")
-        .map_err(AppError::Internal)
-}
-
-fn now_unix_ms() -> AppResult<u128> {
-    system_now_unix_ms().map_err(AppError::Internal)
-}
-
-fn system_now_unix_ms() -> Result<u128> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system time is before unix epoch")?
-        .as_millis())
-}
-
-fn to_i64_ms(value: u128, field: &'static str) -> AppResult<i64> {
-    i64::try_from(value).map_err(|_| AppError::BadRequest(format!("{field} does not fit i64")))
-}
-
-fn from_i64_ms(value: i64) -> u128 {
-    u128::try_from(value).unwrap_or(0)
-}
-
-async fn shutdown_signal() {
-    if let Err(error) = signal::ctrl_c().await {
-        tracing::warn!("failed to install Ctrl+C handler: {error}");
-    }
-}
-
-impl AppError {
-    fn from_core(error: ServerCoreError) -> Self {
-        match error {
-            ServerCoreError::InvalidEnvelope(detail) if detail.contains("too large") => {
-                Self::PayloadTooLarge(detail)
-            }
-            ServerCoreError::MailboxLimitExceeded(detail) => Self::TooManyRequests(detail),
-            other => Self::BadRequest(other.to_string()),
-        }
-    }
-
-    fn status(&self) -> StatusCode {
-        match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-
-    fn message(&self) -> String {
-        match self {
-            Self::BadRequest(message)
-            | Self::Conflict(message)
-            | Self::NotFound(message)
-            | Self::PayloadTooLarge(message)
-            | Self::TooManyRequests(message) => message.clone(),
-            Self::Internal(error) => error.to_string(),
-        }
-    }
-}
-
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        let status = self.status();
-        let body = Json(ErrorResponse {
-            error: self.message(),
-        });
-        (status, body).into_response()
-    }
-}
-
-impl From<sqlx::Error> for AppError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Internal(error.into())
     }
 }

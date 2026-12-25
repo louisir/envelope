@@ -2,3 +2,6 @@
 //! database; HA coordination must explicitly supply validated commit decisions.
 pub mod storage;
 pub mod ha;
+
+#[cfg(test)]
+mod test_workspace;

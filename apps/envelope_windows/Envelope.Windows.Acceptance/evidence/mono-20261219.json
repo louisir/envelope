@@ -1,0 +1,48 @@
+{
+  "offline_test": true,
+  "formal_case_passed": false,
+  "surface": "wpf_offscreen",
+  "clock_file_response_tested": true,
+  "live_command_loop_tested": false,
+  "synthetic_confirmation": true,
+  "release_sha256": "fbd59307ac09bd5769b3c2e394a78c26907620a327cab0587e1c7e6dcaf9a410",
+  "verify_offscreen_sha256": "6cc7728c6be93b6163d54ac9779e23d6ec895d0a050b0b07288d0eb227374298",
+  "source_sha256": {
+    "ChatProbe.cs": "b2d225839c839ffd236e8bae857bdc1c38040b5d64d39c9a6e511b02577b0f63",
+    "Fixture.cs": "723c216691f27d10c7ea23158f68ce7b2bf3af13bb84e452fdc0834067a17e1c",
+    "LabTimingLog.cs": "7543f32169667f88a3944f88821d225088525e00582dff058e64035af65c8575",
+    "Observation.cs": "2506f8c7f4570aad0d1cdc010af4aeae6eddedea5a5bb402c81477befc19d52e",
+    "Program.cs": "f70d917318044a5f8e62b7721c5aea6da0a332f8bd6b639496d5e5b703f70b2d",
+    "VerifyOffscreen.cs": "36aed63121242c70f4dd6b1744936566509b50522d5f0ec192a053bf4f49ceff"
+  },
+  "runs": [
+    {
+      "mono_session": "f7e84f6bf4d44e908a1ff2ff7a19d0c8",
+      "clock_start_ms": 129,
+      "clock_end_ms": 7059,
+      "sends": 3,
+      "visible": 13,
+      "receives": 13,
+      "delayed_confirmation_ms": 4453,
+      "unconfirmed_null": 12,
+      "restart_audit_ok": true,
+      "windows": 0,
+      "save_done": 30,
+      "events_sha256": "976737d0dffd977d77cb69793734ca9d80a3eca966aa5fbb77cd886c2617932c"
+    },
+    {
+      "mono_session": "545019a465e34753983d19c3d11c4799",
+      "clock_start_ms": 1064,
+      "clock_end_ms": 8170,
+      "sends": 3,
+      "visible": 13,
+      "receives": 13,
+      "delayed_confirmation_ms": 4428,
+      "unconfirmed_null": 12,
+      "restart_audit_ok": true,
+      "windows": 0,
+      "save_done": 30,
+      "events_sha256": "cb97bcce59b69d8d0f7821f791a94b0c9393ee46df928860094631038c1eda07"
+    }
+  ]
+}

@@ -34,6 +34,8 @@ public sealed partial class EnvelopeClientEngine
         try
         {
             var changed = 0;
+            var queuedReads = new List<string>();
+            var previous = _state.Messages.ToArray();
             for (var index = 0; index < _state.Messages.Count; index++)
             {
                 var message = _state.Messages[index];
@@ -43,10 +45,20 @@ public sealed partial class EnvelopeClientEngine
                     message.IsRead)
                     continue;
                 _state.Messages[index] = message with { IsRead = true };
+                if (_state.MultiDeviceAccount is { } account && message.LogicalMessageId is { } id &&
+                    IsReadId(id, account.AccountKeyId) && account.PendingReadIds.Add(id))
+                    queuedReads.Add(id);
                 changed++;
             }
             if (changed == 0) return 0;
-            await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
+            try { await PersistCoreAsync(cancellationToken).ConfigureAwait(false); }
+            catch
+            {
+                _state.Messages.Clear();
+                _state.Messages.AddRange(previous);
+                _state.MultiDeviceAccount?.PendingReadIds.ExceptWith(queuedReads);
+                throw;
+            }
             RaiseStateChanged();
             return changed;
         }
@@ -83,8 +95,10 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var previous = _state.Settings;
             _state.Settings = settings.Normalize();
-            await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
+            try { await PersistCoreAsync(cancellationToken).ConfigureAwait(false); }
+            catch { _state.Settings = previous; throw; }
         }
         finally { _gate.Release(); }
         RaiseStateChanged();
@@ -95,77 +109,109 @@ public sealed partial class EnvelopeClientEngine
         EnsureInitialized();
         await _p2p.StopAsync().ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var previousState = CloneClientStateCore(_state);
-            ManagedPlaintextQuarantine? quarantine = null;
-            try
-            {
-                quarantine = StageManagedIdentityPlaintextCore(cancellationToken);
-                var preservedSettings = _state.Settings.Normalize() with { AutoBackupLastAtUnixMs = null };
-                var preservedDeviceId = _state.DeviceId;
-                ArchiveCurrentReceivedCountersCore();
-                var preservedReplayArchive = _state.ReceivedCounterArchive.ToArray();
-                var retiredCounterNamespaces = _state.RetiredCounterNamespaces
-                    .Append(_state.CounterNamespace)
-                    .Where(value => value != 0)
-                    .Distinct()
-                    .ToArray();
-                var clearedState = new WindowsClientState
-                {
-                    DeviceId = preservedDeviceId,
-                    CounterNamespace = WindowsClientState.CreateCounterNamespace(
-                        retiredCounterNamespaces.ToHashSet()),
-                    NextMessageCounter = 1,
-                    Settings = preservedSettings,
-                    ManagedPlaintextCleanupId = quarantine?.TransitionId,
-                };
-                clearedState.Validate();
-                clearedState.ReceivedCounterArchive.AddRange(preservedReplayArchive);
-                clearedState.RetiredCounterNamespaces.AddRange(retiredCounterNamespaces);
-                _state = clearedState;
-                // One authenticated-slot replacement avoids a crash window in
-                // which DeleteState succeeded but the replay archive/settings
-                // had not yet been saved.
-                await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception error)
-            {
-                _state = previousState;
-                if (quarantine is not null)
-                {
-                    try
-                    {
-                        RollbackManagedPlaintextCore(quarantine, CancellationToken.None);
-                    }
-                    catch (Exception rollbackError)
-                    {
-                        throw new IOException(
-                            "清除身份状态提交失败，且托管明文 rollback 未能完整恢复。",
-                            new AggregateException(error, rollbackError));
-                    }
-                }
-                throw;
-            }
-            await CommitManagedPlaintextTransitionCoreAsync(quarantine, CancellationToken.None)
-                .ConfigureAwait(false);
-        }
+        try { await ResetIdentityCoreAsync(null, cancellationToken).ConfigureAwait(false); }
         finally { _gate.Release(); }
         RaiseStateChanged();
     }
 
-    public async Task<int> RetryPendingAsync(CancellationToken cancellationToken = default)
+    private async Task ResetIdentityCoreAsync(Action<WindowsClientState>? install, CancellationToken cancellationToken)
     {
+        var previousState = CloneClientStateCore(_state);
+        ManagedPlaintextQuarantine? quarantine = null;
+        try
+        {
+            quarantine = StageManagedIdentityPlaintextCore(cancellationToken);
+            var preservedSettings = _state.Settings.Normalize() with { AutoBackupLastAtUnixMs = null };
+            var preservedDeviceId = _state.DeviceId;
+            ArchiveCurrentReceivedCountersCore();
+            var preservedReplayArchive = _state.ReceivedCounterArchive.ToArray();
+            var retiredCounterNamespaces = _state.RetiredCounterNamespaces
+                .Append(_state.CounterNamespace)
+                .Where(value => value != 0)
+                .Distinct()
+                .ToArray();
+            var clearedState = new WindowsClientState
+            {
+                DeviceId = preservedDeviceId,
+                CounterNamespace = WindowsClientState.CreateCounterNamespace(
+                    retiredCounterNamespaces.ToHashSet()),
+                NextMessageCounter = 1,
+                Settings = preservedSettings,
+                ManagedPlaintextCleanupId = quarantine?.TransitionId,
+            };
+            clearedState.Validate();
+            clearedState.ReceivedCounterArchive.AddRange(preservedReplayArchive);
+            clearedState.RetiredCounterNamespaces.AddRange(retiredCounterNamespaces);
+            clearedState.HaClusterConfigJson = _state.HaClusterConfigJson;
+            clearedState.HaClusterWatermarks.AddRange(_state.HaClusterWatermarks);
+            install?.Invoke(clearedState);
+            _state = clearedState;
+            // One authenticated-slot replacement avoids a crash window in
+            // which DeleteState succeeded but the replay archive/settings
+            // had not yet been saved.
+            await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
+            _haRegisteredRouteTicket = null;
+            _haRegisteredRouteRenewAfterUnixMs = 0;
+        }
+        catch (Exception error)
+        {
+            _state = previousState;
+            if (quarantine is not null)
+            {
+                try
+                {
+                    RollbackManagedPlaintextCore(quarantine, CancellationToken.None);
+                }
+                catch (Exception rollbackError)
+                {
+                    throw new IOException(
+                        "清除身份状态提交失败，且托管明文 rollback 未能完整恢复。",
+                        new AggregateException(error, rollbackError));
+                }
+            }
+            throw;
+        }
+        await CommitManagedPlaintextTransitionCoreAsync(quarantine, CancellationToken.None)
+            .ConfigureAwait(false);
+    }
+
+    public Task<int> RetryPendingAsync(CancellationToken cancellationToken = default) =>
+        RetryPendingCoreAsync(false, cancellationToken);
+
+    public Task<int> RetryPendingAutomaticallyAsync(CancellationToken cancellationToken = default) =>
+        RetryPendingCoreAsync(true, cancellationToken);
+
+    private async Task<int> RetryPendingCoreAsync(bool allowSendYield, CancellationToken cancellationToken)
+    {
+        Timing("retry_wait");
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var delivered = 0;
         try
         {
+            Timing("retry_gate");
+            if (HasMultiDeviceAccount && !UsesHaRelay) return 0;
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            foreach (var pending in _state.PendingEnvelopes.ToArray())
+            var attempted = false;
+            static bool IsDue(PendingEnvelopeRecord item, long now) =>
+                item.Ha?.DeliveryState is not (HaDeliveryState.Delivered or HaDeliveryState.Rejected or HaDeliveryState.Expired) &&
+                item.DeliveryState is DeliveryState.Pending or DeliveryState.Failed &&
+                (item.NextAttemptAtUnixMs is null || item.NextAttemptAtUnixMs <= now);
+
+            // Snapshot only due IDs. An earlier P2P ACK can settle other children,
+            // and staging a legacy row can move it to the end of the list.
+            var current = _state.PendingEnvelopes;
+            var retryOrder = new List<(int Index, string Id)>();
+            for (var i = 0; i < current.Count; i++)
+                if (IsDue(current[i], now)) retryOrder.Add((i, current[i].EnvelopeId));
+            foreach (var (i, id) in retryOrder)
             {
-                if (pending.Ha?.DeliveryState is HaDeliveryState.Delivered or HaDeliveryState.Rejected or HaDeliveryState.Expired) continue;
-                if (pending.DeliveryState is not (DeliveryState.Pending or DeliveryState.Failed)) continue;
-                if (pending.NextAttemptAtUnixMs is > 0 && pending.NextAttemptAtUnixMs > now) continue;
+                if (allowSendYield && HasMultiDeviceAccount && TextSendQueued) break;
+                // A failed directory save can restore a new state object.
+                current = _state.PendingEnvelopes;
+                var pending = i < current.Count && current[i].EnvelopeId == id
+                    ? current[i] : current.FirstOrDefault(item => item.EnvelopeId == id);
+                if (pending is null || !IsDue(pending, now)) continue;
+                attempted = true;
                 var contact = ResolvePendingRecipient(pending);
                 if (contact is null)
                 {
@@ -180,29 +226,27 @@ public sealed partial class EnvelopeClientEngine
                     }
                     continue;
                 }
-                var result = await DeliverEnvelopeCoreAsync(
-                    contact,
-                    pending.EnvelopeId,
-                    pending.EnvelopeBase64,
-                    cancellationToken,
-                    pending.LogicalMessageId,
-                    pending.ChildIndex,
-                    pending.ChildCount).ConfigureAwait(false);
+                var result = HasMultiDeviceAccount
+                    ? await DeliverHaEnvelopeCoreAsync(contact, pending.EnvelopeId, cancellationToken, retry: true).ConfigureAwait(false)
+                    : await DeliverEnvelopeCoreAsync(contact, pending.EnvelopeId, pending.EnvelopeBase64, cancellationToken,
+                        pending.LogicalMessageId, pending.ChildIndex, pending.ChildCount).ConfigureAwait(false);
                 if (result.State is DeliveryState.Sent or DeliveryState.ServerMailbox or DeliveryState.Delivered)
                 {
                     delivered++;
                 }
             }
-            await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
+            if (attempted) await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
         }
-        finally { _gate.Release(); }
+        finally { _gate.Release(); Timing("retry_released"); }
         if (delivered > 0) RaiseStateChanged();
         return delivered;
     }
 
     private StoredContact? ResolvePendingRecipient(PendingEnvelopeRecord pending)
     {
-        var current = KnownSenderCandidates(pending.RecipientKeyId).FirstOrDefault();
+        // A device mailbox is bound to the certificate captured at sealing,
+        // independent of subsequent address-book edits or legacy route tickets.
+        var current = HasMultiDeviceAccount ? null : KnownSenderCandidates(pending.RecipientKeyId).FirstOrDefault();
         if (current is not null) return current;
         if (string.IsNullOrWhiteSpace(pending.RecipientContactJson)) return null;
         try

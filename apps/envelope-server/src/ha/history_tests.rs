@@ -22,13 +22,13 @@ async fn archived_decision_replays_and_new_key_attests_original_scope() -> Resul
         .parse()?;
     let admin = envelope_core::signing_public_from_secret(&secret(1))?;
     let mut old: ClusterConfigV2 = serde_json::from_value(fixture["valid"][0]["document"].clone())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
+    let (stamp, directory) = crate::test_workspace::reserve("ha-history-tests");
     old.cluster_id = format!("history-replay-test-{stamp}");
     old.sign(&secret(1))?;
     let mut current = old.clone();
     current.config_epoch = DecimalU64(2);
+    current.issued_at = DecimalU64(now_ms() - 1000);
+    current.not_after = DecimalU64(now_ms() + 3_600_000);
     for (index, node) in current.business_nodes.iter_mut().enumerate() {
         node.signing_public = envelope_core::signing_public_from_secret(&secret(index as u8 + 6))?;
         node.node_incarnation = format!("{}-disk-2", node.node_id);
@@ -36,8 +36,7 @@ async fn archived_decision_replays_and_new_key_attests_original_scope() -> Resul
     current.sign(&secret(1))?;
     let control = Control::connect(&endpoints, &current, None).await?;
     control.initialize().await?;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../target/ha-history-tests/{stamp}/v2.sqlite3"));
+    let path = directory.join("v2.sqlite3");
     let store = V2Store::open(
         &path,
         DatabaseIdentity {
@@ -107,6 +106,13 @@ async fn archived_decision_replays_and_new_key_attests_original_scope() -> Resul
         .try_acquire("S1", "S1-disk-2", "history-replay-session-000001")
         .await?
         .context("test leader")?;
+    let claim = OperationGuard {
+        logical_hash: logical_hash.clone(),
+        attempt_id: attempt.into(),
+        decided: Some(decided.clone()),
+        staged: None,
+    };
+    ensure!(!coordinator.confirms_decision(&decided).await?);
     // Represents control data preserved through the administrator's explicit
     // config update. Never overwrite a live namespace in this test.
     ensure!(
@@ -117,12 +123,52 @@ async fn archived_decision_replays_and_new_key_attests_original_scope() -> Resul
                 &[Guard::Value("head".into(), b"0".to_vec())],
                 &[
                     Change::Put(decision_key(1), serde_json::to_vec(&decided)?),
+                    Change::Put(
+                        operation_key(&decided.actor_id, &decided.operation_id),
+                        serde_json::to_vec(&claim)?
+                    ),
+                    Change::Put(format!("attempts/{attempt}"), b"committed".to_vec()),
                     Change::Put("head".into(), b"1".to_vec()),
                 ]
             )
             .await?
     );
     coordinator.catch_up(1).await?;
+    ensure!(
+        control
+            .publish_ready(&session, 1, ServiceMode::Normal)
+            .await?
+    );
+    // A retry after losing a response fails its original CAS. Recovery
+    // must match the exact winning attempt, while still requiring authority.
+    let retried = control
+        .guarded_txn(
+            &session,
+            true,
+            &[Guard::Value("head".into(), b"0".to_vec())],
+            &[Change::Put("head".into(), b"1".to_vec())],
+        )
+        .await?;
+    ensure!(!retried);
+    coordinator
+        .verify_commit_outcome(&session, &decided, retried)
+        .await?;
+    let mut different = decided.clone();
+    different.payload_hash = digest(b"different");
+    ensure!(
+        coordinator
+            .verify_commit_outcome(&session, &different, retried)
+            .await
+            .is_err()
+    );
+    different = decided.clone();
+    different.actor_id = "other".into();
+    ensure!(
+        coordinator
+            .verify_commit_outcome(&session, &different, retried)
+            .await
+            .is_err()
+    );
     ensure!(
         store.applied_index().await? == 1
             && store
@@ -159,6 +205,12 @@ async fn archived_decision_replays_and_new_key_attests_original_scope() -> Resul
     staged_receipt.verify_with_history(&current, &admin, &binding)?;
     ensure!(staged_receipt.commit_index.is_none() && staged_receipt.replica_evidence.len() == 1);
     control.release(&session).await?;
+    ensure!(
+        coordinator
+            .verify_commit_outcome(&session, &decided, retried)
+            .await
+            .is_err()
+    );
     let mut client = etcd_client::Client::connect(&endpoints, None).await?;
     client
         .delete(

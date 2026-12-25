@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-11",
+  "source_candidate": "SRC-20261111-LOCAL01",
+  "source_manifest": "artifacts/acceptance/SRC-20261111-LOCAL01/source/manifest.json",
+  "run_skeleton": "artifacts/acceptance/RUN-20261111-PREP01",
+  "source_verification": "artifacts/acceptance/SRC-20261111-LOCAL01/verification.json",
+  "windows_build": {
+    "exit_code": 0,
+    "warnings": 0,
+    "errors": 0,
+    "log": "windows-build.log"
+  },
+  "wpf": {
+    "exit_code": 0,
+    "passed": 225,
+    "binding_errors": 0,
+    "screenshots": 25,
+    "log": "wpf.log",
+    "fixture_ui_only": true,
+    "spot_checked": [
+      "windows-settings.png",
+      "windows-chat-compact.png"
+    ]
+  },
+  "acceptance_helpers": {
+    "exit_code": 0,
+    "tests": 23,
+    "native_verifier_sha256": "45caa1b620e1cf03e2ebe9d06ce106b7b39069b8138e0bda559783dd28b3d723",
+    "real_server_snapshot_records": 20,
+    "source_db_and_wal_unchanged": true,
+    "log": "tools.log",
+    "valid_and_tampered_cli_cases": "collector-demo/cli-checks.json"
+  },
+  "previous_284_source_hashes_unchanged": true,
+  "formal_parent_pass_count": 0,
+  "production_deployed": false,
+  "phone_installed": false,
+  "release_packages_frozen": false,
+  "toolchains": {
+    "python": "3.13.11 (tags/v3.13.11:6278944, Dec  5 2025, 16:26:58) [MSC v.1944 64 bit (AMD64)]",
+    "dotnet_sdk": "10.0.301",
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "git": "git version 2.56.0.windows.4"
+  },
+  "remaining": [
+    "test servers and device/operator inventory",
+    "isolated public trust then release builds",
+    "Windows safe-state export and Android device SQLCipher extraction",
+    "F1/F3/F4/F5/F6 product-level fixtures",
+    "complete per-platform/direction/fault instance expansion",
+    "load capacity calibration, long runs and signoff"
+  ],
+  "evidence_sha256": {
+    "collector-S1.json": "8956f4840401cff06e0e65ba8add02775043192cdb67514fecbcfcc0dad574d9",
+    "collector-snapshot-provenance.json": "595e3d369a944ff015a46f3afd6aca0a9b75fc8b8f06fd143ebc30e77c3be31f",
+    "tools.log": "dcfacbc552b09fb014ba18a258d22a026366e4364fc420a6441977bf0771d11d",
+    "windows-build.log": "ec8acfea819db9d02e8c0a9fa09ea9e47482aedd6323a2a7b2077c054f63d7ea",
+    "wpf.log": "a765ca04ce2de6cca2094a9c0073198787552ca1fc92ca9a6bfbfbb8f995bc92",
+    "collector-demo/actual.json": "97b618d3830da13860d2ef5ca8b725051d09754f672b976b87011e87fb2955ab",
+    "collector-demo/cli-checks.json": "0031fa348c41dbeac3af8def208535f02a13faa3fa9609550bb2e356963c1d29",
+    "collector-demo/expected.json": "2602a6d62cb36ddc8963b3189e78a8ce7f350784ab4a67bfdad1c9cdd6726fb9",
+    "collector-demo/public-trust.json": "e48a29650171081eb3024c1d95e27944c383298e706f07e5335992145adbd19f",
+    "collector-demo/report.json": "cbdb0c8b0d7925292af98d8c9c5772db76e01ade254fc1f2add95361e755f966",
+    "collector-demo/tampered-actual.json": "712065922cda582c84ca5f80a1f31b60ec08050b7ff2c4f5505ee7ad0d73edbf",
+    "collector-demo/tampered-report.json": "ec9eb576345a039fa0ac8e368ad7a5af9c9ba03bd6da648cf32094765c9fd709",
+    "wpf/dropdown-dark-0.png": "505ddd832d5549b21bd543586dc464a0475a48112eb785ee3be6b2d760baa310",
+    "wpf/dropdown-dark-1.png": "8534564fce5cc343259e6f7442ab7bb8f7e59da52cf0300e6821965d35479e0d",
+    "wpf/dropdown-dark-2.png": "ebb4a5a28675b6a30bfefe8bba9552b638fe8a3c51f1e5cbd34a22c3c68ebdb5",
+    "wpf/dropdown-dark-3.png": "2fcfc1b2e09fdbe2f65e2c8c0b019270146eab9af3567ee3667872d496e23e1f",
+    "wpf/dropdown-light-0.png": "fee6af07e62fb9a78bb410807eefc935ce0d42351e44e2ccba05082db8319db0",
+    "wpf/dropdown-light-1.png": "fa04784609cee5c809a947bd5ebfb4350d0bd05be35d9197899f5782df859210",
+    "wpf/dropdown-light-2.png": "a46c70d7e623a908c7c4fab8836c4c1e6d4adb82df58d0bc547f2edc2324adbc",
+    "wpf/dropdown-light-3.png": "846aea971404c4fc0445ebad28d5677583fd6903f911e30889b6bcbc531e6365",
+    "wpf/passcode-dark.png": "07b2d2eafe9c4fec6e780c89161a4cad22dcd02a98422181dd12fb284f70ffec",
+    "wpf/passcode-light.png": "3bf06146aeb5755f03497f656d1e7c32ef09e748873a8c5f689648f76fa95f1a",
+    "wpf/relay-input-aligned.png": "148bcff16c2a3597543abc233772a528a9614026f240e7f3eaae6a42f0cadb3c",
+    "wpf/settings-draft-after-refresh.png": "329413e9e777fe1aa2f52f1d34b667affe6203b10775fbf6d8efd0828cbaa5e7",
+    "wpf/tray-menu-dark.png": "c4a01a01769436488e2e5ad90e8526e76247f7633b3b7bcd0d0f95824882c6a6",
+    "wpf/tray-menu-light.png": "1316261811392c4847293ec02189662a565045ee8529ab35e1a126a6f3475943",
+    "wpf/windows-about.png": "c9abd7e93bb29f230c82e14792c00e6b648d2635932ebb8fc19425e495f3aea7",
+    "wpf/windows-chat-compact.png": "9a128a7f9829a7b30cc6120edc2ca483ffac759f7fdae3dfe8875224742a944d",
+    "wpf/windows-chat-dark.png": "b12aa63ceb70cdb5b01decc36616e9ceae1d988d37e8460533fccdc02a22098f",
+    "wpf/windows-chat-english.png": "1c046bda669604c6e5ec8d975dd5a804b18e869cdfda63b14bd791ca3c930dc7",
+    "wpf/windows-chat-light.png": "fc9c1a6d0ebeacc7feb3f49dc72fafcb23dcefe36e6eff1a1c641eefef437709",
+    "wpf/windows-contacts.png": "68a2d6aceed60ba119fc8f46eece39a4a6395d5c7223f195512bf7de9d3a297a",
+    "wpf/windows-scrollbar-dark.png": "f293d276e494ac8694887e3e54520f7e4e1e67aa025d7b63c7580cd51f5cc9f4",
+    "wpf/windows-scrollbar-light.png": "4014e953f26a7938bdd35ae2ecb5da9f7c87dc2f67c8345edea3eabf46add740",
+    "wpf/windows-settings-maximized.png": "48bd18dfb77bde81dc78742a7dac149c9958751d3903ab7408b1f7040c5d86aa",
+    "wpf/windows-settings.png": "a4848d856a921803dac5cbb69e85f80fd7a2d968de2b83c13b5bf28fe434a8f9",
+    "wpf/windows-unseal.png": "cc13e27eebfc683c79df952f7a5252ebdb853d6a8105263166629a094a4bec7d"
+  }
+}

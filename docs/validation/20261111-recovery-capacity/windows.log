@@ -1,0 +1,15 @@
+Envelope.Windows verification harness
+[PASS] HA v2 shared signatures, binding, rollback and migration verification
+[PASS] Multi-device account binding, independent native messaging, mirrors, transactions, logical scope, Lamport merge, poison and recovery
+[PASS] Native FFI, secure state, and portable backup verification
+[PASS] Android-compatible IntroBundle clipboard codec verification
+[PASS] QR image generation/decoding verification
+[PASS] Windows Hello application-session coordinator verification
+[PASS] Windows credential fallback, fail-closed outcomes and current-user SID verification
+[PASS] App unlock code: initial code, change, restart, throttling and corrupt-state protection
+[PASS] Domain, file, and state verification
+[PASS] Durable delivery, mailbox poison, and scoped transfer verification
+[PASS] Android-compatible group offline stream verification
+[PASS] Group-only sender candidate verification
+[PASS] Group invitation and consensus verification
+[PASS] Networking protocol verification

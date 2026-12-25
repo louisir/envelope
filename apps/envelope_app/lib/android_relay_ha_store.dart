@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:sqflite_sqlcipher/sqflite.dart';
+import 'android_chat_store.dart';
 
 enum RelayStorageState { localPending, stagedSingle, replicated }
 
@@ -82,6 +83,18 @@ class RelayOutgoingEnvelope {
 /// cluster configuration/contact. JSON parsing or an HTTP 200 is not verification.
 typedef RelayProofVerifier = Future<Map<String, Object?>> Function(String json);
 
+/// One previous outcome read under the same transaction and envelope binding.
+/// No caller can construct an empty result to bypass the rejection check.
+final class RelayPriorOutcome {
+  RelayPriorOutcome._(this._txn, this._identity, this._rows);
+  final Transaction _txn;
+  final (String, String, String) _identity;
+  final List<Map<String, Object?>> _rows;
+  bool _used = false;
+
+  bool get isNew => !_used && _rows.isEmpty;
+}
+
 /// Separate from legacy pending_envelopes: deleting chat presentation cannot
 /// delete HA recovery material. Legacy ACKs never enter these tables.
 class AndroidRelayHaStore {
@@ -127,6 +140,45 @@ class AndroidRelayHaStore {
         ? null
         : (jsonDecode(entries.single['value'] as String) as Map)
               .cast<String, Object?>();
+  }
+
+  /// Recheck one newly staged child and its exact retry key together. Do not
+  /// read a future wave's state or hold a database lock across submission.
+  /// Decode retry metadata only after the caller checks row eligibility.
+  Future<({Map<String, Object?> row, Map<String, Object?>? Function() retry})?>
+  freshOutgoing(Map<String, Object?> prior) async {
+    final key = _retryKey(prior);
+    final rows = await _db.rawQuery(
+      '''
+      SELECT child.*, retry.key AS retry_key, retry.value AS retry_json
+      FROM relay_ha_outbox AS child
+      LEFT JOIN metadata AS retry ON retry.key = ?
+      WHERE $_identityWhere
+      LIMIT 1
+      ''',
+      [key, ..._identity(prior)],
+    );
+    if (rows.isEmpty) return null;
+    final row = Map<String, Object?>.of(rows.single);
+    final retryKey = row.remove('retry_key');
+    final raw = row.remove('retry_json');
+
+    Map<String, Object?>? retry() {
+      // A missing LEFT JOIN row and a present SQL NULL are different.
+      if (retryKey == null && raw == null) return null;
+      if (retryKey != key || raw is! String) {
+        throw const FormatException('Invalid outgoing retry record');
+      }
+      final fields = jsonDecode(raw);
+      if (fields is! Map<String, Object?> ||
+          fields['blocked'] is! bool ||
+          (fields['blocked'] == false && fields['next_attempt_at'] is! int)) {
+        throw const FormatException('Invalid outgoing retry policy');
+      }
+      return fields;
+    }
+
+    return (row: Map<String, Object?>.unmodifiable(row), retry: retry);
   }
 
   Future<void> recordOutgoingFailure(
@@ -267,7 +319,7 @@ class AndroidRelayHaStore {
     where: includeExpired
         ? "delivery_state IN ('pending','deferred','expired') AND envelope_b64 <> ''"
         : "delivery_state IN ('pending','deferred') AND envelope_b64 <> ''",
-    orderBy: 'created_at ASC',
+    orderBy: 'created_at ASC, rowid ASC',
   );
 
   Future<List<Map<String, Object?>>> outgoingForLogicalMessage(
@@ -278,6 +330,51 @@ class AndroidRelayHaStore {
     where: 'logical_message_id = ?',
     whereArgs: [logicalMessageId],
   );
+
+  // Derive presentation only from the peer's devices. Own mirrors and
+  // contact-sync children do not establish delivery to a peer. Keep the
+  // update in the proof transaction: terminal rows leave the polling queue.
+  Future<void> _refreshMultiDeviceDelivery(
+    DatabaseExecutor txn,
+    Map<String, Object?> row,
+  ) async {
+    final logical = row['logical_message_id'];
+    final peers = await txn.rawQuery(
+      '''
+      SELECT child.delivery_state, child.storage_state
+      FROM relay_ha_outbox child
+      JOIN messages message ON message.envelope_id = child.logical_message_id
+      JOIN metadata owner ON owner.key = 'multi-device-recipient:' || child.recipient_key_id
+        AND owner.value = message.peer_key_id
+      WHERE child.sender_key_id = ? AND child.logical_message_id = ?
+        AND message.direction = 'outgoing'
+    ''',
+      [row['sender_key_id'], logical],
+    );
+    if (peers.isEmpty) return;
+    final live = peers.where(
+      (peer) => !const ['expired', 'rejected'].contains(peer['delivery_state']),
+    );
+    final status = peers.any((peer) => peer['delivery_state'] == 'delivered')
+        ? AndroidDeliveryStatus.sent
+        : live.isEmpty
+        ? peers.every((peer) => peer['delivery_state'] == 'rejected')
+              ? AndroidDeliveryStatus.rejected
+              : AndroidDeliveryStatus.expired
+        : live.any((peer) => peer['storage_state'] == 'replicated')
+        ? AndroidDeliveryStatus.serverMailbox
+        : AndroidDeliveryStatus.pending;
+    await txn.update(
+      'messages',
+      {
+        'delivery_status': status,
+        'delivery_detail': null,
+        'delivery_updated_at_unix_ms': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'envelope_id = ? AND delivery_status <> ?',
+      whereArgs: [logical, status],
+    );
+  }
 
   Future<Map<String, Object?>?> outgoing({
     required String senderKeyId,
@@ -296,6 +393,7 @@ class AndroidRelayHaStore {
   Future<void> applyStorageEvidence(
     String receiptJson, {
     required RelayProofVerifier verify,
+    bool pollingReplicated = false,
   }) async {
     // Verification deliberately precedes state access/mutation. Exceptions
     // leave the durable outbox unchanged, including ciphertext and fixed TTL.
@@ -304,6 +402,37 @@ class AndroidRelayHaStore {
     if (receipt['protocol_version'] != 2 ||
         (storage != 'staged_single' && storage != 'replicated')) {
       throw const FormatException('Invalid v2 storage proof');
+    }
+    // A status response often repeats the exact proof already committed
+    // together with the chat projection. Verify each response above, then
+    // confirm the durable binding and proof in ONE read. This read can only
+    // establish a no-op. All changes recheck the row in the write transaction.
+    // A separate recipient result in the same response is still processed.
+    if (pollingReplicated &&
+        storage == 'replicated' &&
+        receipt['delivery_state'] == 'pending' &&
+        receipt['expiry_evidence'] == null &&
+        receipt['not_after'] is String) {
+      final same = await _db.query(
+        'relay_ha_outbox',
+        columns: ['storage_state'],
+        where: '''
+          $_identityWhere AND cluster_id = ? AND operation_id = ?
+          AND envelope_sha256 = ? AND CAST(not_after AS TEXT) = ?
+          AND storage_state = 'replicated' AND delivery_state = 'pending'
+          AND storage_evidence_json = ?
+        ''',
+        whereArgs: [
+          ..._identity(receipt),
+          receipt['cluster_id'],
+          receipt['operation_id'],
+          receipt['envelope_sha256'],
+          receipt['not_after'],
+          receiptJson,
+        ],
+        limit: 1,
+      );
+      if (same.isNotEmpty) return;
     }
     await _db.transaction((txn) async {
       final rows = await txn.query(
@@ -328,8 +457,9 @@ class AndroidRelayHaStore {
       final expiry = receipt['expiry_evidence'];
       final expired = receipt['delivery_state'] == 'expired';
       if (expired &&
-          (storage != 'replicated' ||
-              expiry is! Map ||
+          (expiry is! Map ||
+              (storage == 'staged_single' &&
+                  expiry['expected_object_version'] != '0') ||
               BigInt.parse(expiry['expired_at'] as String) <
                   BigInt.from(old['not_after'] as int))) {
         throw const FormatException(
@@ -352,6 +482,7 @@ class AndroidRelayHaStore {
         where: _identityWhere,
         whereArgs: _identity(receipt),
       );
+      await _refreshMultiDeviceDelivery(txn, old);
     });
   }
 
@@ -373,6 +504,11 @@ class AndroidRelayHaStore {
         throw const FormatException('Recipient result does not match outbox');
       }
       final old = rows.single;
+      if (result['outcome'] == 'delivered' &&
+          BigInt.parse(result['received_at'] as String) >=
+              BigInt.from(old['not_after'] as int)) {
+        throw const FormatException('Delivery occurred after fixed expiry');
+      }
       final sequence = BigInt.parse(result['result_sequence'] as String);
       final oldSequence = BigInt.tryParse(
         old['result_sequence']?.toString() ?? '',
@@ -390,6 +526,11 @@ class AndroidRelayHaStore {
         return;
       }
       final state = old['delivery_state'];
+      if (state == 'expired' && result['outcome'] == 'deferred') {
+        // The first status poll can return both an expiry proof and the
+        // last non-terminal observation made before expiration.
+        return;
+      }
       final latePreExpiryDelivery =
           state == 'expired' &&
           result['outcome'] == 'delivered' &&
@@ -413,6 +554,7 @@ class AndroidRelayHaStore {
         where: _identityWhere,
         whereArgs: _identity(result),
       );
+      await _refreshMultiDeviceDelivery(txn, old);
     });
   }
 
@@ -517,6 +659,57 @@ class AndroidRelayHaStore {
         ? 'submitted_result_id IS NULL OR submitted_result_id <> result_id'
         : null,
   );
+
+  // Persist the cursor because a fresh adapter is created for every pull.
+  // A page of staged results must not indefinitely hide later deliveries.
+  Future<List<Map<String, Object?>>> nextResultBatch(String recipient) =>
+      _db.transaction((txn) async {
+        final cursorKey = 'relay_ha_result_cursor:$recipient';
+        final cursor = await txn.query(
+          'metadata',
+          columns: ['value'],
+          where: 'key = ?',
+          whereArgs: [cursorKey],
+        );
+        final after = cursor.isEmpty
+            ? 0
+            : int.parse(cursor.single['value'] as String);
+        final batch = await txn.rawQuery(
+          '''
+          SELECT result.rowid AS cursor_position, result.*
+          FROM relay_ha_result_outbox result
+          WHERE recipient_key_id = ?
+            AND (submitted_result_id IS NULL OR submitted_result_id <> result_id)
+            AND NOT EXISTS (
+              SELECT 1 FROM metadata
+              WHERE key = 'relay_ha_result_blocked:' || result.recipient_key_id || ':' || result.result_id
+            )
+          ORDER BY (result.rowid <= ?), result.rowid
+          LIMIT 50
+        ''',
+          [recipient, after],
+        );
+        if (batch.isNotEmpty) {
+          await txn.insert('metadata', {
+            'key': cursorKey,
+            'value': batch.last['cursor_position'].toString(),
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        return batch;
+      });
+
+  Future<void> blockConflictingResult(
+    Map<String, Object?> result,
+    String code,
+  ) async {
+    // Keep the signed proof unconfirmed for diagnosis. A subsequent result
+    // (e.g. deferred -> delivered) has a different result ID and remains eligible.
+    await _db.insert('metadata', {
+      'key':
+          'relay_ha_result_blocked:${result['recipient_key_id']}:${result['result_id']}',
+      'value': code,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
 
   Future<void> markResultReplicated(Map<String, Object?> result) async {
     await _db.update(
@@ -709,18 +902,30 @@ class AndroidRelayHaStore {
     return rows.isEmpty ? null : rows.single['value'] as String?;
   }
 
-  Future<void> saveMailboxCursor(String recipientKeyId, String? cursor) async {
-    await _db.insert('metadata', {
+  /// Commit the verified bindings, encrypted inbox and cursor in a single
+  /// SQLite transaction. A failed page must remain eligible for re-fetch.
+  Future<void> saveMailboxPage({
+    required String recipientKeyId,
+    required String? cursor,
+    required List<Map<String, Object?>> bindings,
+    required Future<void> Function(Batch batch) enqueue,
+  }) async {
+    final batch = _db.batch();
+    for (final binding in bindings) {
+      if (binding['recipient_key_id'] != recipientKeyId) {
+        throw const FormatException('Mailbox page identity mismatch');
+      }
+      batch.insert('metadata', {
+        'key': 'relay_ha_mailbox:${jsonEncode(_identity(binding))}',
+        'value': jsonEncode(binding),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+    await enqueue(batch);
+    batch.insert('metadata', {
       'key': 'relay_ha_cursor:$recipientKeyId',
       'value': cursor,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
-  }
-
-  Future<void> markMailboxObserved(Map<String, Object?> binding) async {
-    await _db.insert('metadata', {
-      'key': 'relay_ha_mailbox:${jsonEncode(_identity(binding))}',
-      'value': jsonEncode(binding),
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await batch.commit(noResult: true);
   }
 
   Future<bool> wasMailboxObserved(Map<String, Object?> result) async =>
@@ -746,8 +951,50 @@ class AndroidRelayHaStore {
     return rows.isEmpty ? null : rows.single;
   }
 
+  static const _outcomeColumns = [
+    'outcome',
+    'envelope_sha256',
+    'result_sequence',
+  ];
+
+  /// Issue the independent reads for a single chat in one SQLCipher call.
+  /// The caller only writes chat data between this read and receipt handling.
+  static Future<({List<List<Map<String, Object?>>> checks, RelayPriorOutcome outcome})>
+  readIncomingChecks(
+    Transaction txn, {
+    required String senderKeyId,
+    required String recipientKeyId,
+    required String envelopeId,
+    required void Function(Batch batch) addChecks,
+  }) async {
+    final batch = txn.batch();
+    addChecks(batch);
+    batch.query(
+      'relay_ha_result_outbox',
+      columns: _outcomeColumns,
+      where: _identityWhere,
+      whereArgs: [senderKeyId, recipientKeyId, envelopeId],
+      limit: 1,
+    );
+    final results = await batch.commit();
+    return (
+      checks: [
+        for (var i = 0; i + 1 < results.length; i++)
+          (results[i] as List).cast<Map<String, Object?>>(),
+      ],
+      outcome: RelayPriorOutcome._(
+        txn,
+        (senderKeyId, recipientKeyId, envelopeId),
+        (results.last as List).cast<Map<String, Object?>>(),
+      ),
+    );
+  }
+
   static Future<void> recordOutcomeInTransaction(
     DatabaseExecutor txn, {
+    Batch? batch,
+    RelayPriorOutcome? priorOutcome,
+    bool stampAfterBusinessWrites = false,
     required String senderKeyId,
     required String recipientKeyId,
     required String envelopeId,
@@ -755,6 +1002,7 @@ class AndroidRelayHaStore {
     required int receivedAt,
     String outcome = 'delivered',
     String reasonCode = '',
+    Never Function()? onPreviouslyRejected,
   }) async {
     // Streaming/chunked files deliberately have no message-level opaque body.
     // They need the file transaction to resolve individual part descriptors.
@@ -794,13 +1042,26 @@ class AndroidRelayHaStore {
           .replaceAll('=', ''),
       'result_sequence': '1',
     };
-    final rows = await txn.query(
-      'relay_ha_result_outbox',
-      where: _identityWhere,
-      whereArgs: _identity(descriptor),
-      limit: 1,
-    );
+    final List<Map<String, Object?>> rows;
+    if (priorOutcome != null &&
+        !priorOutcome._used &&
+        identical(priorOutcome._txn, txn) &&
+        priorOutcome._identity == (senderKeyId, recipientKeyId, envelopeId)) {
+      priorOutcome._used = true;
+      rows = priorOutcome._rows;
+    } else {
+      rows = await txn.query(
+        'relay_ha_result_outbox',
+        columns: _outcomeColumns,
+        where: _identityWhere,
+        whereArgs: _identity(descriptor),
+        limit: 1,
+      );
+    }
     if (rows.isNotEmpty) {
+      // Check an earlier rejection here so the caller can roll back the
+      // whole business transaction without a second SQL read of this row.
+      if (rows.single['outcome'] == 'rejected') onPreviouslyRejected?.call();
       if (rows.single['envelope_sha256'] != hash) {
         throw const FormatException('Incoming HA ID_CONFLICT');
       }
@@ -811,6 +1072,37 @@ class AndroidRelayHaStore {
       descriptor['result_sequence'] =
           (BigInt.parse(rows.single['result_sequence'] as String) + BigInt.one)
               .toString();
+    }
+    if (stampAfterBusinessWrites) {
+      if (batch == null || rows.isNotEmpty || outcome != 'delivered') {
+        throw StateError('Expected a new chat delivery inside a write batch');
+      }
+      // SQLite evaluates both uses of 'now' at the same step, after the
+      // preceding message and replay inserts. Bind all JSON as arguments.
+      // received_at is a decimal string; result_id never includes its value.
+      final fields = jsonEncode(descriptor..remove('received_at'));
+      batch.execute(
+        '''
+        INSERT INTO relay_ha_result_outbox (
+          sender_key_id, recipient_key_id, envelope_id, envelope_sha256,
+          result_sequence, result_id, outcome, descriptor_json, signed_result_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?,
+          ? || strftime('%s', 'now') || substr(strftime('%f', 'now'), 4, 3) || ?,
+          NULL)
+        ''',
+        [
+          senderKeyId,
+          recipientKeyId,
+          envelopeId,
+          hash,
+          descriptor['result_sequence'],
+          descriptor['result_id'],
+          outcome,
+          '${fields.substring(0, fields.length - 1)},"received_at":"',
+          '"}',
+        ],
+      );
+      return;
     }
     final row = <String, Object?>{
       for (final key in [
@@ -826,16 +1118,53 @@ class AndroidRelayHaStore {
       'descriptor_json': jsonEncode(descriptor),
       'signed_result_json': null,
     };
+    // A supplied batch is owned and flushed by the caller inside txn.
+    // The identity, previous outcome and hash have all been checked above.
+    final target = batch ?? txn.batch();
     if (rows.isEmpty) {
-      await txn.insert('relay_ha_result_outbox', row);
+      target.insert('relay_ha_result_outbox', row);
     } else {
-      await txn.update(
+      target.update(
         'relay_ha_result_outbox',
         row,
         where: _identityWhere,
         whereArgs: _identity(descriptor),
       );
     }
+    if (batch == null) await target.commit(noResult: true);
+  }
+
+  /// Flush one envelope's business writes and new delivery in order, then
+  /// return the timestamp actually persisted by SQLCipher. The transaction
+  /// remains open so invalid or late deliveries can still be rolled back.
+  static Future<int> flushChatDelivery(
+    Batch batch, {
+    required String senderKeyId,
+    required String recipientKeyId,
+    required String envelopeId,
+  }) async {
+    batch.query(
+      'relay_ha_result_outbox',
+      columns: ['descriptor_json'],
+      where: _identityWhere,
+      whereArgs: [senderKeyId, recipientKeyId, envelopeId],
+      limit: 1,
+    );
+    final results = await batch.commit();
+    final row = (results.last as List).single as Map;
+    final raw = row['descriptor_json'];
+    if (raw is! String) throw StateError('Missing database receipt');
+    final Object? stamp;
+    try {
+      stamp = _json(raw)['received_at'];
+    } on FormatException {
+      throw StateError('Invalid database receipt');
+    }
+    final value = stamp is String ? int.tryParse(stamp) : null;
+    if (value == null || value <= 0) {
+      throw StateError('Invalid database receipt time');
+    }
+    return value;
   }
 
   Future<Map<String, Object?>?> clusterState(String clusterId) async {

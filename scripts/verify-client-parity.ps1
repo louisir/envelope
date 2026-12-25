@@ -63,7 +63,7 @@ $rustFfi = Read-Text 'crates\envelope-ffi\src\lib.rs'
 $androidFfi = Read-Text 'apps\envelope_app\lib\envelope_native.dart'
 $windowsFfi = Read-Text 'apps\envelope_windows\Envelope.Windows.Core\Native\NativeMethods.cs'
 
-$rustExports = Get-CaptureSet $rustFfi 'pub\s+extern\s+"C"\s+fn\s+(?<name>envelope_ffi_[A-Za-z0-9_]+)'
+$rustExports = Get-CaptureSet $rustFfi 'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(?<name>envelope_ffi_[A-Za-z0-9_]+)'
 $androidImports = Get-CaptureSet $androidFfi '(?<name>envelope_ffi_[A-Za-z0-9_]+)'
 $windowsImports = Get-CaptureSet $windowsFfi 'EntryPoint\s*=\s*"(?<name>envelope_ffi_[A-Za-z0-9_]+)"'
 

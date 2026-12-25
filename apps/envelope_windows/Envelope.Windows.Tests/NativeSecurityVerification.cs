@@ -79,9 +79,15 @@ internal static class NativeSecurityVerification
         var diagnostics = new DiagnosticLogService(paths.Logs);
         await using var engine = new EnvelopeClientEngine(native, stateStore, paths, diagnostics);
         await engine.InitializeAsync();
+        await engine.CreateDeviceLinkRequestAsync();
         await engine.RestoreIdentityAsync("Alice", alicePhrase, replaceExisting: false);
+        Require(engine.State.PendingDeviceLink is null, "legacy restore clears unbound device request");
+        await ExpectAsync<InvalidOperationException>(() => engine.CreateIdentityAsync("Replacing Alice"),
+            "create cannot silently replace an existing identity");
         await engine.ImportHumanVerifiedContactAsync(bobContact, "Bob verified");
 
+        await ExpectAsync<CryptographicException>(() => engine.ExportLocalBackupAsync(bobPhrase),
+            "legacy portable backup rejects a different valid recovery phrase");
         var backupPath = await engine.ExportLocalBackupAsync();
         var backupJson = await File.ReadAllTextAsync(backupPath);
         using (var document = JsonDocument.Parse(backupJson))
@@ -105,7 +111,15 @@ internal static class NativeSecurityVerification
         Require(!vaultText.Contains("Bob verified", StringComparison.Ordinal), "vault has no plaintext contact remark");
 
         await engine.ClearIdentityAsync();
+        await engine.CreateDeviceLinkRequestAsync();
+        engine.State.HaMailboxCursor = "old-identity-mailbox";
+        engine.State.HaDeliveryPollCursor = "old-identity-delivery";
+        engine.State.RecipientResultOutbox.Add(new HaRecipientResultDescriptor(
+            aliceKeyId, bobKeyId, "old-envelope", "digest", HaDeliveryState.Deferred, null, 1, "old", "1"));
         await engine.RestoreLocalBackupAsync(alicePhrase, backupPath);
+        Require(engine.State.PendingDeviceLink is null && engine.State.HaMailboxCursor is null &&
+                engine.State.HaDeliveryPollCursor is null && engine.State.RecipientResultOutbox.Count == 0,
+            "portable restore clears stale pairing, acknowledgements and cursors");
         Require(engine.State.Identity?.KeyId == aliceKeyId, "portable backup identity restore");
         Require(engine.State.Contacts.Any(contact => contact.KeyId == bobKeyId), "portable backup contact restore");
         Require(engine.State.Contacts.Single(contact => contact.KeyId == bobKeyId).HumanVerified,
@@ -285,7 +299,8 @@ internal static class NativeSecurityVerification
         string baselineBackupPath)
     {
         const string verifiedGroupId = "grp-portable-local-trust";
-        const string otherKeyId = "other-portable-member";
+        var other = native.RecoverIdentity("Other", native.GenerateRecoveryPhrase());
+        var otherKeyId = other.KeyId;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var localNamespace = engine.State.CounterNamespace;
         engine.State.NextMessageCounter = WindowsClientState.ComposeCounter(250, localNamespace);
@@ -322,7 +337,7 @@ internal static class NativeSecurityVerification
             verifiedGroupId,
             otherKeyId,
             "Other",
-            "{\"key_id\":\"other-portable-member\"}",
+            native.ContactFromIdentity(other.IdentityJson),
             GroupRole.Member,
             GroupMemberStatus.Active,
             GroupTrustState.Verified,
@@ -338,6 +353,15 @@ internal static class NativeSecurityVerification
         var verifiedPlaintext = native.DecryptLocalBackup(
             RecoveryPhrase.Parse(alicePhrase),
             verifiedEncrypted);
+        var badContact = System.Text.Json.Nodes.JsonNode.Parse(verifiedPlaintext)!;
+        badContact["store"]!["contacts"]![0]!["contact_json"] = native.ContactFromIdentity(other.IdentityJson);
+        var badPath = Path.Combine(root, "mismatched-contact.json");
+        await File.WriteAllTextAsync(badPath, native.EncryptLocalBackup(
+            RecoveryPhrase.Parse(alicePhrase), badContact.ToJsonString()));
+        await ExpectAsync<InvalidDataException>(() => engine.RestoreLocalBackupAsync(alicePhrase, badPath),
+            "backup contact key id mismatch");
+        Require(engine.State.Contacts.Single(contact => contact.KeyId == bobKeyId).ContactJson == bobContact,
+            "rejected backup preserves original contact");
         using (var document = JsonDocument.Parse(verifiedPlaintext))
         {
             var members = document.RootElement.GetProperty("store").GetProperty("group_members")
@@ -520,6 +544,25 @@ internal static class NativeSecurityVerification
 
         var missingChunk = Path.Combine(root, "offline-missing.envelope");
         var lines = await File.ReadAllLinesAsync(sealedPath);
+        foreach (var prefix in new[] { "", lines[0] + "\n" })
+        {
+            var tooLarge = Path.Combine(root, "offline-oversized.envelope");
+            await using (var file = File.Create(tooLarge))
+            {
+                await file.WriteAsync(Encoding.ASCII.GetBytes(prefix));
+                file.SetLength(file.Position + EnvelopeClientEngine.MaximumOfflineEnvelopeLineCharacters + 1L);
+            }
+            await ExpectAsync<InvalidDataException>(() => bobEngine.OpenOfflineEnvelopeFileAsync(tooLarge),
+                "raw file and private manifest line size are bounded");
+        }
+        var manifest = native.DecryptOpaquePayload(bobEngine.State.Identity!.IdentityJson, aliceContact, lines[1]);
+        var badLayout = System.Text.Json.Nodes.JsonNode.Parse(manifest.PayloadBytes)!;
+        badLayout["chunk_size"] = 1;
+        var malformed = native.EncryptOpaqueFile(aliceEngine.State.Identity!.IdentityJson, bobEngine.ExportOwnContactJson(),
+            "manifest.json", manifest.Mime, Encoding.UTF8.GetBytes(badLayout.ToJsonString()), manifest.MessageCounter);
+        await File.WriteAllLinesAsync(missingChunk, new[] { lines[0], malformed.EnvelopeBase64, lines[2] });
+        await ExpectAsync<InvalidDataException>(() => bobEngine.OpenOfflineEnvelopeFileAsync(missingChunk),
+            "signed manifest with inconsistent chunk size is rejected");
         await File.WriteAllLinesAsync(missingChunk, lines.Take(2), new UTF8Encoding(false));
         await ExpectAsync<InvalidDataException>(
             () => bobEngine.OpenOfflineEnvelopeFileAsync(missingChunk),

@@ -7,6 +7,12 @@ namespace Envelope.Windows.Core.Native;
 
 public sealed class EnvelopeNativeClient : IEnvelopeNativeClient
 {
+    public JsonElement MultiDevice(string requestJson)
+    {
+        using var request = new Utf8String(requestJson, sensitive: true);
+        return Invoke<JsonElement>(() => NativeMethods.MultiDevice(request.Pointer));
+    }
+
     public JsonElement HaV2(string requestJson)
     {
         using var request = new Utf8String(requestJson, sensitive: true);

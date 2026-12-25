@@ -206,6 +206,13 @@ class EnvelopeLocalizations {
       ? '备份身份显示名、联系人、群组和同步入口；新备份使用本机身份自加密，不保存恢复词。'
       : 'Backs up display name, contacts, groups, and sync entry. New backups are self-encrypted with the local identity; the recovery phrase is not stored.';
   String get exportLocalBackup => _zh ? '导出本地备份' : 'Export local backup';
+  String get restoreAccountFromPhrase =>
+      _zh ? '使用恢复词恢复账户' : 'Recover account with phrase';
+  String get continueAccountRecovery =>
+      _zh ? '继续上次账户恢复' : 'Continue account recovery';
+  String get accountRecoveryHint => _zh
+      ? '无需备份文件。保持原账户身份，为本机授权新设备；不会恢复全部聊天历史。恢复失败可继续，丢失设备需另行撤销。'
+      : 'No backup file required. Keeps your account and authorizes this device with new keys; full chat history is not restored. Interrupted recovery can be resumed. Revoke lost devices separately.';
   String get restoreLocalBackup =>
       _zh ? '用恢复词从本地备份恢复' : 'Restore from phrase and local backup';
   String get autoBackupTitle => _zh ? '自动备份' : 'Auto backup';

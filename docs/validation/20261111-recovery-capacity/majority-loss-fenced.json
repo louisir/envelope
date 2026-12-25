@@ -1,0 +1,14 @@
+{
+  "head_unchanged": true,
+  "keepalive_stopped": true,
+  "lease_grant_rejected": true,
+  "linearizable_read_rejected": true,
+  "new_term": 6,
+  "old_owner_fenced_after_majority_restore": true,
+  "old_term": 3,
+  "read_millis": 5000,
+  "scan_rejected": true,
+  "timed_out_proposal_committed_after_quorum_return": false,
+  "write_millis": 5002,
+  "write_rejected": true
+}

@@ -1,0 +1,20 @@
+{
+  "canonical_delivery_status_alias": true,
+  "cluster_id": "runtime-1794380767380049200",
+  "controlled_handover": true,
+  "degraded_single_stage": true,
+  "dual_commit_expiry": true,
+  "head": 10,
+  "late_preexpiry_delivery_proof": true,
+  "new_term": 35,
+  "no_quorum_read_rejected": true,
+  "no_quorum_write_rejected": true,
+  "old_term": 3,
+  "other_sender_status_denied_both_paths": true,
+  "p2p_result_without_body": true,
+  "recipient_result": true,
+  "same_id_retry": true,
+  "stage_recovery": true,
+  "staged_result_no_redelivery": true,
+  "two_copy_commit": true
+}

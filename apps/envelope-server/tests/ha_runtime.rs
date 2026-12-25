@@ -8,6 +8,21 @@ use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},process::{Child,Command,Stdio},sync::Arc,time::Duration};
 use tokio::task::JoinHandle;
 
+#[path = "support/three_runtime.rs"]
+mod three_runtime;
+
+#[path = "../src/test_workspace.rs"]
+mod test_workspace;
+
+#[path = "support/multi_device_runtime.rs"]
+mod multi_device;
+
+#[path = "support/tcp_interop.rs"]
+mod tcp_interop;
+
+#[path = "support/acceptance_fixture.rs"]
+mod acceptance_fixture;
+
 struct OwnedProcess(Option<Child>);
 impl OwnedProcess { fn stop(&mut self) { if let Some(mut child)=self.0.take(){let _=child.kill();let _=child.wait();} } }
 impl Drop for OwnedProcess { fn drop(&mut self){self.stop();} }
@@ -16,9 +31,7 @@ impl EtcdCluster {
     fn start()->Result<Self> {
         let executable=std::env::var("ETCD_BIN").context("ETCD_BIN must name an etcd executable")?;
         ensure!(Path::new(&executable).is_file(),"etcd executable missing");
-        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/ha-runtime-test/{stamp}"));
-        std::fs::create_dir_all(&root)?;
+        let (stamp,root)=test_workspace::reserve("ha-runtime-test");
         let reserved=(0..6).map(|_|std::net::TcpListener::bind("127.0.0.1:0")).collect::<std::io::Result<Vec<_>>>()?;
         let ports=reserved.iter().map(|s|s.local_addr().unwrap().port()).collect::<Vec<_>>();
         let endpoints=(0..3).map(|i|format!("http://127.0.0.1:{}",ports[i*2])).collect::<Vec<_>>();
@@ -46,29 +59,69 @@ impl Drop for HttpNode { fn drop(&mut self){for task in &self.tasks {task.abort(
 struct OwnedTasks(Vec<JoinHandle<()>>);
 impl Drop for OwnedTasks { fn drop(&mut self){for task in &self.0 {task.abort();}} }
 
+// Keep both isolated business databases suitable for offline replay after
+// the test driver exits. Only drive application of existing decisions.
+async fn finish_replication(first:&HttpNode,second:&HttpNode)->Result<u64> {
+    let head=first.coordinator.control.snapshot(&[]).await?.head_index;
+    for node in [first,second] {
+        node.coordinator.catch_up(head).await?;
+        ensure!(node.coordinator.store.applied_index().await?==head,"replica did not apply final head");
+        ensure!(node.coordinator.control.snapshot(&[]).await?.head_index==head,"head changed during final verification");
+    }
+    Ok(head)
+}
+
 async fn open_control(endpoints:&[String],config:&ClusterConfigV2)->Result<Control> {
     let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
     loop {
-        if let Ok(control)=Control::connect(endpoints,config,Some(etcd_client::ConnectOptions::default().with_timeout(Duration::from_secs(3)))).await {
-            if control.initialize().await.is_ok(){return Ok(control)}
+        if let Ok(control)=Control::connect(endpoints,config,Some(etcd_client::ConnectOptions::default().with_timeout(Duration::from_secs(3)))).await
+            && control.initialize().await.is_ok()
+        {
+            return Ok(control)
         }
         ensure!(tokio::time::Instant::now()<deadline,"isolated etcd did not become ready");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
-async fn serve_node(root:&Path,config:&ClusterConfigV2,node_id:&str,key:&Identity,admin:&Identity,control:Control,
-    public:tokio::net::TcpListener,internal:tokio::net::TcpListener,peer_url:String)->Result<HttpNode> {
-    let store=V2Store::open(&root.join(format!("{node_id}.sqlite3")),DatabaseIdentity{cluster_id:config.cluster_id.clone(),
-        control_generation:1,node_id:node_id.into(),node_incarnation:format!("{node_id}-disk-1")}).await?;
-    let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?;
-    let coordinator=Arc::new(Coordinator::new(config.clone(),node_id.into(),store,control,client,peer_url,key.signing_secret.clone())?
-        .with_history(&admin.public.signing_public,vec![])?);
-    let state=ApiState{coordinator:coordinator.clone(),development_loopback:true};
-    let url=format!("http://{}",public.local_addr()?);
-    let public_app=public_router(state.clone()); let internal_app=internal_router(state);
-    let tasks=vec![tokio::spawn(async move{axum::serve(public,public_app).await.unwrap()}),
-        tokio::spawn(async move{axum::serve(internal,internal_app).await.unwrap()})];
-    Ok(HttpNode{coordinator,url,tasks})
+async fn serve_pair(
+    etcd: &EtcdCluster,
+    config: &ClusterConfigV2,
+    admin: &Identity,
+    keys: [&Identity; 2],
+    capacity: envelope_server::ha::coordinator::CapacityLimits,
+) -> Result<[HttpNode; 2]> {
+    let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+    let first = bind().await?;
+    let second = bind().await?;
+    let peer1 = format!("http://{}", first.local_addr()?);
+    let peer2 = format!("http://{}", second.local_addr()?);
+    let serve = async |node_id: &str, key: &Identity, internal: tokio::net::TcpListener, peer_url: String| {
+        let control = open_control(&etcd.endpoints, config).await?;
+        let public = bind().await?;
+        let store = V2Store::open(&etcd.root.join(format!("{node_id}.sqlite3")), DatabaseIdentity {
+            cluster_id: config.cluster_id.clone(),
+            control_generation: config.control_generation.0,
+            node_id: node_id.into(),
+            node_incarnation: config.node(node_id)?.node_incarnation.clone(),
+        }).await?;
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?;
+        let coordinator = Arc::new(Coordinator::new(config.clone(), node_id.into(), store, control,
+            client, peer_url, key.signing_secret.clone())?
+            .with_history(&admin.public.signing_public, vec![])?.with_capacity(capacity.clone())?);
+        let state = ApiState { coordinator: coordinator.clone(), development_loopback: true };
+        let url = format!("http://{}", public.local_addr()?);
+        let public_app = tcp_interop::observe_receipts(public_router(state.clone()), node_id);
+        let internal_app = internal_router(state);
+        let tasks = vec![
+            tokio::spawn(async move { axum::serve(public, public_app).await.unwrap() }),
+            tokio::spawn(async move { axum::serve(internal, internal_app).await.unwrap() }),
+        ];
+        Ok::<_, anyhow::Error>(HttpNode { coordinator, url, tasks })
+    };
+    Ok([
+        serve("S1", keys[0], first, peer2).await?,
+        serve("S2", keys[1], second, peer1).await?,
+    ])
 }
 fn request(config:&ClusterConfigV2,actor:&Identity,kind:RequestKind,operation:&str,body:Value)->Result<SignedRequest> {
     let bytes=serde_json::to_vec(&body)?;
@@ -109,12 +162,7 @@ async fn full_runtime_commit_results_switch_and_no_quorum()->Result<()> {
             BusinessNode{node_id:"S2".into(),public_url:"https://s2.example.test/".into(),signing_public:key2.public.signing_public.clone(),node_incarnation:"S2-disk-1".into()}],
         control_node_ids:vec!["Q".into(),"S1".into(),"S2".into()],issued_at:(now_ms()-1000).into(),not_after:(now_ms()+3_600_000).into(),signature:String::new()};
     config.sign(&admin.signing_secret)?;
-    let control1=open_control(&etcd.endpoints,&config).await?; let control2=open_control(&etcd.endpoints,&config).await?;
-    let public1=tokio::net::TcpListener::bind("127.0.0.1:0").await?; let public2=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let internal1=tokio::net::TcpListener::bind("127.0.0.1:0").await?; let internal2=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let peer1=format!("http://{}",internal1.local_addr()?); let peer2=format!("http://{}",internal2.local_addr()?);
-    let s1=serve_node(&etcd.root,&config,"S1",&key1,&admin,control1,public1,internal1,peer2).await?;
-    let s2=serve_node(&etcd.root,&config,"S2",&key2,&admin,control2,public2,internal2,peer1).await?;
+    let [s1,s2]=serve_pair(&etcd,&config,&admin,[&key1,&key2],Default::default()).await?;
     let old=Arc::new(s1.coordinator.control.try_acquire("S1","S1-disk-1","runtime-session-one-000001").await?.context("initial leader missing")?);
     *s1.coordinator.session.write().await=Some(old.clone());
     ensure!(s1.coordinator.control.publish_ready(&old,0,ServiceMode::Normal).await?,"initial readiness");
@@ -179,6 +227,21 @@ async fn full_runtime_commit_results_switch_and_no_quorum()->Result<()> {
     expiry_body["binding"]=serde_json::to_value(&expiry_binding)?;
     let expiry_store=request(&config,&alice,RequestKind::StoreEnvelope,&expiry_binding.operation_id,expiry_body)?;
     post(&http,&s1,"envelopes",&expiry_store).await?;
+    // A reused operation ID must leave no quorum-inbox proof behind. A
+    // rejected ID must neither suppress a pull nor prevent ordered expiry.
+    let mut duplicate=result.clone();
+    duplicate.envelope_id=expiry_binding.envelope_id.clone();
+    duplicate.envelope_sha256=expiry_binding.envelope_sha256.clone();
+    duplicate.result_id="new-result".into();
+    duplicate.sign(&bob.signing_secret)?;
+    let conflicting=request(&config,&bob,RequestKind::RecordResult,"result-one",json!({"result":duplicate,"recipient_contact":bob.public}))?;
+    ensure!(s1.coordinator.record_result(&conflicting).await.is_err());
+    ensure!(s1.coordinator.result_for(&expiry_binding).await?.is_none(),"conflicting operation poisoned result inbox");
+    duplicate.received_at=expiry_binding.not_after;
+    duplicate.sign(&bob.signing_secret)?;
+    let after_deadline=request(&config,&bob,RequestKind::RecordResult,"result-at-deadline",json!({"result":duplicate,"recipient_contact":bob.public}))?;
+    ensure!(s1.coordinator.record_result(&after_deadline).await.is_err(),"accepted delivery at deadline");
+    ensure!(s1.coordinator.result_for(&expiry_binding).await?.is_none());
     tokio::time::sleep(Duration::from_millis(1900)).await;
     s1.coordinator.expire_due("",100).await?;
     let expiry_receipt=s1.coordinator.receipt_for(&expiry_binding).await?;
@@ -190,6 +253,12 @@ async fn full_runtime_commit_results_switch_and_no_quorum()->Result<()> {
     post(&http,&s1,&format!("mailbox/{}/results",bob.public.key_id),&late_request).await?;
     let verified_late=s1.coordinator.result_for(&expiry_binding).await?.context("late valid proof was lost")?;
     verified_late.verify(&bob.public,&expiry_binding)?;
+    late.result_sequence=2.into();
+    late.result_id="second-late-proof".into();
+    late.sign(&bob.signing_secret)?;
+    let repeated_late=request(&config,&bob,RequestKind::RecordResult,"second-late-proof",json!({"result":late,"recipient_contact":bob.public}))?;
+    ensure!(s1.coordinator.record_result(&repeated_late).await.is_err(),"accepted conflicting second late delivery");
+    ensure!(s1.coordinator.result_for(&expiry_binding).await?==Some(verified_late));
     // Data-peer loss retains only an explicitly staged body and independently
     // quorum-persisted recipient proof. Restore must replicate proof first.
     s2.tasks[1].abort();tokio::time::sleep(Duration::from_millis(100)).await;
@@ -211,7 +280,7 @@ async fn full_runtime_commit_results_switch_and_no_quorum()->Result<()> {
     let recovery_tasks=OwnedTasks(vec![tokio::spawn(async move{axum::serve(recovered_listener,recovered_app).await.unwrap()}),s1.coordinator.start()]);
     let deadline=tokio::time::Instant::now()+Duration::from_secs(20);
     loop {
-        if s1.coordinator.receipt_for(&staged_binding).await.is_ok() {break}
+        if s1.coordinator.receipt_for(&staged_binding).await.is_ok_and(|r|r.storage_state==StorageState::Replicated) {break}
         ensure!(tokio::time::Instant::now()<deadline,"staged body did not reconcile after peer restoration");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -260,19 +329,16 @@ async fn automatic_runtime_election_after_session_shutdown_recovers_mailbox()->R
             node_incarnation:format!("S{}-disk-1",i+1)}).collect(),control_node_ids:vec!["Q".into(),"S1".into(),"S2".into()],
         issued_at:(now_ms()-1000).into(),not_after:(now_ms()+3_600_000).into(),signature:String::new()};
     config.sign(&admin.signing_secret)?;
-    let control1=open_control(&etcd.endpoints,&config).await?; let control2=open_control(&etcd.endpoints,&config).await?;
-    let public1=tokio::net::TcpListener::bind("127.0.0.1:0").await?; let public2=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let internal1=tokio::net::TcpListener::bind("127.0.0.1:0").await?; let internal2=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let peer1=format!("http://{}",internal1.local_addr()?); let peer2=format!("http://{}",internal2.local_addr()?);
-    let nodes=[serve_node(&etcd.root,&config,"S1",&keys[0],&admin,control1,public1,internal1,peer2).await?,
-        serve_node(&etcd.root,&config,"S2",&keys[1],&admin,control2,public2,internal2,peer1).await?];
+    let nodes=serve_pair(&etcd,&config,&admin,[&keys[0],&keys[1]],Default::default()).await?;
     let loops=OwnedTasks(nodes.iter().map(|node|node.coordinator.start()).collect());
     let deadline=tokio::time::Instant::now()+Duration::from_secs(20);
     let (leader_index,term)=loop {
         let mut leader=None;
         for (index,node) in nodes.iter().enumerate() {
-            if let Ok(status)=node.coordinator.status("initial-election-challenge".into()).await {
-                if status.role==NodeRole::Leader && status.ready && status.mode==ServiceMode::Normal {leader=Some((index,status.leader_term.0));}
+            if let Ok(status)=node.coordinator.status("initial-election-challenge".into()).await
+                && status.role==NodeRole::Leader && status.ready && status.mode==ServiceMode::Normal
+            {
+                leader=Some((index,status.leader_term.0));
             }
         }
         if let Some(leader)=leader {break leader}
@@ -294,8 +360,10 @@ async fn automatic_runtime_election_after_session_shutdown_recovers_mailbox()->R
     *nodes[leader_index].coordinator.session.write().await=None;
     let survivor=&nodes[1-leader_index];
     let elected=loop {
-        if let Ok(status)=survivor.coordinator.status("automatic-switch-challenge".into()).await {
-            if status.role==NodeRole::Leader && status.ready && status.leader_term.0>term {break status}
+        if let Ok(status)=survivor.coordinator.status("automatic-switch-challenge".into()).await
+            && status.role==NodeRole::Leader && status.ready && status.leader_term.0>term
+        {
+            break status
         }
         ensure!(failed_at.elapsed()<Duration::from_secs(60),"automatic failover exceeded 60 seconds");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -309,3 +377,6 @@ async fn automatic_runtime_election_after_session_shutdown_recovers_mailbox()->R
         "replicated_body_preserved":true,"session_drop_revokes_lease":true,"fault":"runtime_session_shutdown"}))?)?;
     println!("Automatic runtime evidence: {}",etcd.root.display()); Ok(())
 }
+
+#[path = "support/quota_runtime.rs"]
+mod quota;

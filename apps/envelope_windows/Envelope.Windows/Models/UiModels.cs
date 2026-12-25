@@ -4,7 +4,15 @@ public sealed record IdentityUiModel(
     string DisplayName,
     string KeyId,
     string Fingerprint,
-    bool IsReady);
+    bool IsReady,
+    bool IsMultiDevice = false,
+    bool CanApproveDevices = false,
+    string? DeviceKeyId = null)
+{
+    public string SessionKeyId => DeviceKeyId ?? KeyId;
+    public string Initial => string.IsNullOrWhiteSpace(DisplayName)
+        ? "E" : System.Globalization.StringInfo.GetNextTextElement(DisplayName.Trim()).ToUpperInvariant();
+}
 
 public sealed record ContactUiModel(
     string Id,
@@ -23,7 +31,7 @@ public sealed record ContactUiModel(
         get
         {
             var value = string.IsNullOrWhiteSpace(DisplayName) ? "?" : DisplayName.Trim();
-            return value.Length == 1 ? value : value[..1].ToUpperInvariant();
+            return System.Globalization.StringInfo.GetNextTextElement(value).ToUpperInvariant();
         }
     }
 }
@@ -60,6 +68,7 @@ public sealed record MessageUiModel(
 {
     public bool HasAttachment =>
         !string.IsNullOrWhiteSpace(AttachmentName) || !string.IsNullOrWhiteSpace(AttachmentPath);
+    public string TimestampLabel => ChatTimestampFormatter.Format(Timestamp);
 }
 
 public sealed record ConversationUiModel(
@@ -77,12 +86,13 @@ public sealed record ConversationUiModel(
     bool HasEarlierMessages = false,
     int TotalMessageCount = 0)
 {
+    public string LastActivityLabel => ChatTimestampFormatter.Format(LastActivity);
     public string Initials
     {
         get
         {
             var value = string.IsNullOrWhiteSpace(DisplayName) ? "?" : DisplayName.Trim();
-            return value.Length == 1 ? value : value[..1].ToUpperInvariant();
+            return System.Globalization.StringInfo.GetNextTextElement(value).ToUpperInvariant();
         }
     }
 }
@@ -102,7 +112,8 @@ public sealed record SettingsUiModel(
     string BackupRetention,
     string SyncEntry,
     DateTimeOffset? LastSyncAt,
-    DateTimeOffset? LastBackupAt);
+    DateTimeOffset? LastBackupAt,
+    bool UsesHaRelay = false);
 
 public sealed record UiWorkspaceSnapshot(
     IdentityUiModel? Identity,
@@ -113,6 +124,7 @@ public sealed record UiWorkspaceSnapshot(
     string? SigningFingerprint,
     bool ServicesConnected)
 {
+    public long ProjectionVersion { get; init; }
     public static UiWorkspaceSnapshot Empty { get; } = new(
         null,
         Array.Empty<ContactUiModel>(),

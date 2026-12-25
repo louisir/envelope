@@ -6,6 +6,7 @@ param(
     [string]$Runtime = 'win-x64',
     [string]$AppVersion = '',
     [string]$BuildName = '',
+    [object]$BuildMetadata = $null,
     [ValidatePattern('^[A-Za-z0-9.-]*$')]
     [string]$PackageSuffix = '',
     [switch]$SelfContained,
@@ -22,33 +23,22 @@ $verificationProject = Join-Path $repoRoot 'apps\envelope_windows\Envelope.Windo
 $uiVerificationProject = Join-Path $repoRoot 'apps\envelope_windows\Envelope.Windows.UiTests\Envelope.Windows.UiTests.csproj'
 $nativeDll = Join-Path $repoRoot 'target\release\envelope_ffi.dll'
 $portableRoot = Join-Path $repoRoot 'target\portable'
-$publishDir = Join-Path $portableRoot "Envelope-$Runtime"
-if ($PackageSuffix) { $publishDir = "$publishDir-$PackageSuffix" }
+. (Join-Path $PSScriptRoot 'client-build-version.ps1')
+$BuildMetadata = Resolve-ClientBuildVersion -RepoRoot $repoRoot -Platform Windows -AppVersion $AppVersion -BuildMetadata $BuildMetadata
+$AppVersion = $BuildMetadata.AppVersion
+if ($BuildName -and $BuildName -cne $AppVersion) { throw 'BuildName must equal the complete AppVersion.' }
+$BuildName = $AppVersion
+if (-not $PackageSuffix) { $PackageSuffix = $AppVersion }
+$publishDir = Join-Path $portableRoot "Envelope-$Runtime-$PackageSuffix"
 $archivePath = "$publishDir.zip"
 $archiveHashPath = "$archivePath.sha256"
-
-if ([string]::IsNullOrWhiteSpace($AppVersion)) {
-    $AppVersion = "v1.0.1.$((Get-Date).ToString('yyyyMMddHHmmss.fff'))"
-}
-if ([string]::IsNullOrWhiteSpace($BuildName)) {
-    $candidateBuildName = $AppVersion.Trim()
-    if ($candidateBuildName.StartsWith('v', [System.StringComparison]::OrdinalIgnoreCase)) {
-        $candidateBuildName = $candidateBuildName.Substring(1)
-    }
-    $BuildName = if ($candidateBuildName -match '^(\d+\.\d+\.\d+)') {
-        $Matches[1]
-    } else {
-        '1.0.1'
-    }
-}
-if ($BuildName -notmatch '^\d+\.\d+\.\d+$') {
-    throw "Windows BuildName must be a numeric major.minor.patch value: $BuildName"
-}
+$numericVersion = $BuildMetadata.WindowsVersion
 $versionArguments = @(
-    "-p:Version=$BuildName",
-    "-p:AssemblyVersion=${BuildName}.0",
-    "-p:FileVersion=${BuildName}.0",
-    "-p:InformationalVersion=$AppVersion"
+    "-p:Version=$numericVersion",
+    "-p:AssemblyVersion=${numericVersion}.0",
+    "-p:FileVersion=${numericVersion}.0",
+    "-p:InformationalVersion=$AppVersion",
+    '-p:IncludeSourceRevisionInInformationalVersion=false'
 )
 
 if (-not (Test-Path -LiteralPath $solutionPath -PathType Leaf)) {
@@ -58,7 +48,7 @@ if (-not (Test-Path -LiteralPath $solutionPath -PathType Leaf)) {
 Push-Location $repoRoot
 try {
     & (Join-Path $PSScriptRoot 'sync-windows-brand-assets.ps1')
-    cargo build --release -p envelope-ffi
+    cargo build --release --locked -p envelope-ffi
     if ($LASTEXITCODE -ne 0) { throw "Rust FFI build failed: $LASTEXITCODE" }
 
     dotnet restore $solutionPath --ignore-failed-sources
@@ -104,6 +94,7 @@ try {
     }
     Copy-Item -LiteralPath $nativeDll -Destination (Join-Path $resolvedPublish 'envelope_ffi.dll') -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $resolvedPublish 'LICENSE') -Force
+    $BuildMetadata | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $resolvedPublish 'build-version.json') -Encoding utf8
 
     if ($SelfContained) {
         # Self-contained distributions include the .NET runtime itself. Copy

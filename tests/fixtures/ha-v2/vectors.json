@@ -496,6 +496,92 @@
       "public_key": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
       "signature": "1LHKWFx2cz4rLS6kkMae1P9kn2latMEsxJn7sw9sf9NaPz4QCGrlxZo1xLvdQYigh37kB-hHguFWXjIzppLiCA",
       "signing_bytes_b64": "RW52ZWxvcGVIQS9WMi9Db21taXRSZWNlaXB0AFsyLCJ0ZXN0LWNsdXN0ZXIiLCIxIiwiMSIsIjkwMDcxOTkyNTQ3NDA5OTMiLCI0MiIsIm9wLTEiLCJlYTFiZDdmZDA2NWVlNmVmYmM5MmVlODJiMWNlZmE0ZiIsImQ5YWJiZjAxMjEzM2E4YjVmNjIzNWRmYmRlM2M5MDFhIiwiZW52ZWxvcGUtMSIsIjRiQXpZUE9qeHIxU3RGRWJ3Q2VmQjdPS0d4dTNxeUNkTVlNX2RoZmlkaTgiLCIxNzkwMDAwMDYwMDAwIiwicmVwbGljYXRlZCIsImV4cGlyZWQiLFtbWzIsInRlc3QtY2x1c3RlciIsIjEiLCIxIiwiOTAwNzE5OTI1NDc0MDk5MyIsImF0dGVtcHQtMSIsIm9wLTEiLCJlYTFiZDdmZDA2NWVlNmVmYmM5MmVlODJiMWNlZmE0ZiIsIjhDWm9faWRHb1M4SU9qX2lkVi04S1RIc0x2YlVrT0EwckVJQ1BlU0wwaXMiLCJFblN4UThjMmVkcVJPVlZIOUx6Xzl2c1B4R3kweFhQcl9PRVgtaW9MSG9zIiwiUzEiLCJTMS1kaXNrLTEiXSwiejVUM0RZd0tZWkt6Um1wa1NCZGdlNUd6eEdpcjltNURIR0NDOXdsSzcyZFdJTVczX2NEdE84dW5HX0VRa0lHVFBsNVc5enVHcnFPZ2tYUklLTWRIQmciXSxbWzIsInRlc3QtY2x1c3RlciIsIjEiLCIxIiwiOTAwNzE5OTI1NDc0MDk5MyIsImF0dGVtcHQtMSIsIm9wLTEiLCJlYTFiZDdmZDA2NWVlNmVmYmM5MmVlODJiMWNlZmE0ZiIsIjhDWm9faWRHb1M4SU9qX2lkVi04S1RIc0x2YlVrT0EwckVJQ1BlU0wwaXMiLCJFblN4UThjMmVkcVJPVlZIOUx6Xzl2c1B4R3kweFhQcl9PRVgtaW9MSG9zIiwiUzIiLCJTMi1kaXNrLTEiXSwieW01WW1JNDluSlNCOV9nZmZyZ3hxLU9NQVR1bzhoYmw3WGo5emQzOTd5Tmg2V2lRUU1fbDdSaWpObm41cWlUbUNScWRkS0VDdFRsdzlkdEFmWlhQQnciXV0sbnVsbCwiUzEiLCIxIiwiMSIsbnVsbCxbImV4cGlyZS1vcGVyYXRpb24tMSIsIjEiLCIxNzkwMDAwMDYwMDAwIiwiNDMiLFtbWzIsInRlc3QtY2x1c3RlciIsIjEiLCIxIiwiOTAwNzE5OTI1NDc0MDk5MyIsImV4cGlyZS1hdHRlbXB0LTEiLCJleHBpcmUtb3BlcmF0aW9uLTEiLCJzeXN0ZW06ZXhwaXJ5OnRlc3QtY2x1c3RlciIsIlJDWVRLazZXdEd2YVV6ZkluTWhLRXpua1BhT0NCYlBnREVmR2RGdl85Z0UiLCJXZkpkYVVGOE5rMEN2Y2hQSV9ZTE9mZk1ZUV9Ua2ozclU1MklPdzhjajJvIiwiUzEiLCJTMS1kaXNrLTEiXSwiWVJyOWk3SzJSUlBUWEk0ZXBHY0tkZDlZanRVZmNmbzRqZENOcFhWX0ZsbWM3QjRxNHRJMUhfRVRFYVFiM3BrNDh6aUxtdVVNZjZ0U1RkZWFya3NxREEiXSxbWzIsInRlc3QtY2x1c3RlciIsIjEiLCIxIiwiOTAwNzE5OTI1NDc0MDk5MyIsImV4cGlyZS1hdHRlbXB0LTEiLCJleHBpcmUtb3BlcmF0aW9uLTEiLCJzeXN0ZW06ZXhwaXJ5OnRlc3QtY2x1c3RlciIsIlJDWVRLazZXdEd2YVV6ZkluTWhLRXpua1BhT0NCYlBnREVmR2RGdl85Z0UiLCJXZkpkYVVGOE5rMEN2Y2hQSV9ZTE9mZk1ZUV9Ua2ozclU1MklPdzhjajJvIiwiUzIiLCJTMi1kaXNrLTEiXSwiNkdVQkJJMU9YMVdrWTZaMDlmakVERm9DWmEybk0wUU0yaUxVUG1adjJGUlZUdjFNcGkyRnVNdHFrRE5WOEttUW1JcmhMMXVjNTZpYWo1dHMwR1JPQVEiXV0sbnVsbF1d"
+    },
+    {
+      "canonical_json": "[2,\"test-cluster\",\"1\",\"1\",\"9007199254740993\",null,\"op-1\",\"ea1bd7fd065ee6efbc92ee82b1cefa4f\",\"d9abbf012133a8b5f6235dfbde3c901a\",\"envelope-1\",\"4bAzYPOjxr1StFEbwCefB7OKGxu3qyCdMYM_dhfidi8\",\"1790000060000\",\"staged_single\",\"expired\",[[[2,\"test-cluster\",\"1\",\"1\",\"9007199254740993\",\"attempt-1\",\"op-1\",\"ea1bd7fd065ee6efbc92ee82b1cefa4f\",\"8CZo_idGoS8IOj_idV-8KTHsLvbUkOA0rEICPeSL0is\",\"EnSxQ8c2edqROVVH9Lz_9vsPxGy0xXPr_OEX-ioLHos\",\"S1\",\"S1-disk-1\"],\"z5T3DYwKYZKzRmpkSBdge5GzxGir9m5DHGCC9wlK72dWIMW3_cDtO8unG_EQkIGTPl5W9zuGrqOgkXRIKMdHBg\"]],\"12\",\"S1\",\"1\",\"1\",null,[\"expire-operation-1\",\"0\",\"1790000060000\",\"43\",[[[2,\"test-cluster\",\"1\",\"1\",\"9007199254740993\",\"expire-attempt-1\",\"expire-operation-1\",\"system:expiry:test-cluster\",\"G3RM6dO41cMYrOyM7wCPN4o0o4kr4Z1eUZ06pxAKA_o\",\"WfJdaUF8Nk0CvchPI_YLOffMYQ_Tkj3rU52IOw8cj2o\",\"S1\",\"S1-disk-1\"],\"Zn-E7ix-FWSoWbW1B_hbqpXAFpv_zCNQu8Cr6bHe9O0sLhStRkM3aTZ0oR5c8vD9ARTnxbRuN60lIM6_r9noCw\"],[[2,\"test-cluster\",\"1\",\"1\",\"9007199254740993\",\"expire-attempt-1\",\"expire-operation-1\",\"system:expiry:test-cluster\",\"G3RM6dO41cMYrOyM7wCPN4o0o4kr4Z1eUZ06pxAKA_o\",\"WfJdaUF8Nk0CvchPI_YLOffMYQ_Tkj3rU52IOw8cj2o\",\"S2\",\"S2-disk-1\"],\"aLyF9bclE1Y3vxUT3hw8PFAxl_nSDHpexEp6ZudGZWScSDv09GIgnXaeqBgYPdp0Ys3njNbLvBpw6f-7OEODAw\"]],null]]",
+      "document": {
+        "cluster_id": "test-cluster",
+        "commit_index": null,
+        "config_epoch": "1",
+        "control_generation": "1",
+        "delivery_state": "expired",
+        "envelope_id": "envelope-1",
+        "envelope_sha256": "4bAzYPOjxr1StFEbwCefB7OKGxu3qyCdMYM_dhfidi8",
+        "expiry_evidence": {
+          "commit_index": "43",
+          "expected_object_version": "0",
+          "expired_at": "1790000060000",
+          "operation_id": "expire-operation-1",
+          "proof_config": null,
+          "replica_evidence": [
+            {
+              "actor_id": "system:expiry:test-cluster",
+              "attempt_id": "expire-attempt-1",
+              "cluster_id": "test-cluster",
+              "config_epoch": "1",
+              "control_generation": "1",
+              "leader_term": "9007199254740993",
+              "logical_hash": "G3RM6dO41cMYrOyM7wCPN4o0o4kr4Z1eUZ06pxAKA_o",
+              "node_id": "S1",
+              "node_incarnation": "S1-disk-1",
+              "operation_id": "expire-operation-1",
+              "payload_hash": "WfJdaUF8Nk0CvchPI_YLOffMYQ_Tkj3rU52IOw8cj2o",
+              "protocol_version": 2,
+              "signature": "Zn-E7ix-FWSoWbW1B_hbqpXAFpv_zCNQu8Cr6bHe9O0sLhStRkM3aTZ0oR5c8vD9ARTnxbRuN60lIM6_r9noCw"
+            },
+            {
+              "actor_id": "system:expiry:test-cluster",
+              "attempt_id": "expire-attempt-1",
+              "cluster_id": "test-cluster",
+              "config_epoch": "1",
+              "control_generation": "1",
+              "leader_term": "9007199254740993",
+              "logical_hash": "G3RM6dO41cMYrOyM7wCPN4o0o4kr4Z1eUZ06pxAKA_o",
+              "node_id": "S2",
+              "node_incarnation": "S2-disk-1",
+              "operation_id": "expire-operation-1",
+              "payload_hash": "WfJdaUF8Nk0CvchPI_YLOffMYQ_Tkj3rU52IOw8cj2o",
+              "protocol_version": 2,
+              "signature": "aLyF9bclE1Y3vxUT3hw8PFAxl_nSDHpexEp6ZudGZWScSDv09GIgnXaeqBgYPdp0Ys3njNbLvBpw6f-7OEODAw"
+            }
+          ]
+        },
+        "issuer_config_epoch": "1",
+        "issuer_control_generation": "1",
+        "leader_term": "9007199254740993",
+        "node_id": "S1",
+        "node_signature": "0hN_mKWhHl9eEqSE9uJIdy3ZbEqi6sLkX3aU65LZavRKsHzjGjW6V6yIhMLZqx9DtLEurIkXDgF7pVPTXOwdAA",
+        "not_after": "1790000060000",
+        "operation_id": "op-1",
+        "proof_config": null,
+        "protocol_version": 2,
+        "recipient_key_id": "d9abbf012133a8b5f6235dfbde3c901a",
+        "replica_evidence": [
+          {
+            "actor_id": "ea1bd7fd065ee6efbc92ee82b1cefa4f",
+            "attempt_id": "attempt-1",
+            "cluster_id": "test-cluster",
+            "config_epoch": "1",
+            "control_generation": "1",
+            "leader_term": "9007199254740993",
+            "logical_hash": "8CZo_idGoS8IOj_idV-8KTHsLvbUkOA0rEICPeSL0is",
+            "node_id": "S1",
+            "node_incarnation": "S1-disk-1",
+            "operation_id": "op-1",
+            "payload_hash": "EnSxQ8c2edqROVVH9Lz_9vsPxGy0xXPr_OEX-ioLHos",
+            "protocol_version": 2,
+            "signature": "z5T3DYwKYZKzRmpkSBdge5GzxGir9m5DHGCC9wlK72dWIMW3_cDtO8unG_EQkIGTPl5W9zuGrqOgkXRIKMdHBg"
+          }
+        ],
+        "sender_key_id": "ea1bd7fd065ee6efbc92ee82b1cefa4f",
+        "staged_guard_revision": "12",
+        "storage_state": "staged_single"
+      },
+      "kind": "CommitReceipt",
+      "name": "expired_staged_commit_receipt",
+      "public_key": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+      "signature": "0hN_mKWhHl9eEqSE9uJIdy3ZbEqi6sLkX3aU65LZavRKsHzjGjW6V6yIhMLZqx9DtLEurIkXDgF7pVPTXOwdAA",
+      "signing_bytes_b64": "RW52ZWxvcGVIQS9WMi9Db21taXRSZWNlaXB0AFsyLCJ0ZXN0LWNsdXN0ZXIiLCIxIiwiMSIsIjkwMDcxOTkyNTQ3NDA5OTMiLG51bGwsIm9wLTEiLCJlYTFiZDdmZDA2NWVlNmVmYmM5MmVlODJiMWNlZmE0ZiIsImQ5YWJiZjAxMjEzM2E4YjVmNjIzNWRmYmRlM2M5MDFhIiwiZW52ZWxvcGUtMSIsIjRiQXpZUE9qeHIxU3RGRWJ3Q2VmQjdPS0d4dTNxeUNkTVlNX2RoZmlkaTgiLCIxNzkwMDAwMDYwMDAwIiwic3RhZ2VkX3NpbmdsZSIsImV4cGlyZWQiLFtbWzIsInRlc3QtY2x1c3RlciIsIjEiLCIxIiwiOTAwNzE5OTI1NDc0MDk5MyIsImF0dGVtcHQtMSIsIm9wLTEiLCJlYTFiZDdmZDA2NWVlNmVmYmM5MmVlODJiMWNlZmE0ZiIsIjhDWm9faWRHb1M4SU9qX2lkVi04S1RIc0x2YlVrT0EwckVJQ1BlU0wwaXMiLCJFblN4UThjMmVkcVJPVlZIOUx6Xzl2c1B4R3kweFhQcl9PRVgtaW9MSG9zIiwiUzEiLCJTMS1kaXNrLTEiXSwiejVUM0RZd0tZWkt6Um1wa1NCZGdlNUd6eEdpcjltNURIR0NDOXdsSzcyZFdJTVczX2NEdE84dW5HX0VRa0lHVFBsNVc5enVHcnFPZ2tYUklLTWRIQmciXV0sIjEyIiwiUzEiLCIxIiwiMSIsbnVsbCxbImV4cGlyZS1vcGVyYXRpb24tMSIsIjAiLCIxNzkwMDAwMDYwMDAwIiwiNDMiLFtbWzIsInRlc3QtY2x1c3RlciIsIjEiLCIxIiwiOTAwNzE5OTI1NDc0MDk5MyIsImV4cGlyZS1hdHRlbXB0LTEiLCJleHBpcmUtb3BlcmF0aW9uLTEiLCJzeXN0ZW06ZXhwaXJ5OnRlc3QtY2x1c3RlciIsIkczUk02ZE80MWNNWXJPeU03d0NQTjRvMG80a3I0WjFlVVowNnB4QUtBX28iLCJXZkpkYVVGOE5rMEN2Y2hQSV9ZTE9mZk1ZUV9Ua2ozclU1MklPdzhjajJvIiwiUzEiLCJTMS1kaXNrLTEiXSwiWm4tRTdpeC1GV1NvV2JXMUJfaGJxcFhBRnB2X3pDTlF1OENyNmJIZTlPMHNMaFN0UmtNM2FUWjBvUjVjOHZEOUFSVG54YlJ1TjYwbElNNl9yOW5vQ3ciXSxbWzIsInRlc3QtY2x1c3RlciIsIjEiLCIxIiwiOTAwNzE5OTI1NDc0MDk5MyIsImV4cGlyZS1hdHRlbXB0LTEiLCJleHBpcmUtb3BlcmF0aW9uLTEiLCJzeXN0ZW06ZXhwaXJ5OnRlc3QtY2x1c3RlciIsIkczUk02ZE80MWNNWXJPeU03d0NQTjRvMG80a3I0WjFlVVowNnB4QUtBX28iLCJXZkpkYVVGOE5rMEN2Y2hQSV9ZTE9mZk1ZUV9Ua2ozclU1MklPdzhjajJvIiwiUzIiLCJTMi1kaXNrLTEiXSwiYUx5RjliY2xFMVkzdnhVVDNodzhQRkF4bF9uU0RIcGV4RXA2WnVkR1pXU2NTRHYwOUdJZ25YYWVxQmdZUGRwMFlzM25qTmJMdkJwdzZmLTdPRU9EQXciXV0sbnVsbF1d"
     }
   ],
   "warning": "Deterministic test identities only. Never use these keys in production."

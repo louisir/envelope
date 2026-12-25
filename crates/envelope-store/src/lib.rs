@@ -1,6 +1,8 @@
 use envelope_core::{Contact, DecryptedOpaquePayload, EncryptedOpaquePayload, Identity};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -24,6 +26,8 @@ pub struct StoreState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReceivedEnvelope {
     pub envelope_id: String,
+    #[serde(default)]
+    pub envelope_sha256: Option<String>,
     pub sender_key_id: String,
     pub message_counter: u64,
     pub imported_at_unix_ms: u128,
@@ -96,6 +100,8 @@ pub enum StoreError {
     UnknownSender(String),
     #[error("unknown recipient {0}")]
     UnknownRecipient(String),
+    #[error("store changed or contains invalid state: {0}")]
+    InvalidState(String),
     #[error("opaque envelope could not be decrypted with any known contact: {0}")]
     NoDecryptingContact(String),
     #[error("invalid opaque envelope: {0}")]
@@ -112,19 +118,60 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+impl StoreState {
+    // A duplicate acknowledgement is only valid for an import whose message and
+    // replay index were committed together. Neither half alone proves delivery.
+    fn validate_inbox(&self) -> Result<()> {
+        let mut by_id = HashMap::new();
+        let mut counters = HashSet::new();
+        for received in &self.received_envelopes {
+            if received.envelope_id.trim().is_empty()
+                || by_id.insert(&received.envelope_id, received).is_some()
+                || !counters.insert((&received.sender_key_id, received.message_counter))
+            {
+                return Err(StoreError::InvalidState(
+                    "invalid received envelope index".into(),
+                ));
+            }
+        }
+        for message in &self.messages {
+            if !matches!(message.direction, MessageDirection::Incoming) {
+                continue;
+            }
+            let received = by_id.remove(&message.envelope_id);
+            if message.recipient_key_id != self.identity.public.key_id
+                || !received.is_some_and(|item| {
+                    item.sender_key_id == message.sender_key_id
+                        && item.message_counter == message.message_counter
+                })
+            {
+                return Err(StoreError::InvalidState(
+                    "incoming message index mismatch".into(),
+                ));
+            }
+        }
+        if !by_id.is_empty() {
+            return Err(StoreError::InvalidState("missing received message".into()));
+        }
+        Ok(())
+    }
+}
+
 impl LocalStore {
     pub fn init(dir: impl AsRef<Path>, display_name: impl Into<String>) -> Result<Self> {
         Self::init_with_identity(dir, Identity::generate(display_name))
     }
 
     pub fn init_with_identity(dir: impl AsRef<Path>, identity: Identity) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
+        identity.validate()?;
+        let dir = std::path::absolute(dir)?;
         let path = store_path(&dir);
-        if path.exists() {
+        fs::create_dir_all(&dir)?;
+        let _lock = lock_store(&dir)?;
+        if path.try_exists()? {
             return Err(StoreError::AlreadyExists(path));
         }
 
-        fs::create_dir_all(&dir)?;
         let state = StoreState {
             version: STORE_VERSION,
             identity,
@@ -135,19 +182,31 @@ impl LocalStore {
             messages: Vec::new(),
         };
         let store = Self { dir, state };
-        store.save()?;
+        store.write_state()?;
         Ok(store)
     }
 
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
+        let dir = std::path::absolute(dir)?;
         let path = store_path(&dir);
-        if !path.exists() {
+        if !path.try_exists()? {
             return Err(StoreError::Missing(path));
         }
 
         let bytes = fs::read(&path)?;
-        let state = serde_json::from_slice(&bytes)?;
+        let state: StoreState = serde_json::from_slice(&bytes)?;
+        if state.version != STORE_VERSION {
+            return Err(StoreError::InvalidState("unsupported version".into()));
+        }
+        state.identity.validate()?;
+        let mut ids = HashSet::new();
+        for contact in &state.contacts {
+            contact.validate()?;
+            if !ids.insert(&contact.key_id) {
+                return Err(StoreError::InvalidState("duplicate contact key".into()));
+            }
+        }
+        state.validate_inbox()?;
         Ok(Self { dir, state })
     }
 
@@ -168,12 +227,25 @@ impl LocalStore {
     }
 
     pub fn find_contact(&self, query: &str) -> Option<&Contact> {
-        self.state.contacts.iter().find(|contact| {
-            contact.key_id == query || contact.display_name.eq_ignore_ascii_case(query)
-        })
+        if let Some(exact) = self.state.contacts.iter().find(|c| c.key_id == query) {
+            return Some(exact);
+        }
+        let mut names = self
+            .state
+            .contacts
+            .iter()
+            .filter(|c| c.display_name.eq_ignore_ascii_case(query));
+        let only = names.next()?;
+        names.next().is_none().then_some(only)
     }
 
     pub fn add_contact(&mut self, contact: Contact) -> Result<bool> {
+        contact.validate()?;
+        self.update(|store| Ok(store.upsert_contact(contact)))
+    }
+
+    fn upsert_contact(&mut self, contact: Contact) -> bool {
+        let added;
         if let Some(existing) = self
             .state
             .contacts
@@ -181,26 +253,61 @@ impl LocalStore {
             .find(|item| item.key_id == contact.key_id)
         {
             *existing = contact;
-            self.save()?;
-            return Ok(false);
+            added = false;
+        } else {
+            self.state.contacts.push(contact);
+            added = true;
         }
-
-        self.state.contacts.push(contact);
         self.state
             .contacts
             .sort_by(|a, b| a.display_name.cmp(&b.display_name));
-        self.save()?;
-        Ok(true)
+        added
     }
 
     pub fn import_opaque_envelope(&mut self, envelope_bytes: &[u8]) -> Result<ImportOutcome> {
+        self.update(|store| store.import_inner(envelope_bytes))
+    }
+
+    fn import_inner(&mut self, envelope_bytes: &[u8]) -> Result<ImportOutcome> {
         let (sender, payload) = self.decrypt_from_known_sender(envelope_bytes)?;
-        if self
+        if payload.envelope_id.trim().is_empty() {
+            return Err(StoreError::InvalidEnvelope("missing envelope ID".into()));
+        }
+        let digest = envelope_core::sha256_hex(envelope_bytes);
+        if let Some(existing) = self
             .state
             .received_envelopes
-            .iter()
-            .any(|item| item.envelope_id == payload.envelope_id)
+            .iter_mut()
+            .find(|item| item.envelope_id == payload.envelope_id)
         {
+            if existing.sender_key_id != payload.sender_key_id
+                || existing.message_counter != payload.message_counter
+                || existing
+                    .envelope_sha256
+                    .as_ref()
+                    .is_some_and(|old| old != &digest)
+            {
+                return Err(StoreError::InvalidEnvelope(
+                    "conflicting envelope ID".into(),
+                ));
+            }
+            let text = payload_text(&payload)?;
+            if !self.state.messages.iter().any(|message| {
+                matches!(message.direction, MessageDirection::Incoming)
+                    && message.envelope_id == payload.envelope_id
+                    && message.conversation_id == payload.conversation_id
+                    && message.sender_key_id == payload.sender_key_id
+                    && message.recipient_key_id == payload.recipient_key_id
+                    && message.message_counter == payload.message_counter
+                    && message.created_at_unix_ms == payload.created_at_unix_ms
+                    && message.payload_type == payload.payload_kind
+                    && message.text == text
+            }) {
+                return Err(StoreError::InvalidEnvelope(
+                    "conflicting stored message".into(),
+                ));
+            }
+            existing.envelope_sha256 = Some(digest);
             return Ok(ImportOutcome::Duplicate {
                 envelope_id: payload.envelope_id,
             });
@@ -233,6 +340,7 @@ impl LocalStore {
 
         self.state.received_envelopes.push(ReceivedEnvelope {
             envelope_id: message.envelope_id.clone(),
+            envelope_sha256: Some(digest),
             sender_key_id: message.sender_key_id.clone(),
             message_counter: message.message_counter,
             imported_at_unix_ms,
@@ -241,8 +349,6 @@ impl LocalStore {
         self.state
             .messages
             .sort_by_key(|message| message.created_at_unix_ms);
-        self.save()?;
-
         Ok(ImportOutcome::Imported(message))
     }
 
@@ -251,11 +357,34 @@ impl LocalStore {
         recipient_query: &str,
         text: &str,
     ) -> Result<OutboundMessage> {
+        self.update(|store| store.outbound_inner(recipient_query, text))
+    }
+
+    fn outbound_inner(&mut self, recipient_query: &str, text: &str) -> Result<OutboundMessage> {
         let recipient = self
             .find_contact(recipient_query)
             .cloned()
             .ok_or_else(|| StoreError::UnknownRecipient(recipient_query.to_string()))?;
-        let counter = self.state.next_message_counter.max(1);
+        let previous = self
+            .state
+            .sent_envelopes
+            .iter()
+            .map(|sent| sent.message_counter)
+            .chain(
+                self.state
+                    .messages
+                    .iter()
+                    .filter(|m| matches!(m.direction, MessageDirection::Outgoing))
+                    .map(|m| m.message_counter),
+            )
+            .max()
+            .unwrap_or(0);
+        let exhausted = || StoreError::InvalidState("message counter exhausted".into());
+        let counter = self
+            .state
+            .next_message_counter
+            .max(previous.checked_add(1).ok_or_else(exhausted)?);
+        let next_counter = counter.checked_add(1).ok_or_else(exhausted)?;
         let envelope =
             envelope_core::encrypt_opaque_text(&self.state.identity, &recipient, text, counter)?;
         let sent_at_unix_ms = now_unix_ms()?;
@@ -273,7 +402,7 @@ impl LocalStore {
             direction: MessageDirection::Outgoing,
         };
 
-        self.state.next_message_counter = counter + 1;
+        self.state.next_message_counter = next_counter;
         self.state.sent_envelopes.push(SentEnvelope {
             envelope_id: message.envelope_id.clone(),
             recipient_key_id: message.recipient_key_id.clone(),
@@ -284,8 +413,6 @@ impl LocalStore {
         self.state
             .messages
             .sort_by_key(|message| message.created_at_unix_ms);
-        self.save()?;
-
         Ok(OutboundMessage {
             recipient,
             envelope,
@@ -313,12 +440,76 @@ impl LocalStore {
         ))
     }
 
-    pub fn save(&self) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let json = serde_json::to_string_pretty(&self.state)?;
-        fs::write(store_path(&self.dir), json)?;
-        Ok(())
+    // A long-lived listener and a sending CLI may both have the store open.
+    // Read under the same lock as the write and expose changes only after commit.
+    fn update<T>(&mut self, mutate: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let _lock = lock_store(&self.dir)?;
+        let mut latest = Self::open(&self.dir)?;
+        if latest.identity().public.key_id != self.identity().public.key_id {
+            return Err(StoreError::InvalidState("identity replaced".into()));
+        }
+        let result = mutate(&mut latest)?;
+        latest.write_state()?;
+        self.state = latest.state;
+        Ok(result)
     }
+
+    pub fn save(&self) -> Result<()> {
+        let _lock = lock_store(&self.dir)?;
+        let current = Self::open(&self.dir)?;
+        if serde_json::to_vec(&current.state)? != serde_json::to_vec(&self.state)? {
+            return Err(StoreError::InvalidState("stale snapshot".into()));
+        }
+        self.write_state()
+    }
+
+    fn write_state(&self) -> Result<()> {
+        let path = store_path(&self.dir);
+        let temporary = self.dir.join(format!(
+            ".store.{}.{}.tmp",
+            std::process::id(),
+            now_nanos()?
+        ));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        let result = (|| -> Result<()> {
+            file.write_all(&serde_json::to_vec_pretty(&self.state)?)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, path)?;
+            #[cfg(unix)]
+            File::open(&self.dir)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
+fn lock_store(dir: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(dir.join(".store.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn now_nanos() -> Result<u128> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StoreError::InvalidSystemTime)?
+        .as_nanos())
 }
 
 pub fn store_path(dir: &Path) -> PathBuf {
@@ -365,6 +556,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_handles_merge_writes_and_cannot_reuse_counters() {
+        let dir = std::env::temp_dir().join(format!("envelope-merge-{}", now_nanos().unwrap()));
+        let mut first = LocalStore::init(&dir, "Alice").unwrap();
+        let second = LocalStore::open(&dir).unwrap();
+        first
+            .add_contact(Identity::generate("Bob").contact())
+            .unwrap();
+        assert!(second.save().is_err());
+        let workers = [first, second].map(|mut store| {
+            std::thread::spawn(move || {
+                store
+                    .create_outbound_text("Bob", "hi")
+                    .unwrap()
+                    .envelope
+                    .message_counter
+            })
+        });
+        let mut counters = workers.map(|worker| worker.join().unwrap());
+        counters.sort();
+        assert_eq!(counters, [1, 2]);
+        let mut current = LocalStore::open(&dir).unwrap();
+        assert_eq!(current.messages().len(), 2);
+        current.state.next_message_counter = 0;
+        current.write_state().unwrap();
+        assert_eq!(
+            current
+                .create_outbound_text("Bob", "three")
+                .unwrap()
+                .envelope
+                .message_counter,
+            3
+        );
+        current.state.next_message_counter = u64::MAX;
+        current.write_state().unwrap();
+        assert!(current.create_outbound_text("Bob", "four").is_err());
+        assert_eq!(current.messages().len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_commit_does_not_acknowledge_an_unsaved_import() {
+        let dir = std::env::temp_dir().join(format!("envelope-retry-{}", now_nanos().unwrap()));
+        let mut store = LocalStore::init(&dir, "Bob").unwrap();
+        let alice = Identity::generate("Alice");
+        store.add_contact(alice.contact()).unwrap();
+        let envelope =
+            envelope_core::encrypt_opaque_text(&alice, &store.contact(), "retry", 1).unwrap();
+        let before = fs::read(store_path(&dir)).unwrap();
+        let failure = store.update(|pending| {
+            let outcome = pending.import_inner(&envelope.envelope_bytes)?;
+            pending.dir = store_path(&dir); // A regular file cannot contain the temporary write.
+            Ok(outcome)
+        });
+        assert!(failure.is_err());
+        assert!(store.messages().is_empty());
+        assert_eq!(fs::read(store_path(&dir)).unwrap(), before);
+        assert!(matches!(
+            store
+                .import_opaque_envelope(&envelope.envelope_bytes)
+                .unwrap(),
+            ImportOutcome::Imported(_)
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_names_do_not_override_explicit_key_ids() {
+        let dir = std::env::temp_dir().join(format!("envelope-names-{}", now_nanos().unwrap()));
+        let mut store = LocalStore::init(&dir, "Alice").unwrap();
+        let bob = Identity::generate("Zed").contact();
+        store
+            .add_contact(Identity::generate(&bob.key_id).contact())
+            .unwrap();
+        store.add_contact(bob.clone()).unwrap();
+        store
+            .add_contact(Identity::generate("zed").contact())
+            .unwrap();
+        assert_eq!(store.find_contact(&bob.key_id), Some(&bob));
+        assert!(store.create_outbound_text("ZED", "ambiguous").is_err());
+        let mut invalid = bob.clone();
+        invalid.key_id = store.contact().key_id;
+        assert!(store.add_contact(invalid).is_err());
+        assert_eq!(store.contacts().len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn duplicate_import_is_detected() {
         let alice = Identity::generate("Alice");
         let bob = Identity::generate("Bob");
@@ -377,18 +655,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mut store = LocalStore {
-            dir: dir.clone(),
-            state: StoreState {
-                version: STORE_VERSION,
-                identity: bob,
-                contacts: vec![alice.contact()],
-                next_message_counter: 1,
-                received_envelopes: Vec::new(),
-                sent_envelopes: Vec::new(),
-                messages: Vec::new(),
-            },
-        };
+        let mut store = LocalStore::init_with_identity(&dir, bob).unwrap();
+        store.add_contact(alice.contact()).unwrap();
 
         assert!(matches!(
             store
@@ -406,6 +674,63 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_imports_commit_once_and_reject_broken_replay_state() {
+        let dir = std::env::temp_dir().join(format!("envelope-inbox-{}", now_nanos().unwrap()));
+        let mut bob = LocalStore::init(&dir, "Bob").unwrap();
+        let alice = Identity::generate("Alice");
+        bob.add_contact(alice.contact()).unwrap();
+        let bytes = envelope_core::encrypt_opaque_text(&alice, &bob.contact(), "hello", 1)
+            .unwrap()
+            .envelope_bytes;
+        let handles = [
+            LocalStore::open(&dir).unwrap(),
+            LocalStore::open(&dir).unwrap(),
+        ];
+        let outcomes = std::thread::scope(|scope| {
+            let workers = handles.map(|mut store| {
+                let bytes = &bytes;
+                scope.spawn(move || store.import_opaque_envelope(bytes).unwrap())
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
+        assert!(matches!(
+            outcomes,
+            [ImportOutcome::Imported(_), ImportOutcome::Duplicate { .. }]
+                | [ImportOutcome::Duplicate { .. }, ImportOutcome::Imported(_)]
+        ));
+        let mut current = LocalStore::open(&dir).unwrap();
+        assert_eq!(current.messages().len(), 1);
+        current.state.received_envelopes[0].envelope_sha256 = None;
+        current.write_state().unwrap();
+        assert!(matches!(
+            bob.import_opaque_envelope(&bytes).unwrap(),
+            ImportOutcome::Duplicate { .. }
+        ));
+        assert_eq!(
+            LocalStore::open(&dir).unwrap().state.received_envelopes[0].envelope_sha256,
+            Some(envelope_core::sha256_hex(&bytes))
+        );
+        let saved = bob.state.clone();
+        for damage in 0..5 {
+            current.state = saved.clone();
+            match damage {
+                0 => current.state.messages.clear(),
+                1 => current.state.received_envelopes.clear(),
+                2 => current.state.messages[0].text = "different".into(),
+                3 => current.state.messages[0].message_counter += 1,
+                _ => current
+                    .state
+                    .received_envelopes
+                    .push(saved.received_envelopes[0].clone()),
+            }
+            current.write_state().unwrap();
+            assert!(bob.import_opaque_envelope(&bytes).is_err());
+            assert_eq!(bob.messages()[0].text, "hello");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reused_message_counter_is_detected() {
         let alice = Identity::generate("Alice");
         let bob = Identity::generate("Bob");
@@ -418,18 +743,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mut store = LocalStore {
-            dir: dir.clone(),
-            state: StoreState {
-                version: STORE_VERSION,
-                identity: bob,
-                contacts: vec![alice.contact()],
-                next_message_counter: 1,
-                received_envelopes: Vec::new(),
-                sent_envelopes: Vec::new(),
-                messages: Vec::new(),
-            },
-        };
+        let mut store = LocalStore::init_with_identity(&dir, bob).unwrap();
+        store.add_contact(alice.contact()).unwrap();
 
         assert!(matches!(
             store.import_opaque_envelope(&first.envelope_bytes).unwrap(),
@@ -456,18 +771,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mut store = LocalStore {
-            dir: dir.clone(),
-            state: StoreState {
-                version: STORE_VERSION,
-                identity: alice,
-                contacts: vec![bob.contact()],
-                next_message_counter: 1,
-                received_envelopes: Vec::new(),
-                sent_envelopes: Vec::new(),
-                messages: Vec::new(),
-            },
-        };
+        let mut store = LocalStore::init_with_identity(&dir, alice).unwrap();
+        store.add_contact(bob.contact()).unwrap();
 
         let first = store.create_outbound_text("Bob", "one").unwrap();
         let second = store.create_outbound_text("Bob", "two").unwrap();

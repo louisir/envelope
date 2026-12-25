@@ -4,7 +4,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bip39::{Language, Mnemonic};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+
+pub mod multidevice;
 
 pub const ENVELOPE_PROTOCOL_VERSION: u16 = 1;
 pub const RECOVERY_WORD_COUNT: usize = 24;
@@ -464,8 +466,16 @@ impl Contact {
             bail!("unsupported Contact version");
         }
         let signing_public = decode_array::<32>(&self.signing_public, "signing_public")?;
-        VerifyingKey::from_bytes(&signing_public).context("invalid Ed25519 verifying key")?;
+        if VerifyingKey::from_bytes(&signing_public)
+            .context("invalid Ed25519 verifying key")?
+            .is_weak()
+        {
+            bail!("invalid Ed25519 verifying key");
+        }
         let agreement_public = decode_array::<32>(&self.agreement_public, "agreement_public")?;
+        if agreement_public == [0; 32] {
+            bail!("invalid X25519 agreement key");
+        }
         let expected_key_id = public_key_id(&signing_public, &agreement_public);
         if self.key_id != expected_key_id {
             bail!("Contact key_id does not match public keys");
@@ -495,6 +505,8 @@ pub fn encrypt_opaque_payload(
     payload_bytes: &[u8],
     message_counter: u64,
 ) -> Result<EncryptedOpaquePayload> {
+    sender.validate()?;
+    recipient.validate()?;
     let signing_key = sender.signing_key()?;
     let recipient_public = recipient.agreement_public()?;
     let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
@@ -502,6 +514,9 @@ pub fn encrypt_opaque_payload(
     let ephemeral_public_bytes = *ephemeral_public.as_bytes();
     let recipient_public_bytes = *recipient_public.as_bytes();
     let shared_secret = ephemeral_secret.diffie_hellman(&recipient_public);
+    if !shared_secret.was_contributory() {
+        bail!("invalid recipient agreement key");
+    }
 
     let mut body = OpaqueEnvelopeBody {
         version: OPAQUE_OFFLINE_ENVELOPE_VERSION,
@@ -593,6 +608,8 @@ pub fn decrypt_opaque_payload(
     if envelope_bytes.len() <= OPAQUE_OFFLINE_ENVELOPE_EPHEMERAL_PUBLIC_BYTES {
         bail!("opaque envelope is too short");
     }
+    recipient.validate()?;
+    sender.validate()?;
 
     let ephemeral_public_bytes: [u8; OPAQUE_OFFLINE_ENVELOPE_EPHEMERAL_PUBLIC_BYTES] =
         envelope_bytes[..OPAQUE_OFFLINE_ENVELOPE_EPHEMERAL_PUBLIC_BYTES]
@@ -604,6 +621,9 @@ pub fn decrypt_opaque_payload(
     let recipient_public = recipient.public.agreement_public()?;
     let recipient_public_bytes = *recipient_public.as_bytes();
     let shared_secret = recipient_secret.diffie_hellman(&ephemeral_public);
+    if !shared_secret.was_contributory() {
+        bail!("invalid ephemeral agreement key");
+    }
     let key = derive_opaque_envelope_key(
         shared_secret.as_bytes(),
         &ephemeral_public_bytes,
@@ -635,12 +655,15 @@ pub fn decrypt_opaque_payload(
     if body.recipient_key_id != recipient.public.key_id {
         bail!("recipient key id does not match local identity");
     }
+    if body.conversation_id != conversation_id(&sender.key_id, &recipient.public.key_id) {
+        bail!("conversation id does not match envelope participants");
+    }
 
     let signature_payload = opaque_signature_payload(&body)?;
     let signature = Signature::from_bytes(&body.signature);
     sender
         .verifying_key()?
-        .verify(&signature_payload, &signature)
+        .verify_strict(&signature_payload, &signature)
         .context("opaque envelope signature verification failed")?;
 
     if body.payload_bytes.len() as u64 != body.original_payload_len {
@@ -687,6 +710,7 @@ pub fn create_intro_bundle(
     capabilities: Vec<String>,
     ttl_seconds: u64,
 ) -> Result<EnvelopeIntroBundle> {
+    identity.validate()?;
     let created_at_unix_ms = now_unix_ms()?;
     let expires_at_unix_ms =
         created_at_unix_ms + u128::from(ttl_seconds.max(1)).saturating_mul(1000);
@@ -711,10 +735,17 @@ pub fn create_intro_bundle(
 }
 
 pub fn verify_intro_bundle(bundle: &EnvelopeIntroBundle) -> Result<Contact> {
+    verify_intro_bundle_at(bundle, now_unix_ms()?)
+}
+
+pub fn verify_intro_bundle_at(bundle: &EnvelopeIntroBundle, now_unix_ms: u128) -> Result<Contact> {
     if bundle.version != ENVELOPE_PROTOCOL_VERSION {
         bail!("unsupported intro bundle version: {}", bundle.version);
     }
-    if bundle.expires_at_unix_ms < now_unix_ms()? {
+    bundle.contact.validate()?;
+    if bundle.expires_at_unix_ms <= bundle.created_at_unix_ms
+        || bundle.expires_at_unix_ms <= now_unix_ms
+    {
         bail!("intro bundle expired");
     }
     let signature_bytes = decode_array::<64>(&bundle.signature, "intro bundle signature")?;
@@ -723,7 +754,7 @@ pub fn verify_intro_bundle(bundle: &EnvelopeIntroBundle) -> Result<Contact> {
     bundle
         .contact
         .verifying_key()?
-        .verify(&payload, &signature)
+        .verify_strict(&payload, &signature)
         .context("intro bundle signature verification failed")?;
     Ok(bundle.contact.clone())
 }
@@ -758,6 +789,10 @@ pub fn sign_device_endpoint_update(
     identity: &Identity,
     update: &mut DeviceEndpointUpdate,
 ) -> Result<()> {
+    identity.validate()?;
+    if update.owner_identity_key_id != identity.public.key_id {
+        bail!("device endpoint update owner does not match identity");
+    }
     let payload = device_endpoint_update_signature_payload(update)?;
     let signature = identity.signing_key()?.sign(&payload);
     update.signature = encode_bytes(&signature.to_bytes());
@@ -782,10 +817,11 @@ pub fn verify_device_endpoint_update_at(
             update.version
         );
     }
+    owner_contact.validate()?;
     if update.owner_identity_key_id != owner_contact.key_id {
         bail!("device endpoint update owner does not match contact");
     }
-    if update.expires_at_unix_ms < now_unix_ms {
+    if update.expires_at_unix_ms <= update.created_at_unix_ms || update.expires_at_unix_ms <= now_unix_ms {
         bail!("device endpoint update expired");
     }
     let signature_bytes =
@@ -794,12 +830,13 @@ pub fn verify_device_endpoint_update_at(
     let payload = device_endpoint_update_signature_payload(update)?;
     owner_contact
         .verifying_key()?
-        .verify(&payload, &signature)
+        .verify_strict(&payload, &signature)
         .context("device endpoint update signature verification failed")?;
     Ok(())
 }
 
 pub fn sign_context_payload(identity: &Identity, context: &str, payload: &[u8]) -> Result<String> {
+    identity.validate()?;
     sign_context_payload_with_secret(&identity.signing_secret, context, payload)
 }
 
@@ -825,12 +862,13 @@ pub fn verify_contact_signature(
     payload: &[u8],
     signature: &str,
 ) -> Result<()> {
+    contact.validate()?;
     let signature_bytes = decode_array::<64>(signature, "signature")?;
     let signature = Signature::from_bytes(&signature_bytes);
     let signed_payload = context_bound_payload(context, payload)?;
     contact
         .verifying_key()?
-        .verify(&signed_payload, &signature)
+        .verify_strict(&signed_payload, &signature)
         .context("signature verification failed")?;
     Ok(())
 }
@@ -845,7 +883,7 @@ pub fn verify_context_payload_with_public(
     let signature = Signature::from_bytes(&signature_bytes);
     let signed_payload = context_bound_payload(context, payload)?;
     verifying_key_from_public(signing_public, "signing_public")?
-        .verify(&signed_payload, &signature)
+        .verify_strict(&signed_payload, &signature)
         .context("signature verification failed")?;
     Ok(())
 }
@@ -855,9 +893,14 @@ pub fn derive_zip_password(
     remote_contact: &Contact,
     bundle_id: &str,
 ) -> Result<String> {
+    local_identity.validate()?;
+    remote_contact.validate()?;
     let local_secret = local_identity.agreement_secret()?;
     let remote_public = remote_contact.agreement_public()?;
     let shared_secret = local_secret.diffie_hellman(&remote_public);
+    if !shared_secret.was_contributory() {
+        bail!("invalid remote agreement key");
+    }
 
     let mut salt_hasher = Sha256::new();
     salt_hasher.update(b"envelope zip bundle salt v1");
@@ -1444,12 +1487,30 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_contact_and_identity_are_rejected_at_protocol_boundaries() {
+        let alice = Identity::generate("Alice");
+        let bob = Identity::generate("Bob");
+        let mut wrong = bob.contact();
+        wrong.key_id = alice.public.key_id.clone();
+        let signature = sign_context_payload(&bob, "test", b"hello").unwrap();
+        assert!(verify_contact_signature(&wrong, "test", b"hello", &signature).is_err());
+        assert!(encrypt_opaque_text(&alice, &wrong, "hello", 1).is_err());
+        let mut broken = alice.clone();
+        broken.agreement_secret = bob.agreement_secret.clone();
+        assert!(create_intro_bundle(&broken, "device", None, vec![], 60).is_err());
+        assert!(sign_context_payload(&broken, "test", b"hello").is_err());
+        let invalid = Contact::new("Bob", bob.signing_key().unwrap().verifying_key().to_bytes(), [0; 32]);
+        assert!(derive_zip_password(&alice, &invalid, "id").is_err());
+    }
+
+    #[test]
     fn device_endpoint_update_signature_round_trip() {
         let alice = Identity::generate("Alice");
         let update =
             create_device_endpoint_update(&alice, "phone-1", "ticket", "session-1", 1, 60).unwrap();
 
         verify_device_endpoint_update(&alice.contact(), &update).unwrap();
+        assert!(verify_device_endpoint_update_at(&alice.contact(), &update, update.expires_at_unix_ms).is_err());
 
         let bob = Identity::generate("Bob");
         assert!(verify_device_endpoint_update(&bob.contact(), &update).is_err());

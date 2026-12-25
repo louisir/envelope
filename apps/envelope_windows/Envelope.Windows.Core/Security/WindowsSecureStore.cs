@@ -1,6 +1,11 @@
+using System.Buffers.Text;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using Envelope.Windows.Core.Diagnostics;
+using Envelope.Windows.Core.Domain;
 using Envelope.Windows.Core.Models;
 
 namespace Envelope.Windows.Core.Security;
@@ -26,8 +31,51 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
         WriteIndented = false,
     };
 
+    // Only the private plaintext immediately consumed by AES-GCM. The inner
+    // string values (including signed JSON) round-trip byte-for-byte. Never
+    // use this encoder for HTML, wire messages, signatures or the outer file.
+    private static readonly JsonSerializerOptions ClientStateWriteOptions = new(JsonOptions)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver { Modifiers = { OmitEmptyHistoryFields } },
+    };
+
+    // Only omit optional fields whose existing v1 constructor default is null.
+    // Never omit false/zero (IsRead and BusinessApplied both default to true),
+    // empty strings, or any part of a non-null signed document.
+    private static void OmitEmptyHistoryFields(JsonTypeInfo info)
+    {
+        foreach (var field in info.Properties)
+        {
+            if ((info.Type == typeof(ChatMessageRecord) &&
+                 field.Name is "attachmentPath" or "attachmentMime" or "attachmentFileName" or
+                     "deliveryDetail" or "logicalMessageId" or "verifiedRecipientResultJson" or
+                     "storageState" or "verifiedDeliveryState") ||
+                (info.Type == typeof(PendingEnvelopeRecord) &&
+                 field.Name is "nextAttemptAtUnixMs" or "lastError" or "recipientContactJson" or
+                     "logicalMessageId" or "lastRoute" or "ha" or "recipientAccountKeyId") ||
+                (info.Type == typeof(HaOutboundState) &&
+                 field.Name is "commitReceiptJson" or "recipientResultJson" or "expiryReceiptJson") ||
+                (info.Type == typeof(HaRecipientResultDescriptor) &&
+                 field.Name is "signedResultJson" or "logicalMessageId" or "lastSentAtUnixMs"))
+                field.ShouldSerialize = static (_, value) => value is not null;
+        }
+    }
+
+    internal Action<VaultSaveTiming>? SaveTimingForVerification { get; set; }
+
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _disposed;
+
+    // Retain a byte count only. A 32 MiB hint for a larger state forces an
+    // extra copy and scrub on every save. Bound the initial rent, not the
+    // allowed state size; VaultBuffer can still grow beyond this hint.
+    internal int ClientStateBufferHint { get; private set; } = 16 * 1024;
+    internal static int NextClientStateBufferHint(int plaintextBytes) =>
+        Math.Min(plaintextBytes, 64 * 1024 * 1024);
+
+    private static bool IsClientStateSlot<T>(string normalizedName) =>
+        typeof(T) == typeof(WindowsClientState) && normalizedName == SecureStateSlots.WindowsClientState;
 
     public WindowsSecureStore(string? storeDirectory = null)
     {
@@ -504,9 +552,14 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
                     GetAdditionalAuthenticatedData(normalizedName));
             }
 
-            return JsonSerializer.Deserialize<T>(plaintext, JsonOptions)
+            var state = JsonSerializer.Deserialize<T>(plaintext, JsonOptions)
                 ?? throw new SecureStoreException(
                     $"Encrypted state '{normalizedName}' contained no JSON value.");
+            // Seed the first save after restart only from an authenticated,
+            // successfully decoded client state, never from an on-disk size.
+            if (IsClientStateSlot<T>(normalizedName))
+                ClientStateBufferHint = NextClientStateBufferHint(plaintext.Length);
+            return state;
         }
         catch (OperationCanceledException)
         {
@@ -549,38 +602,65 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
         CancellationToken cancellationToken)
     {
         byte[]? key = null;
-        byte[]? plaintext = null;
+        var clientState = IsClientStateSlot<T>(normalizedName);
+        var observer = clientState ? SaveTimingForVerification : null;
+        var timing = observer is null ? null : new VaultSaveTiming();
         try
         {
             Directory.CreateDirectory(StoreDirectory);
             key = await LoadMasterKeyUnlockedAsync(createIfMissing: true, cancellationToken)
                 .ConfigureAwait(false);
-            plaintext = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
+            if (timing is not null) timing.PrepareUs = timing.Mark();
+            var options = clientState ? ClientStateWriteOptions : JsonOptions;
+            using var buffer = new VaultBuffer(clientState ? ClientStateBufferHint : 1024);
+            using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = options.Encoder }))
+                JsonSerializer.Serialize(writer, state, options);
+            var length = buffer.WrittenMemory.Length;
+            if (clientState) ClientStateBufferHint = NextClientStateBufferHint(length);
+            if (timing is not null)
+            {
+                timing.SerializeUs = timing.Mark();
+                timing.PlaintextBytes = length;
+            }
             var nonce = RandomNumberGenerator.GetBytes(NonceLength);
             var tag = new byte[TagLength];
-            var ciphertext = new byte[plaintext.Length];
-            using (var aes = new AesGcm(key, TagLength))
+            using (var cipher = new VaultBuffer(length))
             {
-                aes.Encrypt(
-                    nonce,
-                    plaintext,
-                    ciphertext,
-                    tag,
-                    GetAdditionalAuthenticatedData(normalizedName));
-            }
+                var ciphertext = cipher.GetMemory(length)[..length];
+                using (var aes = new AesGcm(key, TagLength))
+                {
+                    aes.Encrypt(
+                        nonce,
+                        buffer.WrittenMemory.Span,
+                        ciphertext.Span,
+                        tag,
+                        GetAdditionalAuthenticatedData(normalizedName));
+                }
 
-            var envelope = new EncryptedStateEnvelope(
-                EnvelopeVersion,
-                Algorithm,
-                Convert.ToBase64String(nonce),
-                Convert.ToBase64String(tag),
-                Convert.ToBase64String(ciphertext));
-            var envelopeBytes = JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions);
+                if (timing is not null)
+                {
+                    timing.EncryptUs = timing.Mark();
+                    timing.CiphertextBytes = ciphertext.Length;
+                }
+                // Wipe the plaintext before reusing its space for the outer
+                // v1 JSON. Slice the ciphertext to its exact length, since
+                // the rental may be larger than the authenticated payload.
+                buffer.Reset(checked(Base64.GetMaxEncodedToUtf8Length(length) + 256));
+                var envelope = new EncryptedStateWriteEnvelope(EnvelopeVersion, Algorithm, nonce, tag, ciphertext);
+                using var writer = new Utf8JsonWriter(buffer);
+                JsonSerializer.Serialize(writer, envelope, JsonOptions);
+            }
+            if (timing is not null)
+            {
+                timing.EncodeUs = timing.Mark();
+                timing.FileBytes = buffer.WrittenMemory.Length;
+            }
             _ = await WriteAtomicAsync(
                     GetStatePath(normalizedName),
-                    envelopeBytes,
+                    buffer.WrittenMemory,
                     overwrite: true,
-                    cancellationToken)
+                    cancellationToken,
+                    timing)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -608,11 +688,12 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
             {
                 CryptographicOperations.ZeroMemory(key);
             }
-
-            if (plaintext is not null)
-            {
-                CryptographicOperations.ZeroMemory(plaintext);
-            }
+        }
+        if (timing is not null)
+        {
+            timing.Complete();
+            try { observer!(timing); }
+            catch { /* A diagnostic failure cannot invalidate a committed save. */ }
         }
     }
 
@@ -685,9 +766,10 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
 
     private static async Task<bool> WriteAtomicAsync(
         string targetPath,
-        byte[] bytes,
+        ReadOnlyMemory<byte> bytes,
         bool overwrite,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        VaultSaveTiming? timing = null)
     {
         var directory = Path.GetDirectoryName(targetPath)
             ?? throw new IOException("Secure-store target has no parent directory.");
@@ -697,22 +779,30 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
             $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
         try
         {
-            await using (var stream = new FileStream(
-                             temporaryPath,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 16 * 1024,
-                             FileOptions.Asynchronous | FileOptions.WriteThrough))
+            await using (var stream = new FileStream(temporaryPath, new FileStreamOptions
             {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = 16 * 1024,
+                Options = FileOptions.Asynchronous | FileOptions.WriteThrough,
+                PreallocationSize = bytes.Length >= 1024 * 1024 ? bytes.Length : 0,
+            }))
+            {
+                if (timing is not null) timing.OpenUs = timing.Mark();
                 await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                if (timing is not null) timing.WriteUs = timing.Mark();
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                if (timing is not null) timing.DrainUs = timing.Mark();
                 stream.Flush(flushToDisk: true);
+                if (timing is not null) timing.FlushUs = timing.Mark();
             }
+            if (timing is not null) timing.CloseUs = timing.Mark();
 
             if (overwrite)
             {
                 File.Move(temporaryPath, targetPath, overwrite: true);
+                if (timing is not null) timing.ReplaceUs = timing.Mark();
             }
             else
             {
@@ -826,6 +916,13 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
         string Nonce,
         string Tag,
         string Ciphertext);
+
+    private sealed record EncryptedStateWriteEnvelope(
+        int Version,
+        string Algorithm,
+        byte[] Nonce,
+        byte[] Tag,
+        ReadOnlyMemory<byte> Ciphertext);
 
     private sealed class ProfileState
     {

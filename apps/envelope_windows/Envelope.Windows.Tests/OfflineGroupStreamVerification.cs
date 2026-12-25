@@ -89,6 +89,7 @@ internal static class OfflineGroupStreamVerification
             await ownerEngine.InitializeAsync();
             await bobEngine.InitializeAsync();
             await carolEngine.InitializeAsync();
+            await VerifySignedControlRecipientsAsync(root, native, owner, bob, carol);
             Configure(ownerEngine.State, owner, group, members);
             Configure(bobEngine.State, bob, group, members);
             Configure(carolEngine.State, carol, group, members);
@@ -232,10 +233,66 @@ internal static class OfflineGroupStreamVerification
         Console.WriteLine("[PASS] Android-compatible group offline stream verification");
     }
 
+    private static async Task VerifySignedControlRecipientsAsync(
+        string root, EnvelopeNativeClient native, IdentitySummary owner, IdentitySummary bob, IdentitySummary carol)
+    {
+        var ownerContact = native.ContactFromIdentity(owner.IdentityJson);
+        var store = new CloningStateStore();
+        EnvelopePaths Paths(string role) => new(
+            Path.Combine(root, role + "-profile"), Path.Combine(root, role + "-local"));
+        await using (var sender = NewEngine(native, store, Paths("controls")))
+        {
+            await sender.InitializeAsync();
+            sender.State.Identity = SecureIdentityRecord.FromSummary(owner);
+            Require(string.IsNullOrWhiteSpace(sender.State.Settings.SyncServiceUrl), "isolated control test");
+            foreach (var peer in new[] { bob, carol })
+                sender.State.Contacts.Add(new StoredContact(peer.KeyId, peer.DisplayName,
+                    native.ContactFromIdentity(peer.IdentityJson)));
+            foreach (var policy in new[] { GroupPolicy.Normal, GroupPolicy.Verified, GroupPolicy.Consensus })
+                await sender.CreateGroupAsync($"Test {policy}", policy, [bob.KeyId, carol.KeyId]);
+        }
+
+        await using var reloaded = NewEngine(native, store, Paths("controls"));
+        await reloaded.InitializeAsync();
+        var records = reloaded.State.PendingEnvelopes;
+        Require(records.Count == 6 && records.Select(r => r.EnvelopeId).Distinct().Count() == 6,
+            "each invite retained both independent envelopes after reload");
+        foreach (var peer in new[] { bob, carol })
+        {
+            var recipientStore = new CloningStateStore();
+            var paths = Paths("inbox-" + peer.KeyId);
+            await using (var recipient = NewEngine(native, recipientStore, paths))
+            {
+                await recipient.InitializeAsync();
+                recipient.State.Identity = SecureIdentityRecord.FromSummary(peer);
+                recipient.State.Contacts.Add(new StoredContact(owner.KeyId, owner.DisplayName, ownerContact));
+                foreach (var record in records.Where(r => r.RecipientKeyId == peer.KeyId))
+                {
+                    var wrong = peer.KeyId == bob.KeyId ? carol : bob;
+                    var rejected = false;
+                    try { native.DecryptOpaquePayload(wrong.IdentityJson, ownerContact, record.EnvelopeBase64); }
+                    catch (EnvelopeNativeException) { rejected = true; }
+                    Require(rejected, "another invited device cannot open this child");
+                    await recipient.ImportEnvelopeAsync(record.EnvelopeBase64, owner.KeyId);
+                }
+            }
+            await using var reopened = NewEngine(native, recipientStore, paths);
+            await reopened.InitializeAsync();
+            Require(reopened.State.Groups.Select(g => g.Policy).ToHashSet().SetEquals(
+                [GroupPolicy.Normal, GroupPolicy.Verified, GroupPolicy.Consensus]), "three policies received");
+            Require(reopened.State.GroupEvents.Count == 3 &&
+                reopened.State.GroupEvents.All(ev => ev.Type == "group_invite" &&
+                    records.Count(r => r.RecipientKeyId == peer.KeyId &&
+                        r.LogicalMessageId == $"group-event:{ev.EventId}") == 1),
+                "all verified invites persisted exactly once");
+        }
+        Console.WriteLine("[PASS] Windows group controls: 3 signed invites, 6 verified deliveries, 6 wrong-key refusals");
+    }
+
     private static EnvelopeClientEngine NewEngine(
         IEnvelopeNativeClient native,
         IClientStateStore store,
-        EnvelopePaths paths) => new(native, store, paths, new DiagnosticLogService(paths.Logs));
+        EnvelopePaths paths) => new(native, store, paths, new DiagnosticLogService(paths.Logs), null, null, null);
 
     private static void Configure(
         WindowsClientState state,

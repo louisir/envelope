@@ -28,6 +28,7 @@ struct StatePaths {
     identity: PathBuf,
     public_contact: PathBuf,
     counter: PathBuf,
+    checkpoint: PathBuf,
     lock: PathBuf,
     requests: PathBuf,
 }
@@ -38,6 +39,7 @@ impl StatePaths {
             identity: root.join("identity.json"),
             public_contact: root.join("public-contact.json"),
             counter: root.join("next-counter"),
+            checkpoint: root.join("counter-checkpoint.json"),
             lock: root.join("state.lock"),
             requests: root.join("requests"),
             root,
@@ -85,6 +87,14 @@ struct StoredResult {
     response: SealResponse,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CounterCheckpoint {
+    sender_key_id: String,
+    reserved_through: u64,
+    completed_requests: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct PublicStatus {
     version: u16,
@@ -129,20 +139,37 @@ fn initialize(paths: &StatePaths) -> Result<()> {
     let lock = open_lock(paths)?;
     lock.lock_exclusive().context("lock robot state")?;
 
-    let identity = if paths.identity.exists() {
+    let has_history =
+        paths.checkpoint.try_exists()? || request_paths(paths)?.next().transpose()?.is_some();
+    let identity = if paths.identity.try_exists()? {
         load_identity(paths)?
     } else {
+        if paths.public_contact.try_exists()? || paths.counter.try_exists()? || has_history {
+            bail!("persistent identity missing from an existing robot state");
+        }
         let identity = Identity::generate("YourTurn persistent robot");
         identity.validate()?;
         atomic_write_json(&paths.identity, &identity)?;
-        atomic_write_json(&paths.public_contact, &identity.contact())?;
         identity
     };
-    if !paths.counter.exists() {
+    if !paths.counter.try_exists()? {
+        if has_history {
+            bail!("message counter missing from an existing robot state");
+        }
         atomic_write(&paths.counter, b"1\n")?;
     }
-    let next_counter = read_counter(paths)?;
-    let completed_requests = completed_request_count(paths)?;
+    let (next_counter, completed_requests) = audit_history(paths, &identity.public)?;
+    if paths.public_contact.try_exists()? {
+        check_contact(paths, &identity.public)?;
+    } else {
+        atomic_write_json(&paths.public_contact, &identity.public)?;
+    }
+    checkpoint(
+        paths,
+        &identity.public,
+        next_counter - 1,
+        completed_requests,
+    )?;
     write_json_stdout(&PublicStatus {
         version: PROTOCOL_VERSION,
         status: "ready",
@@ -156,12 +183,14 @@ fn status(paths: &StatePaths) -> Result<()> {
     let lock = open_lock(paths)?;
     lock.lock_shared().context("lock robot state")?;
     let identity = load_identity(paths)?;
+    check_contact(paths, &identity.public)?;
+    let (next_counter, completed_requests) = audit_history(paths, &identity.public)?;
     write_json_stdout(&PublicStatus {
         version: PROTOCOL_VERSION,
         status: "ready",
         public_contact: identity.contact(),
-        next_counter: read_counter(paths)?,
-        completed_requests: completed_request_count(paths)?,
+        next_counter,
+        completed_requests,
     })
 }
 
@@ -188,17 +217,31 @@ fn seal(paths: &StatePaths, request: SealRequest) -> Result<SealResponse> {
     request.recipient_contact.validate()?;
     let request_bytes = serde_json::to_vec(&request).context("serialize canonical request")?;
     let input_sha256 = sha256_hex(&request_bytes);
-    let request_path = paths.requests.join(format!(
-        "{}.json",
-        sha256_hex(request.request_id.as_bytes())
-    ));
+    let request_path = result_path(paths, &request.request_id);
 
     let lock = open_lock(paths)?;
     lock.lock_exclusive().context("lock robot state")?;
-    if request_path.exists() {
-        let stored: StoredResult = read_json(&request_path)?;
+    let identity = load_identity(paths)?;
+    check_contact(paths, &identity.public)?;
+    // A partial restore can roll back both counter files but leave newer
+    // responses in place. Compare the inventory before trusting the floor.
+    let (next, expected_count) = checked_counter(paths, &identity.public)?;
+    let count = request_paths(paths)?.try_fold(0usize, |n, entry| entry.map(|_| n + 1))?;
+    let (message_counter, completed) = if expected_count == Some(count) {
+        (next, count)
+    } else {
+        audit_history(paths, &identity.public)?
+    };
+    if request_path.try_exists()? {
+        let stored = read_result(paths, &request_path, &identity.public, message_counter)?;
         if stored.input_sha256 != input_sha256 {
             bail!("request_id was already used with different input");
+        }
+        if stored.response.request_id != request.request_id
+            || stored.response.expires_at_unix != request.expires_at_unix
+            || stored.response.recipient_key_id != request.recipient_contact.key_id
+        {
+            bail!("cached response conflicts with persistent robot state");
         }
         return Ok(stored.response);
     }
@@ -211,12 +254,12 @@ fn seal(paths: &StatePaths, request: SealRequest) -> Result<SealResponse> {
         bail!("challenge expiry is too far in the future");
     }
 
-    let identity = load_identity(paths)?;
-    let message_counter = read_counter(paths)?;
     let next_counter = message_counter
         .checked_add(1)
         .context("message counter exhausted")?;
     atomic_write(&paths.counter, format!("{next_counter}\n").as_bytes())?;
+    // A crash between these two durable writes can only skip a counter.
+    checkpoint(paths, &identity.public, message_counter, completed)?;
 
     let mut reply_nonce = [0u8; 24];
     OsRng.fill_bytes(&mut reply_nonce);
@@ -255,6 +298,7 @@ fn seal(paths: &StatePaths, request: SealRequest) -> Result<SealResponse> {
         response: response.clone(),
     };
     atomic_write_json(&request_path, &stored)?;
+    checkpoint(paths, &identity.public, message_counter, completed + 1)?;
     Ok(response)
 }
 
@@ -318,12 +362,102 @@ fn read_counter(paths: &StatePaths) -> Result<u64> {
     Ok(value)
 }
 
-fn completed_request_count(paths: &StatePaths) -> Result<usize> {
+fn check_contact(paths: &StatePaths, sender: &Contact) -> Result<()> {
+    let published: Contact = read_json(&paths.public_contact)?;
+    if &published != sender {
+        bail!("published contact does not match persistent identity");
+    }
+    Ok(())
+}
+
+fn checkpoint(
+    paths: &StatePaths,
+    sender: &Contact,
+    reserved_through: u64,
+    completed_requests: usize,
+) -> Result<()> {
+    atomic_write_json(
+        &paths.checkpoint,
+        &CounterCheckpoint {
+            sender_key_id: sender.key_id.clone(),
+            reserved_through,
+            completed_requests,
+        },
+    )
+}
+
+fn checked_counter(paths: &StatePaths, sender: &Contact) -> Result<(u64, Option<usize>)> {
+    let next = read_counter(paths)?;
+    if paths.checkpoint.try_exists()? {
+        let floor: CounterCheckpoint = read_json(&paths.checkpoint)?;
+        if floor.sender_key_id != sender.key_id || next <= floor.reserved_through {
+            bail!("counter checkpoint conflicts with persistent robot state");
+        }
+        return Ok((next, Some(floor.completed_requests)));
+    }
+    Ok((next, None))
+}
+
+fn result_path(paths: &StatePaths, request_id: &str) -> PathBuf {
+    paths
+        .requests
+        .join(format!("{}.json", sha256_hex(request_id.as_bytes())))
+}
+
+fn request_paths(paths: &StatePaths) -> Result<impl Iterator<Item = std::io::Result<PathBuf>>> {
     Ok(fs::read_dir(&paths.requests)
         .with_context(|| format!("read {}", paths.requests.display()))?
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.path().extension().and_then(|value| value.to_str()) == Some("json"))
-        .count())
+        .map(|entry| entry.map(|e| e.path()))
+        .filter(|entry| match entry {
+            Ok(path) => path.extension().is_some_and(|ext| ext == "json"),
+            Err(_) => true,
+        }))
+}
+
+fn read_result(
+    paths: &StatePaths,
+    path: &Path,
+    sender: &Contact,
+    next: u64,
+) -> Result<StoredResult> {
+    let stored: StoredResult = read_json(path)?;
+    let response = &stored.response;
+    validate_id("request_id", &response.request_id)?;
+    let bytes = STANDARD
+        .decode(&response.envelope_base64)
+        .context("decode cached envelope")?;
+    if response.version != PROTOCOL_VERSION
+        || result_path(paths, &response.request_id) != path
+        || uuid::Uuid::parse_str(&response.envelope_id)?.to_string() != response.envelope_id
+        || response.created_at_unix_ms == 0
+        || response.created_at_unix_ms / 1000 > u128::from(response.expires_at_unix)
+        || &response.sender_contact != sender
+        || !(1..next).contains(&response.message_counter)
+        || response.envelope_length != EXPECTED_ENVELOPE_BYTES
+        || bytes.len() != EXPECTED_ENVELOPE_BYTES
+        || sha256_hex(&bytes) != response.envelope_sha256
+        || hex::decode(&stored.input_sha256)?.len() != 32
+        || hex::decode(&response.reply_nonce_sha256)?.len() != 32
+        || hex::decode(&response.recipient_key_id)?.len() != 16
+    {
+        bail!("cached response conflicts with persistent robot state");
+    }
+    Ok(stored)
+}
+
+fn audit_history(paths: &StatePaths, sender: &Contact) -> Result<(u64, usize)> {
+    let (next, expected) = checked_counter(paths, sender)?;
+    let mut counters = std::collections::HashSet::new();
+    for path in request_paths(paths)? {
+        let stored = read_result(paths, &path?, sender, next)?;
+        if !counters.insert(stored.response.message_counter) {
+            bail!("message counter is duplicated in persisted requests");
+        }
+    }
+    if expected.is_some_and(|n| n > counters.len()) {
+        bail!("cached robot responses missing from the request directory");
+    }
+    Ok((next, counters.len()))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
@@ -441,6 +575,66 @@ mod tests {
     }
 
     #[test]
+    fn init_cannot_silently_replace_keys_or_reuse_counters() {
+        let root = temporary_state();
+        let paths = StatePaths::new(root.clone());
+        paths.create_directories().unwrap();
+        let robot = Identity::generate("robot");
+        atomic_write_json(&paths.public_contact, &robot.contact()).unwrap();
+        assert!(initialize(&paths).is_err());
+        assert!(!paths.identity.exists());
+        atomic_write_json(&paths.identity, &robot).unwrap();
+        atomic_write(&paths.requests.join("cached.json"), b"{}").unwrap();
+        assert!(initialize(&paths).is_err());
+        assert!(!paths.counter.exists());
+        atomic_write(&paths.counter, b"1\n").unwrap();
+        assert!(initialize(&paths).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn counter_rollback_with_gaps_is_rejected_before_sealing_a_new_request() {
+        let root = temporary_state();
+        let paths = StatePaths::new(root.clone());
+        paths.create_directories().unwrap();
+        let robot = Identity::generate("robot");
+        atomic_write_json(&paths.identity, &robot).unwrap();
+        atomic_write_json(&paths.public_contact, &robot.contact()).unwrap();
+        atomic_write(&paths.counter, b"9\n").unwrap();
+        let recipient = Identity::generate("recipient");
+        let request = |number| SealRequest {
+            version: PROTOCOL_VERSION,
+            request_id: id(number),
+            challenge_session_id: id(2),
+            recipient_contact: recipient.contact(),
+            expires_at_unix: now_unix_seconds().unwrap() + 3600,
+        };
+        assert_eq!(seal(&paths, request(3)).unwrap().message_counter, 9);
+        atomic_write(&paths.counter, b"9\n").unwrap();
+        assert!(seal(&paths, request(4)).is_err());
+        assert!(status(&paths).is_err());
+        // Legacy directories do not have the checkpoint. Counting one
+        // completed request alone cannot establish that 9 is already used.
+        fs::remove_file(&paths.checkpoint).unwrap();
+        assert!(initialize(&paths).is_err());
+        assert!(seal(&paths, request(4)).is_err());
+        assert!(!result_path(&paths, &id(4)).exists());
+        atomic_write(&paths.counter, b"10\n").unwrap();
+        assert_eq!(seal(&paths, request(4)).unwrap().message_counter, 10);
+        let old_checkpoint = fs::read(&paths.checkpoint).unwrap();
+        assert_eq!(seal(&paths, request(5)).unwrap().message_counter, 11);
+        atomic_write(&paths.counter, b"11\n").unwrap();
+        atomic_write(&paths.checkpoint, &old_checkpoint).unwrap();
+        assert!(seal(&paths, request(6)).is_err());
+        atomic_write(&paths.counter, b"12\n").unwrap();
+        assert_eq!(seal(&paths, request(6)).unwrap().message_counter, 12);
+        atomic_write_json(&paths.public_contact, &recipient.contact()).unwrap();
+        assert!(seal(&paths, request(5)).is_err());
+        assert!(status(&paths).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn seal_is_idempotent_and_decryptable() {
         let root = temporary_state();
         let paths = StatePaths::new(root.clone());
@@ -472,6 +666,22 @@ mod tests {
         assert_eq!(decrypted.payload_bytes.len(), 60);
         assert_eq!(&decrypted.payload_bytes[..8], CHALLENGE_MAGIC);
         assert_eq!(&decrypted.payload_bytes[10..28], &[2u8; ID_BYTES]);
+
+        let path = result_path(&paths, &id(1));
+        let mut stored: StoredResult = read_json(&path).unwrap();
+        stored.response.envelope_id.clear();
+        atomic_write_json(&path, &stored).unwrap();
+        assert!(seal(&paths, make_request()).is_err());
+        stored.response = first.clone();
+        stored.response.created_at_unix_ms = 0;
+        atomic_write_json(&path, &stored).unwrap();
+        assert!(seal(&paths, make_request()).is_err());
+        stored.response = first.clone();
+        stored.response.envelope_sha256 = "00".repeat(32);
+        atomic_write_json(&path, &stored).unwrap();
+        assert!(seal(&paths, make_request()).is_err());
+        assert!(status(&paths).is_err());
+        assert_eq!(read_counter(&paths).unwrap(), 2);
 
         fs::remove_dir_all(root).unwrap();
     }

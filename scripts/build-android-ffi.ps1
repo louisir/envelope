@@ -1,10 +1,22 @@
 param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [ValidateSet("aarch64-linux-android", "x86_64-linux-android")]
     [string]$AndroidTarget = "aarch64-linux-android",
+    [ValidateSet("arm64-v8a", "x86_64")]
     [string]$Abi = "arm64-v8a"
 )
 
 $ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+if (-not $PSBoundParameters.ContainsKey('Abi') -and $AndroidTarget -eq 'x86_64-linux-android') {
+    $Abi = 'x86_64'
+}
+if (-not $PSBoundParameters.ContainsKey('AndroidTarget') -and $Abi -eq 'x86_64') {
+    $AndroidTarget = 'x86_64-linux-android'
+}
+if (($Abi -eq 'x86_64') -ne ($AndroidTarget -eq 'x86_64-linux-android')) {
+    throw "Android target $AndroidTarget does not match ABI $Abi"
+}
 
 function Add-PathIfExists {
     param([string]$Path)
@@ -56,21 +68,21 @@ function Find-AndroidNdkBin {
     throw "Android NDK not found. Install it with Android Studio SDK Manager, or set ANDROID_NDK_HOME."
 }
 
-Add-PathIfExists (Join-Path $env:USERPROFILE "scoop\apps\rustup\current\.cargo\bin")
-Add-PathIfExists (Join-Path $env:USERPROFILE ".cargo\bin")
-
+$previousPath = $env:Path
 $ndkBin = Find-AndroidNdkBin
-Add-PathIfExists $ndkBin
-
-$destDir = Join-Path $RepoRoot "apps\envelope_app\android\app\src\main\jniLibs\$Abi"
-$source = Join-Path $RepoRoot "target\$AndroidTarget\release\libenvelope_ffi.so"
-$dest = Join-Path $destDir "libenvelope_ffi.so"
-
 Push-Location $RepoRoot
 try {
+    Add-PathIfExists (Join-Path $env:USERPROFILE "scoop\apps\rustup\current\.cargo\bin")
+    Add-PathIfExists (Join-Path $env:USERPROFILE ".cargo\bin")
+    Add-PathIfExists $ndkBin
+
+    $destDir = Join-Path $RepoRoot "apps\envelope_app\android\app\src\main\jniLibs\$Abi"
+    $source = Join-Path $RepoRoot "target\$AndroidTarget\release\libenvelope_ffi.so"
+    $dest = Join-Path $destDir "libenvelope_ffi.so"
+
     rustup target add $AndroidTarget
     if ($LASTEXITCODE -ne 0) { throw "Failed to install Rust Android target: $LASTEXITCODE" }
-    cargo build -p envelope-ffi --target $AndroidTarget --release
+    cargo build -p envelope-ffi --target $AndroidTarget --release --locked
     if ($LASTEXITCODE -ne 0) { throw "Android native build failed: $LASTEXITCODE; refusing to copy an older library." }
 
     if (-not (Test-Path -LiteralPath $source)) {
@@ -83,5 +95,6 @@ try {
     Write-Host "Android FFI library copied to $dest"
 }
 finally {
+    $env:Path = $previousPath
     Pop-Location
 }

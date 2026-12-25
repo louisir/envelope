@@ -449,7 +449,7 @@ async fn etcd_one_dead_endpoint_preserves_continuous_majority_reads_and_transact
     }
     // Warm every configured member before the fault, excluding startup races.
     for endpoint in &cluster.endpoints {
-        let direct=Control::connect(&[endpoint.clone()],&config,options.clone()).await.unwrap();
+        let direct=Control::connect(std::slice::from_ref(endpoint),&config,options.clone()).await.unwrap();
         loop {
             if direct.snapshot(&[]).await.is_ok() {break}
             assert!(tokio::time::Instant::now()<deadline,"member did not warm up");
@@ -546,13 +546,7 @@ impl FaultCluster {
                 .expect("set ETCD_BIN to the etcd executable for isolated fault testing"),
         );
         assert!(executable.is_file());
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../target/ha-control-fault/{stamp}"));
-        std::fs::create_dir_all(&root).unwrap();
+        let (stamp, root) = crate::test_workspace::reserve("ha-control-fault");
         let listeners: Vec<_> = (0..6)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -678,12 +672,11 @@ async fn etcd_lost_majority_rejects_cached_leader_reads_and_writes() {
     cluster.nodes[1].start();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     let new = loop {
-        match control
+        if let Ok(Some(session)) = control
             .try_acquire("S2", "s2-disk-1", "fault-new-session-000000001")
             .await
         {
-            Ok(Some(session)) => break session,
-            _ => {}
+            break session;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -716,11 +709,17 @@ async fn etcd_lost_majority_rejects_cached_leader_reads_and_writes() {
         .snapshot(&["objects/minority-write", "objects/resumed-old-write"])
         .await
         .unwrap();
-    assert!(snapshot.entries.is_empty());
+    // An RPC deadline is an unknown outcome: a proposal submitted while the
+    // majority was unavailable can commit when quorum returns, before lease
+    // expiry/election is ordered by Raft. It must never be acknowledged as a
+    // successful minority write, and a write after the new term must be fenced.
+    assert!(!snapshot.entries.contains_key("objects/resumed-old-write"));
+    let timed_out_proposal_committed=snapshot.entries.contains_key("objects/minority-write");
     assert_eq!(snapshot.head_index, 0);
     let evidence=serde_json::json!({"linearizable_read_rejected":true,"write_rejected":true,"scan_rejected":true,
         "lease_grant_rejected":true,"keepalive_stopped":true,"read_millis":read_ms,"write_millis":write_ms,
-        "old_term":old.term,"new_term":new.term,"old_owner_fenced_after_majority_restore":true,"head_unchanged":true});
+        "old_term":old.term,"new_term":new.term,"old_owner_fenced_after_majority_restore":true,"head_unchanged":true,
+        "timed_out_proposal_committed_after_quorum_return":timed_out_proposal_committed});
     let path=cluster.nodes[0].log_root.parent().unwrap().join("majority-loss-fenced.json");
     std::fs::write(&path,serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
     println!("Majority-loss evidence: {}",path.display());

@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use envelope_core::{Contact, Identity};
 use envelope_store::{ImportOutcome, LocalStore};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Parser)]
@@ -223,6 +224,7 @@ fn run_identity(command: IdentityCommand) -> Result<()> {
         }
         IdentityCommand::ExportContact { identity, out } => {
             let identity: Identity = read_json(&identity)?;
+            identity.validate()?;
             write_json(&out, &identity.contact())?;
             println!("contact written: {}", out.display());
         }
@@ -255,9 +257,7 @@ fn run_message(command: MessageCommand) -> Result<()> {
             let sender: Identity = read_json(&sender)?;
             let recipient: Contact = read_json(&recipient)?;
             let envelope = envelope_core::encrypt_opaque_text(&sender, &recipient, &text, counter)?;
-            ensure_parent(&out)?;
-            fs::write(&out, &envelope.envelope_bytes)
-                .with_context(|| format!("write {}", out.display()))?;
+            write_new(&out, &envelope.envelope_bytes)?;
             println!("envelope written: {}", out.display());
             println!("envelope id: {}", envelope.envelope_id);
         }
@@ -332,11 +332,13 @@ fn run_store(command: StoreCommand) -> Result<()> {
             text,
             out,
         } => {
-            ensure_parent(&out)?;
             let mut store = LocalStore::open(&dir)?;
-            let outbound = store.create_outbound_text(&recipient, &text)?;
-            fs::write(&out, &outbound.envelope.envelope_bytes)
-                .with_context(|| format!("write {}", out.display()))?;
+            // Reserve the output before consuming a counter or creating an outbox row.
+            let outbound = with_new_file(&out, |file| {
+                let outbound = store.create_outbound_text(&recipient, &text)?;
+                file.write_all(&outbound.envelope.envelope_bytes)?;
+                Ok(outbound)
+            })?;
             println!("offline envelope written: {}", out.display());
             println!("recipient: {}", outbound.recipient.display_name);
             println!("envelope id: {}", outbound.envelope.envelope_id);
@@ -362,6 +364,7 @@ fn run_store(command: StoreCommand) -> Result<()> {
             let outbound = store.create_outbound_text(&recipient, &text)?;
             let ack = envelope_net::send_envelope(&addr, &outbound.envelope.envelope_bytes)
                 .with_context(|| format!("send envelope to {addr}"))?;
+            ack.verify_delivery(&outbound.envelope.envelope_id)?;
 
             println!("online message sent: {addr}");
             println!("recipient: {}", outbound.recipient.display_name);
@@ -391,6 +394,7 @@ fn run_store(command: StoreCommand) -> Result<()> {
                 &outbound.envelope.envelope_bytes,
             )
             .with_context(|| "send envelope over iroh p2p")?;
+            ack.verify_delivery(&outbound.envelope.envelope_id)?;
 
             println!("p2p message sent");
             println!("recipient: {}", outbound.recipient.display_name);
@@ -480,12 +484,11 @@ fn run_demo(out_dir: &Path) -> Result<()> {
         1,
     )?;
     let envelope_path = out_dir.join("message");
-    fs::write(&envelope_path, &envelope.envelope_bytes)
-        .with_context(|| format!("write {}", envelope_path.display()))?;
+    write_new(&envelope_path, &envelope.envelope_bytes)?;
 
     let decrypted =
         envelope_core::decrypt_opaque_text(&bob, &alice.contact(), &envelope.envelope_bytes)?;
-    fs::write(out_dir.join("decrypted.txt"), decrypted.as_bytes())?;
+    write_new(&out_dir.join("decrypted.txt"), decrypted.as_bytes())?;
 
     println!("demo output: {}", out_dir.display());
     println!("alice identity: {}", alice_identity.display());
@@ -501,9 +504,37 @@ fn read_json<T: for<'de> serde::Deserialize<'de>>(path: &Path) -> Result<T> {
 }
 
 fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_new(
+        path,
+        &serde_json::to_vec_pretty(value).context("serialize json")?,
+    )
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    with_new_file(path, |file| Ok(file.write_all(bytes)?))
+}
+
+fn with_new_file<T>(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<T>) -> Result<T> {
     ensure_parent(path)?;
-    let json = serde_json::to_string_pretty(value).context("serialize json")?;
-    fs::write(path, json).with_context(|| format!("write {}", path.display()))
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create new file {}", path.display()))?;
+    let result = write(&mut file).and_then(|value| {
+        file.sync_all()?;
+        Ok(value)
+    });
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result.with_context(|| format!("write {}", path.display()))
 }
 
 fn print_import_outcome(outcome: ImportOutcome) {
@@ -534,4 +565,32 @@ fn ensure_parent(path: &Path) -> Result<()> {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_never_truncates_identity_and_write_failure_releases_output() {
+        let identity = Identity::generate("Alice");
+        let dir = std::env::temp_dir().join(format!("envelope-cli-{}", identity.public.key_id));
+        let path = dir.join("identity.json");
+        write_json(&path, &identity).unwrap();
+        let before = fs::read(&path).unwrap();
+        let result = run_identity(IdentityCommand::ExportContact {
+            identity: path.clone(),
+            out: path.clone(),
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let other = dir.join("out");
+        let failed: Result<()> = with_new_file(&other, |file| {
+            file.write_all(b"partial")?;
+            bail!("write interrupted")
+        });
+        assert!(failed.is_err());
+        assert!(!other.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

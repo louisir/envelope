@@ -132,6 +132,7 @@ ETCD_ENABLE_GRPC_GATEWAY=false
         peer_url="https://$($node.peer):19444"; etcd_endpoints=@('https://127.0.0.1:2379') + @($endpoints | Where-Object { $_ -ne "https://$($node.ip):2379" })
         tls_ca='/etc/envelope-ha/app-pki/client-ca.crt'; tls_cert='/etc/envelope-ha/app-pki/app.crt'; tls_key='/etc/envelope-ha/app-pki/app.key'
         archived_configs=@(); development_loopback=$false
+        public_concurrency=@{business=16; discovery=8}
     }
     Write-Lf "$destination/runtime.json" ($runtime | ConvertTo-Json -Depth 10)
 }

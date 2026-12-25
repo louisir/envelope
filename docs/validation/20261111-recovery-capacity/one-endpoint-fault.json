@@ -1,0 +1,12 @@
+{
+  "continued_millis": 24549,
+  "errors": [],
+  "explicit_and_drop_revoke_verified": true,
+  "fresh_grant_with_first_endpoint_down": true,
+  "lease_survived_original_ttl": true,
+  "pooled_failed_rpcs": 0,
+  "pooled_successful_rpcs": 120,
+  "same_leader_term": 3,
+  "stopped_endpoint": "http://127.0.0.1:50321",
+  "survivor_linearizable_read_and_txn_pairs": 40
+}

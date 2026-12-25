@@ -2,22 +2,62 @@ param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
     [ValidateSet("debug", "release")]
     [string]$Mode = "debug",
+    [ValidateSet("android-arm64", "android-x64")]
     [string]$TargetPlatform = "android-arm64",
     [string]$ProxyHost = "127.0.0.1",
     [string]$ProxyPort = "10808",
     [string]$AppVersion = "",
     [string]$BuildName = "",
     [int]$BuildNumber = 0,
+    [object]$BuildMetadata = $null,
     [string]$UpdateChannel = "stable",
     [string]$UpdateBaseUrl = "",
     [switch]$NoProxy,
     [switch]$SkipFfiBuild,
     [switch]$SkipReleaseSigningInit,
     [switch]$SkipUpdateManifest,
-    [switch]$EnableAdbBridge
+    [switch]$EnableAdbBridge,
+    [string]$FlutterSdkRoot = $env:FLUTTER_ROOT
 )
 
 $ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+$TargetPlatform = $TargetPlatform.ToLowerInvariant()
+$nativeAbi = if ($TargetPlatform -eq 'android-x64') { 'x86_64' } else { 'arm64-v8a' }
+
+. (Join-Path $PSScriptRoot "client-build-version.ps1")
+
+$projectFlutter = Join-Path $RepoRoot '.build\toolchains\flutter'
+if (-not $FlutterSdkRoot -and (Test-Path -LiteralPath (Join-Path $projectFlutter 'bin\flutter.bat') -PathType Leaf)) {
+    $FlutterSdkRoot = $projectFlutter
+}
+if ($FlutterSdkRoot) {
+    $FlutterSdkRoot = (Resolve-Path -LiteralPath $FlutterSdkRoot).Path
+    $flutterCommand = Join-Path $FlutterSdkRoot 'bin\flutter.bat'
+    if (-not (Test-Path -LiteralPath $flutterCommand -PathType Leaf)) {
+        throw "Flutter SDK does not contain bin\flutter.bat: $FlutterSdkRoot"
+    }
+} else {
+    $flutterCommand = (Get-Command flutter -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+    if (-not $flutterCommand) {
+        $flutterCommand = (Resolve-Path -LiteralPath (Join-Path $env:USERPROFILE 'scoop\apps\flutter\current\bin\flutter.bat')).Path
+    }
+}
+
+$versionMetadata = Resolve-ClientBuildVersion `
+    -RepoRoot $RepoRoot `
+    -Platform Android `
+    -AppVersion $AppVersion `
+    -BuildMetadata $BuildMetadata
+$AppVersion = $versionMetadata.AppVersion
+if (-not [string]::IsNullOrWhiteSpace($BuildName) -and $BuildName -ne $AppVersion) {
+    throw "Android BuildName must equal the complete AppVersion: $AppVersion"
+}
+if ($BuildNumber -ne 0 -and $BuildNumber -ne $versionMetadata.AndroidVersionCode) {
+    throw "Android BuildNumber must equal the reserved versionCode: $($versionMetadata.AndroidVersionCode)"
+}
+$BuildName = $AppVersion
+$BuildNumber = [int]$versionMetadata.AndroidVersionCode
 
 function Add-PathIfExists {
     param([string]$Path)
@@ -61,96 +101,118 @@ function Invoke-ManifestScript {
     & $ScriptPath @scriptArguments
 }
 
-Add-PathIfExists (Join-Path $env:USERPROFILE "scoop\apps\flutter\3.44.0\bin")
-Add-PathIfExists (Join-Path $env:USERPROFILE "scoop\apps\flutter\current\bin")
-Add-PathIfExists (Join-Path $env:USERPROFILE "scoop\persist\rustup\.cargo\bin")
-Add-PathIfExists (Join-Path $env:USERPROFILE ".cargo\bin")
-
-if (-not $NoProxy) {
-    $proxyArgs = "-Dhttp.proxyHost=$ProxyHost -Dhttp.proxyPort=$ProxyPort -Dhttps.proxyHost=$ProxyHost -Dhttps.proxyPort=$ProxyPort"
-    $env:JAVA_OPTS = (($env:JAVA_OPTS, $proxyArgs) -join " ").Trim()
-    $env:GRADLE_OPTS = (($env:GRADLE_OPTS, $proxyArgs) -join " ").Trim()
-    $env:HTTP_PROXY = "http://$ProxyHost`:$ProxyPort"
-    $env:HTTPS_PROXY = "http://$ProxyHost`:$ProxyPort"
-}
-
-if (-not $SkipFfiBuild) {
-    & (Join-Path $RepoRoot "scripts\build-android-ffi.ps1") -RepoRoot $RepoRoot
-    if ($LASTEXITCODE -ne 0) {
-        throw "Android FFI build failed with exit code $LASTEXITCODE"
-    }
-}
-
-if ([string]::IsNullOrWhiteSpace($AppVersion)) {
-    $AppVersion = "v1.0.1.$((Get-Date).ToString("yyyyMMddHHmmss.fff"))"
-}
-
-if ([string]::IsNullOrWhiteSpace($BuildName)) {
-    $candidateBuildName = $AppVersion.Trim()
-    if ($candidateBuildName.StartsWith("v", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $candidateBuildName = $candidateBuildName.Substring(1)
-    }
-    if ($candidateBuildName -match '^(\d+\.\d+\.\d+)') {
-        $BuildName = $Matches[1]
-    }
-    else {
-        $BuildName = "1.0.1"
-    }
-}
-
-if ($BuildNumber -le 0) {
-    $versionEpoch = [DateTime]::SpecifyKind([DateTime]"2026-01-01T00:00:00", [DateTimeKind]::Utc)
-    $BuildNumber = [int][Math]::Max(
-        1,
-        [Math]::Floor(((Get-Date).ToUniversalTime() - $versionEpoch).TotalSeconds)
-    )
-}
-
-if ($Mode -eq "release" -and -not $SkipReleaseSigningInit) {
-    & (Join-Path $RepoRoot "scripts\init-android-release-signing.ps1") -RepoRoot $RepoRoot
-}
-
 $appRoot = Join-Path $RepoRoot "apps\envelope_app"
-$manualSource = Join-Path $RepoRoot "docs\android-user-manual.html"
-$manualAsset = Join-Path $appRoot "assets\manual\android-user-manual.html"
-if (-not (Test-Path -LiteralPath $manualSource)) {
-    throw "Android user manual source not found: $manualSource"
-}
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $manualAsset) | Out-Null
-Copy-Item -LiteralPath $manualSource -Destination $manualAsset -Force
 
-Push-Location $appRoot
+function Invoke-AndroidApkBuild {
+    if ($FlutterSdkRoot) {
+        $env:FLUTTER_ROOT = $FlutterSdkRoot
+        Add-PathIfExists (Join-Path $FlutterSdkRoot 'bin')
+    }
+    Add-PathIfExists (Join-Path $env:USERPROFILE "scoop\persist\rustup\.cargo\bin")
+    Add-PathIfExists (Join-Path $env:USERPROFILE ".cargo\bin")
+
+    if (-not $NoProxy) {
+        $proxyArgs = "-Dhttp.proxyHost=$ProxyHost -Dhttp.proxyPort=$ProxyPort -Dhttps.proxyHost=$ProxyHost -Dhttps.proxyPort=$ProxyPort"
+        $env:JAVA_OPTS = (($env:JAVA_OPTS, $proxyArgs) -join " ").Trim()
+        $env:GRADLE_OPTS = (($env:GRADLE_OPTS, $proxyArgs) -join " ").Trim()
+        $env:HTTP_PROXY = "http://$ProxyHost`:$ProxyPort"
+        $env:HTTPS_PROXY = "http://$ProxyHost`:$ProxyPort"
+    }
+
+    if (-not $SkipFfiBuild) {
+        & (Join-Path $RepoRoot "scripts\build-android-ffi.ps1") -RepoRoot $RepoRoot -Abi $nativeAbi
+        if ($LASTEXITCODE -ne 0) {
+            throw "Android FFI build failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    $nativeLibrary = Join-Path $appRoot "android\app\src\main\jniLibs\$nativeAbi\libenvelope_ffi.so"
+    if (-not (Test-Path -LiteralPath $nativeLibrary -PathType Leaf) -or (Get-Item -LiteralPath $nativeLibrary).Length -eq 0) {
+        throw "Missing Android $nativeAbi native library: $nativeLibrary"
+    }
+
+    if ($Mode -eq "release" -and -not $SkipReleaseSigningInit) {
+        & (Join-Path $RepoRoot "scripts\init-android-release-signing.ps1") -RepoRoot $RepoRoot
+    }
+
+    $manualSource = Join-Path $RepoRoot "docs\android-user-manual.html"
+    $manualAsset = Join-Path $appRoot "assets\manual\android-user-manual.html"
+    if (-not (Test-Path -LiteralPath $manualSource)) {
+        throw "Android user manual source not found: $manualSource"
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $manualAsset) | Out-Null
+    Copy-Item -LiteralPath $manualSource -Destination $manualAsset -Force
+
+    Push-Location $appRoot
+    try {
+        $buildArgs = @(
+            "build",
+            "apk",
+            "--$Mode",
+            "--target-platform",
+            $TargetPlatform,
+            "--build-name",
+            $BuildName,
+            "--build-number",
+            $BuildNumber.ToString(),
+            "--dart-define=ENVELOPE_APP_VERSION=$AppVersion"
+        )
+        if ($EnableAdbBridge) {
+            $buildArgs += "--dart-define=ENVELOPE_ADB_BRIDGE=true"
+        }
+        & $flutterCommand @buildArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Flutter Android $Mode build failed with exit code $LASTEXITCODE"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+# The paired build invokes Windows packaging in this same PowerShell process.
+$originalEnvironment = @{}
+foreach ($name in 'Path', 'FLUTTER_ROOT', 'JAVA_OPTS', 'GRADLE_OPTS', 'HTTP_PROXY', 'HTTPS_PROXY') {
+    $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+}
 try {
-    $buildArgs = @(
-        "build",
-        "apk",
-        "--$Mode",
-        "--target-platform",
-        $TargetPlatform,
-        "--android-skip-build-dependency-validation",
-        "--build-name",
-        $BuildName,
-        "--build-number",
-        $BuildNumber.ToString(),
-        "--dart-define=ENVELOPE_APP_VERSION=$AppVersion"
-    )
-    if ($EnableAdbBridge) {
-        $buildArgs += "--dart-define=ENVELOPE_ADB_BRIDGE=true"
-    }
-    & flutter @buildArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "Flutter Android $Mode build failed with exit code $LASTEXITCODE"
-    }
+    Invoke-AndroidApkBuild
 }
 finally {
-    Pop-Location
+    foreach ($entry in $originalEnvironment.GetEnumerator()) {
+        if ($null -eq $entry.Value) {
+            [Environment]::SetEnvironmentVariable($entry.Key, [Management.Automation.Language.NullString]::Value)
+        } else {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+        }
+    }
 }
 
 $apkDir = Join-Path $appRoot "build\app\outputs\flutter-apk"
 $defaultApk = Join-Path $apkDir "app-$Mode.apk"
-if (Test-Path -LiteralPath $defaultApk) {
+if (-not (Test-Path -LiteralPath $defaultApk -PathType Leaf) -or (Get-Item -LiteralPath $defaultApk).Length -eq 0) {
+    throw "Flutter finished without the expected APK: $defaultApk"
+} else {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $apk = [System.IO.Compression.ZipFile]::OpenRead($defaultApk)
+    try {
+        $nativeEntries = @($apk.Entries | Where-Object FullName -clike 'lib/*/*.so')
+        foreach ($name in 'libenvelope_ffi.so', 'libflutter.so', 'libsqlcipher.so') {
+            $entry = @($nativeEntries | Where-Object FullName -ceq "lib/$nativeAbi/$name")
+            if ($entry.Count -ne 1 -or $entry[0].Length -eq 0) {
+                throw "APK must contain exactly one non-empty $nativeAbi/$name file: $defaultApk"
+            }
+        }
+        if ($nativeEntries | Where-Object FullName -cnotlike "lib/$nativeAbi/*") {
+            throw "Unexpected native ABI in $TargetPlatform APK: $defaultApk"
+        }
+    }
+    finally {
+        $apk.Dispose()
+    }
     $safeVersion = $AppVersion -replace '[^A-Za-z0-9._-]', '_'
-    $versionedApk = Join-Path $apkDir "envelope-$safeVersion-$Mode.apk"
+    $suffix = if ($nativeAbi -eq 'x86_64') { '-x86_64' } else { '' }
+    $versionedApk = Join-Path $apkDir "envelope-$safeVersion$($suffix)-$Mode.apk"
     Copy-Item -LiteralPath $defaultApk -Destination $versionedApk -Force
     Write-Host "App version: $AppVersion"
     Write-Host "Android build name: $BuildName"

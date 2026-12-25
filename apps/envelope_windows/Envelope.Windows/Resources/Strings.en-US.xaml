@@ -105,6 +105,7 @@
     <sys:String x:Key="Chat.AcceptInvitation">Accept invitation</sys:String>
     <sys:String x:Key="Chat.DeclineInvitation">Decline</sys:String>
     <sys:String x:Key="Chat.Send">Send</sys:String>
+    <sys:String x:Key="Chat.Sending">Sending…</sys:String>
     <sys:String x:Key="Chat.NoMessages">No messages yet</sys:String>
     <sys:String x:Key="Chat.NoMessagesText">Send the first end-to-end encrypted message.</sys:String>
     <sys:String x:Key="Chat.EncryptedNotice">Messages and files in this conversation are end-to-end encrypted</sys:String>
@@ -139,6 +140,12 @@
 
     <sys:String x:Key="Settings.Title">Settings</sys:String>
     <sys:String x:Key="Settings.Subtitle">Identity, security, sync, backup, and diagnostics</sys:String>
+    <sys:String x:Key="Settings.Devices">Account devices</sys:String>
+    <sys:String x:Key="Settings.DevicesHelp">Windows keeps its own device key and can send and receive private text chats while the phone is off. Contacts and text sync are available; groups, files, and history import are pending.</sys:String>
+    <sys:String x:Key="Settings.LinkRequest">Create device link request</sys:String>
+    <sys:String x:Key="Settings.LinkComplete">Import link completion</sys:String>
+    <sys:String x:Key="Settings.LinkApprove">Approve another device</sys:String>
+    <sys:String x:Key="Settings.DeviceRevoke">View and revoke a device</sys:String>
     <sys:String x:Key="Settings.IdentitySection">My identity</sys:String>
     <sys:String x:Key="Settings.IdentityReady">Identity ready</sys:String>
     <sys:String x:Key="Settings.IdentityMissing">No local identity saved</sys:String>
@@ -181,6 +188,8 @@
     <sys:String x:Key="Settings.AutoSyncText">Automatically sync new messages, delivery state, and the current receive route.</sys:String>
     <sys:String x:Key="Settings.SyncEntry">Relay matrix entry</sys:String>
     <sys:String x:Key="Settings.SyncEntryHint">Domain or IP, for example envelope.example.com</sys:String>
+    <sys:String x:Key="Settings.MultiDeviceBackup">Local backups are unavailable for multi-device accounts. Keep the 24-word recovery phrase offline. Recovery adds a new device without restoring local chat history.</sys:String>
+    <sys:String x:Key="Settings.ManagedRelay">Using the high-availability relay configuration included with the app.</sys:String>
     <sys:String x:Key="Settings.SaveSync">Save sync entry</sys:String>
     <sys:String x:Key="Settings.SyncNow">Sync now</sys:String>
     <sys:String x:Key="Settings.StorageSection">Storage</sys:String>

@@ -8,37 +8,26 @@ param(
     [switch]$SkipAndroidFfiBuild,
     [switch]$SkipAndroidUpdateManifest,
     [switch]$WindowsFrameworkDependent,
-    [switch]$SkipWindowsVerification
+    [switch]$SkipWindowsVerification,
+    [string]$FlutterSdkRoot = $env:FLUTTER_ROOT
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if ([string]::IsNullOrWhiteSpace($AppVersion)) {
-    $AppVersion = "v1.0.1.$((Get-Date).ToString('yyyyMMddHHmmss.fff'))"
-}
-if ([string]::IsNullOrWhiteSpace($BuildName)) {
-    $candidateBuildName = $AppVersion.Trim()
-    if ($candidateBuildName.StartsWith('v', [System.StringComparison]::OrdinalIgnoreCase)) {
-        $candidateBuildName = $candidateBuildName.Substring(1)
-    }
-    $BuildName = if ($candidateBuildName -match '^(\d+\.\d+\.\d+)') {
-        $Matches[1]
-    } else {
-        '1.0.1'
-    }
-}
-
 & (Join-Path $RepoRoot 'scripts\verify-client-parity.ps1') -RepoRoot $RepoRoot
-if ($LASTEXITCODE -ne 0) {
-    throw "Client parity verification failed with exit code $LASTEXITCODE"
-}
+
+. (Join-Path $PSScriptRoot 'client-build-version.ps1')
+if ($AppVersion -or $BuildName) { throw 'Paired builds allocate separate platform counts automatically; use standalone scripts for explicit version overrides.' }
+$buildTimestamp = Get-ClientBuildTimestamp
+$androidMetadata = Resolve-ClientBuildVersion -RepoRoot $RepoRoot -Platform Android -BuildTimestamp $buildTimestamp
+$windowsMetadata = Resolve-ClientBuildVersion -RepoRoot $RepoRoot -Platform Windows -BuildTimestamp $buildTimestamp
 
 $androidArguments = @{
     RepoRoot = $RepoRoot
     Mode = $AndroidMode
-    AppVersion = $AppVersion
-    BuildName = $BuildName
+    BuildMetadata = $androidMetadata
+    FlutterSdkRoot = $FlutterSdkRoot
 }
 if ($SkipAndroidFfiBuild) {
     $androidArguments.SkipFfiBuild = $true
@@ -47,13 +36,9 @@ if ($SkipAndroidUpdateManifest) {
     $androidArguments.SkipUpdateManifest = $true
 }
 & (Join-Path $RepoRoot 'scripts\build-android-apk.ps1') @androidArguments
-if ($LASTEXITCODE -ne 0) {
-    throw "Android build failed with exit code $LASTEXITCODE"
-}
 
 $windowsArguments = @{
-    AppVersion = $AppVersion
-    BuildName = $BuildName
+    BuildMetadata = $windowsMetadata
 }
 if (-not $WindowsFrameworkDependent) {
     $windowsArguments.SelfContained = $true
@@ -62,8 +47,5 @@ if ($SkipWindowsVerification) {
     $windowsArguments.SkipVerification = $true
 }
 & (Join-Path $RepoRoot 'scripts\build-windows-wpf.ps1') @windowsArguments
-if ($LASTEXITCODE -ne 0) {
-    throw "Windows build failed with exit code $LASTEXITCODE"
-}
 
-Write-Host "[PASS] Android and Windows packages share AppVersion $AppVersion and BuildName $BuildName."
+Write-Host "[PASS] Android $($androidMetadata.AppVersion) / Windows $($windowsMetadata.AppVersion), build timestamp $buildTimestamp."

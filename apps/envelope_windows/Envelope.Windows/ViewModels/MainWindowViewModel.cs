@@ -16,6 +16,8 @@ public sealed class MainWindowViewModel : ObservableObject
     private PageViewModel? _currentPage;
     private int _refreshing;
     private int _refreshRequested;
+    private long _projectionVersion;
+    private string? _sessionKey;
     private bool _windowReading;
     private int _unreadCount;
     private string _profileInitial = "E";
@@ -62,6 +64,12 @@ public sealed class MainWindowViewModel : ObservableObject
         {
             _ = Application.Current.Dispatcher.InvokeAsync(async () =>
             {
+                if (args.Committed is { } committed)
+                {
+                    if (_sessionKey is not null && committed.Identity?.SessionKeyId == _sessionKey)
+                        ApplySnapshot(committed);
+                    return;
+                }
                 _statusDetails = null;
                 _statusResourceKey = args.StatusResourceKey;
                 OnPropertyChanged(nameof(StatusText));
@@ -190,9 +198,11 @@ public sealed class MainWindowViewModel : ObservableObject
 
     public void ApplySnapshot(UiWorkspaceSnapshot snapshot)
     {
+        if (snapshot.ProjectionVersion > 0 && snapshot.ProjectionVersion <= _projectionVersion) return;
+        _projectionVersion = snapshot.ProjectionVersion;
+        _sessionKey = snapshot.Identity?.SessionKeyId;
         _unreadCount = snapshot.Conversations.Sum(item => item.UnreadCount);
-        _profileInitial = string.IsNullOrWhiteSpace(snapshot.Identity?.DisplayName)
-            ? "E" : snapshot.Identity.DisplayName[..1].ToUpperInvariant();
+        _profileInitial = snapshot.Identity?.Initial ?? "E";
         OnPropertyChanged(nameof(UnreadCount));
         OnPropertyChanged(nameof(HasUnread));
         OnPropertyChanged(nameof(UnreadBadge));

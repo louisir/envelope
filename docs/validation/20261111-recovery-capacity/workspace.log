@@ -1,0 +1,261 @@
+   Compiling envelope-server v0.1.0 (D:\workspace\github\envelope\apps\envelope-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 58.26s
+     Running unittests src\lib.rs (target\debug\deps\envelope_bundle-e218290f871afe92.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\deps\envelope_cli-1b5696e417834924.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\envelope_core-12f5e3ac5d71cb4f.exe)
+
+running 22 tests
+test multidevice::tests::json_generation_returns_only_independent_private_identity_and_checks_schema ... ok
+test tests::context_signature_is_bound_to_context ... ok
+test tests::device_endpoint_update_signature_round_trip ... ok
+test multidevice::tests::pairing_requires_confirmed_challenge_and_device_proof ... ok
+test tests::intro_bundle_signature_round_trip ... ok
+test tests::opaque_envelope_does_not_expose_key_ids_as_plaintext ... ok
+test tests::opaque_envelope_rejects_tampering ... ok
+test multidevice::tests::independent_device_keys_and_certificates_bind_both_public_keys ... ok
+test tests::opaque_envelope_rejects_wrong_recipient ... ok
+test tests::local_backup_round_trip_uses_recovery_phrase ... ok
+test tests::opaque_padding_target_len_uses_documented_buckets ... ok
+test tests::protocol_control_records_serialize ... ok
+test tests::opaque_payload_round_trip_with_file_metadata ... ok
+test tests::opaque_text_round_trip ... ok
+test tests::raw_context_signature_round_trips ... ok
+test tests::recovery_phrase_has_24_words ... ok
+test tests::zip_password_is_symmetric ... ok
+test tests::recovery_phrase_derives_stable_identity ... ok
+test multidevice::tests::limits_bound_authorization_lifetimes_device_count_and_safe_json_numbers ... ok
+test multidevice::tests::roster_rejects_rollback_tampering_duplicates_and_revocation_overlap ... ok
+test multidevice::tests::open_rejects_wrong_recipient_tamper_revoked_sender_and_invalid_accounts ... ok
+test multidevice::tests::normal_delivery_and_self_mirror_keep_logical_account_identity ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s
+
+     Running unittests src\lib.rs (target\debug\deps\envelope_ffi-adc502d6b273a609.exe)
+
+running 15 tests
+test multidevice_tests::ffi_multi_device_failures_use_existing_error_wrapper_and_free_convention ... ok
+test ha::tests::strict_schema_and_canonical_decimal_are_required ... ok
+test tests::ffi_creates_delivery_status_request ... ok
+test tests::ffi_creates_and_verifies_intro_bundle ... ok
+test tests::ffi_creates_server_endpoint_update ... ok
+test ha::tests::signing_roundtrip_binds_recipient_and_rejects_changed_ciphertext ... ok
+test tests::ffi_creates_signed_envelope_submit_request ... ok
+test tests::ffi_serialization_failure_returns_error_response ... ok
+test tests::ffi_generates_json_response ... ok
+test tests::ffi_encrypts_and_decrypts_opaque_text ... ok
+test tests::ffi_encrypts_opaque_file ... ok
+test tests::ffi_creates_signed_mailbox_requests ... ok
+test tests::ffi_recovers_identity ... ok
+test tests::ffi_signs_and_verifies_context_payload ... ok
+test multidevice_tests::ffi_all_multi_device_operations_round_trip_with_device_transport_identity ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+
+     Running unittests src\lib.rs (target\debug\deps\envelope_net-5e6526f4c9dfc9bb.exe)
+
+running 3 tests
+test tests::blocking_runtime_is_reused ... ok
+test tests::oversize_frame_is_rejected_before_allocation ... ok
+test tests::envelope_frame_round_trip ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\deps\envelope_server-b1524349bddde0cc.exe)
+
+running 28 tests
+test ha::control::tests::etcd_ambiguous_commit_retry_preserves_exact_cas_and_head ... ignored, requires ETCD_ENDPOINTS; response loss must never turn a failed CAS into success
+test ha::control::tests::etcd_attempt_sealing_and_late_commit_are_mutually_exclusive ... ignored, requires ETCD_ENDPOINTS pointing at isolated three-member etcd
+test ha::control::tests::etcd_commits_are_cas_fenced_and_old_session_cannot_resume ... ignored, requires ETCD_ENDPOINTS pointing at isolated three-member etcd
+test ha::control::tests::etcd_competing_candidates_produce_one_leader_and_metadata_limits_hold ... ignored, requires ETCD_ENDPOINTS pointing at isolated three-member etcd
+test ha::control::tests::etcd_keepalive_is_independent_and_drop_stops_renewing ... ignored, requires ETCD_ENDPOINTS; exercises renew beyond lease TTL and Drop
+test ha::control::tests::etcd_lost_majority_rejects_cached_leader_reads_and_writes ... ignored, requires ETCD_BIN; starts and kills only its own isolated etcd processes
+test ha::control::tests::etcd_one_dead_endpoint_preserves_continuous_majority_reads_and_transactions ... ignored, requires ETCD_BIN; proves one failed client endpoint must not disrupt the surviving majority
+test ha::control::tests::etcd_partial_namespace_never_resets_head_or_accepts_mismatched_config ... ignored, requires ETCD_ENDPOINTS pointing at isolated three-member etcd
+test ha::coordinator::capacity_tests::full_quota_rejects_normal_and_degraded_before_body_prepare ... ignored, requires isolated ETCD_ENDPOINTS; full usage rejects before any SQLite body insertion
+test ha::coordinator::capacity_tests::repeated_stage_and_failed_background_upgrade_reuse_durable_payloads ... ignored, requires isolated ETCD_ENDPOINTS; checks SQLite payload rows under repeated 8 MiB staging/upgrades
+test ha::coordinator::history_tests::archived_decision_replays_and_new_key_attests_original_scope ... ignored, requires isolated ETCD_ENDPOINTS; tests replay after explicit node key/incarnation rotation
+test ha::recovery::tests::gc_seals_before_delete_preserves_staged_committed_and_checkpoint_needs_two_replicas ... ignored, requires isolated ETCD_ENDPOINTS; exercises CAS-sealed GC and matching dual checkpoint
+test ha::coordinator::quota::tests::capacity_configuration_is_bounded_and_partial_defaults_are_explicit ... ok
+test ha::control::tests::heads_reject_noncanonical_or_overflow ... ok
+test ha::control::tests::plaintext_remote_control_endpoints_fail_before_connect ... ok
+test ha::runtime::admission_tests::concurrency_configuration_defaults_and_validation ... ok
+test ha::runtime::admission_tests::discovery_capacity_is_bounded_without_blocking_business ... ok
+test ha::runtime::admission_tests::business_saturation_does_not_hide_cluster_discovery ... ok
+test storage::v2::tests::all_object_changes_and_watermark_rollback_on_one_conflict ... ok
+test storage::v2::tests::exclusive_ownership_and_incarnation_mismatch_fail_closed ... ok
+test storage::v2::tests::missing_payload_gap_conflict_and_resurrection_never_advance ... ok
+test ha::multi_device::tests::directory_rejects_rollback_missing_revocation_foreign_keys_and_stale_cas ... ok
+test storage::v2::tests::prepared_survives_reopen_but_is_invisible_until_decision ... ok
+test ha::multi_device::tests::public_directory_and_members_are_committed_together_and_revocation_is_per_device ... ok
+test ha::recovery::tests::snapshot_requires_authenticated_history_for_old_commit_evidence ... ok
+test ha::multi_device::tests::final_device_gate_rejects_prevalidated_requests_after_revocation_commits ... ok
+test ha::recovery::tests::restore_rejects_tampering_identity_reuse_active_process_and_overwrite ... ok
+test ha::recovery::tests::online_wal_snapshot_captures_its_own_watermark_and_restores_all_content ... ok
+
+test result: ok. 16 passed; 0 failed; 12 ignored; 0 measured; 0 filtered out; finished in 1.10s
+
+     Running unittests src\bin\envelope-ha-probe.rs (target\debug\deps\envelope_ha_probe-8846dedcc0e5dd94.exe)
+
+running 2 tests
+test tests::invalid_administrator_signature_does_not_fall_through ... ok
+test tests::unavailable_bootstrap_tries_next_but_valid_signature_wrong_cluster_still_fails ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src\bin\envelope-ha-recovery.rs (target\debug\deps\envelope_ha_recovery-87e92cd03361bce1.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\deps\envelope_server-e0828188db444b30.exe)
+
+running 6 tests
+test tests::rate_bucket_rejects_after_limit_and_resets_next_window ... ok
+test tests::rate_bucket_zero_limit_disables_submit ... ok
+test tests::rate_limit_client_ip_trusts_forwarded_header_only_from_loopback ... ok
+test tests::node_sync_tombstone_deletes_existing_mailbox_envelope ... ok
+test tests::node_sync_cursor_paginates_equal_timestamp_device_routes ... ok
+test tests::node_sync_signature_rejects_tampered_payload ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\bin\envelope-server-admin.rs (target\debug\deps\envelope_server_admin-a9ad9ce656d69780.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\envelope-server-ha.rs (target\debug\deps\envelope_server_ha-2ab3eb4f46631a19.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\ha_runtime.rs (target\debug\deps\ha_runtime-422b70a324043050.exe)
+
+running 4 tests
+test automatic_runtime_election_after_session_shutdown_recovers_mailbox ... ignored, requires ETCD_BIN; owns isolated etcd and simulates leader session shutdown
+test full_runtime_commit_results_switch_and_no_quorum ... ignored, requires ETCD_BIN; owns three isolated etcd processes and two HTTP/SQLite nodes
+test multi_device::independent_devices_offline_catchup_self_mirror_and_revocation ... ignored, requires ETCD_BIN; owns isolated three-member etcd and two HA HTTP/SQLite nodes
+test quota::quota_releases_once_survives_failover_and_migrates_legacy ... ignored, requires ETCD_BIN; isolated real two-replica quota lifecycle and migration
+
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\envelope_server_core-5ca3f7373016995c.exe)
+
+running 29 tests
+test ha::tests::decimal_numbers_are_portable_and_strict ... ok
+test ha::tests::domains_are_exact_and_v1_context_signatures_are_rejected ... ok
+test ha::tests::config_requires_distinct_business_failure_domains_and_three_voters ... ok
+test ha::tests::historical_config_cannot_authorize_status_or_future_commit_scope ... ok
+test ha::tests::request_auth_binds_exact_body_actor_cluster_kind_and_time ... ok
+test ha::tests::recipient_results_bind_contact_content_sequence_and_persisted_id ... ok
+test ha::tests::late_delivery_after_expiry_requires_actual_receipt_before_fixed_deadline ... ok
+test ha::tests::retry_never_changes_content_recipient_or_deadline ... ok
+test ha::tests::server_receipt_cannot_invent_delivery_and_bad_ack_cannot_turn_delivered ... ok
+test ha::tests::replicated_requires_two_distinct_matching_signed_preparations ... ok
+test ha::tests::expiration_requires_its_own_ordered_quorum_decision ... ok
+test ha::tests::status_requires_challenge_freshness_readiness_and_incarnation ... ok
+test ha::tests::typed_json_rejects_duplicates_and_unknown_fields_but_field_order_is_irrelevant ... ok
+test ha::tests::historic_replica_proofs_survive_node_key_rotation_with_independent_admin_trust ... ok
+test tests::delivery_status_signature_round_trips ... ok
+test ha::tests::staged_proof_has_one_actual_replica_and_never_regresses_storage ... ok
+test ha::tests::watermark_rejects_old_terms_and_only_admin_generation_resets_term ... ok
+test tests::intro_session_allows_normal_clock_skew ... ok
+test tests::envelope_submit_signature_round_trips ... ok
+test ha::tests::expiry_and_storage_history_are_independently_authenticated ... ok
+test tests::mailbox_pull_signature_round_trips ... ok
+test tests::node_challenge_signature_round_trips ... ok
+test tests::node_set_manifest_signature_round_trips ... ok
+test ha::tests::staged_expiry_requires_two_terminal_acks_without_promoting_ciphertext_storage ... ok
+test tests::mailbox_capacity_rejects_count_and_bytes_over_limit ... ok
+test ha::tests::shared_vectors_match_exact_wire_bytes ... ok
+test tests::oversized_envelope_is_rejected ... ok
+test tests::mailbox_ack_signature_round_trips ... ok
+test tests::signed_endpoint_registration_validates ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running unittests src\lib.rs (target\debug\deps\envelope_stego-cbabd65fc06424f8.exe)
+
+running 1 test
+test tests::payload_round_trip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\deps\envelope_store-e5eeddd288190dc0.exe)
+
+running 3 tests
+test tests::reused_message_counter_is_detected ... ok
+test tests::outbound_message_increments_counter ... ok
+test tests::duplicate_import_is_detected ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running unittests src\main.rs (target\debug\deps\yourturn_robot-d32cd782cdfef111.exe)
+
+running 2 tests
+test tests::reused_request_id_with_different_input_is_rejected ... ok
+test tests::seal_is_idempotent_and_decryptable ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+   Doc-tests envelope_bundle
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests envelope_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests envelope_ffi
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests envelope_net
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests envelope_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests envelope_server_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests envelope_stego
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests envelope_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

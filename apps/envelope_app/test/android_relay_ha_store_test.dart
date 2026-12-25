@@ -101,6 +101,41 @@ void main() {
     },
   );
 
+  test('a failed inbox batch neither advances its cursor nor leaks observations', () async {
+    final binding = receipt('replicated');
+    Future<void> save({required bool fail}) => store.relayHa.saveMailboxPage(
+      recipientKeyId: 'recipient',
+      cursor: 'page-2',
+      bindings: [binding],
+      enqueue: (batch) async {
+        await store.queueMultiDeviceIncoming(
+          batch: batch,
+          envelopeId: 'envelope',
+          senderKeyId: 'sender',
+          envelopeBase64: 'AQID',
+          notAfter: 9000,
+        );
+        if (fail) batch.insert('missing_table', {'id': 1});
+      },
+    );
+    await store.relayHa.saveMailboxPage(
+      recipientKeyId: 'recipient',
+      cursor: 'page-1',
+      bindings: [],
+      enqueue: (_) async {},
+    );
+    await expectLater(save(fail: true), throwsA(isA<DatabaseException>()));
+    await reopen();
+    expect(await store.relayHa.mailboxCursor('recipient'), 'page-1');
+    expect(await store.pendingMultiDeviceIncoming(), isEmpty);
+    expect(await store.relayHa.wasMailboxObserved(binding), isFalse);
+    await save(fail: false);
+    await reopen();
+    expect(await store.relayHa.mailboxCursor('recipient'), 'page-2');
+    expect((await store.pendingMultiDeviceIncoming()).single['not_after'], 9000);
+    expect(await store.relayHa.wasMailboxObserved(binding), isTrue);
+  });
+
   test('business/outbox batch rolls back together on write failure', () async {
     await expectLater(
       store.relayHa.stageOutgoing(
@@ -146,6 +181,101 @@ void main() {
     },
   );
 
+  test('only byte-identical verified pending replication polls are read-only',
+      () async {
+    await store.relayHa.stageOutgoing([intent()]);
+    final proof = {
+      ...receipt('replicated'),
+      'delivery_state': 'pending',
+      'node_signature': 'first',
+    };
+    final original = jsonEncode(proof);
+    await store.relayHa.applyStorageEvidence(original, verify: verified);
+    await reopen();
+    final raw = await databaseFactoryFfi.openDatabase(
+      '${directory.path}/envelope_chat_secure.db',
+    );
+    await raw.execute('''
+      CREATE TRIGGER fail_repeat BEFORE UPDATE ON relay_ha_outbox
+      BEGIN SELECT RAISE(ABORT, 'unexpected proof update'); END
+    ''');
+    var checks = 0;
+    Future<void> poll(String value, {RelayProofVerifier? verifier}) =>
+        store.relayHa.applyStorageEvidence(
+          value,
+          pollingReplicated: true,
+          verify: (input) {
+            checks++;
+            return (verifier ?? verified)(input);
+          },
+        );
+    await poll(original);
+    await poll(original);
+    await expectLater(
+      poll(original, verifier: (_) async => throw const FormatException('sig')),
+      throwsFormatException,
+    );
+    for (final key in [
+      'sender_key_id',
+      'recipient_key_id',
+      'envelope_id',
+      'cluster_id',
+      'operation_id',
+      'envelope_sha256',
+      'not_after',
+    ]) {
+      // Even a byte hit cannot excuse a mismatched verified binding.
+      await expectLater(
+        poll(original, verifier: (_) async => {...proof, key: 'changed'}),
+        throwsFormatException,
+      );
+    }
+    expect(checks, 10);
+    final changed = jsonEncode({...proof, 'node_signature': 'second'});
+    await expectLater(poll(changed), throwsA(isA<DatabaseException>()));
+    expect((await row())['storage_evidence_json'], original);
+    await raw.execute('DROP TRIGGER fail_repeat');
+    await poll(changed);
+    expect((await row())['storage_evidence_json'], changed);
+    await poll(jsonEncode({
+      ...proof,
+      'delivery_state': 'expired',
+      'expiry_evidence': {'expired_at': '9000'},
+    }));
+    await poll(original);
+    expect((await row())['delivery_state'], 'expired');
+    await store.relayHa.applyRecipientResult(
+      jsonEncode(result()),
+      verify: verified,
+    );
+    await reopen();
+    expect((await row())['delivery_state'], 'delivered');
+    expect((await row())['envelope_b64'], 'AQID');
+  });
+
+  test('first expiry poll may include a stale deferred observation', () async {
+    await store.relayHa.stageOutgoing([intent()]);
+    await expectLater(
+      store.relayHa.applyRecipientResult(
+        jsonEncode({...result(), 'received_at': '9000'}),
+        verify: verified,
+      ),
+      throwsFormatException,
+    );
+    await store.relayHa.applyStorageEvidence(
+      jsonEncode({
+        ...receipt('replicated'),
+        'delivery_state': 'expired',
+        'expiry_evidence': {'expired_at': '9000'},
+      }),
+      verify: verified,
+    );
+    await store.relayHa.applyRecipientResult(
+      jsonEncode(result(outcome: 'deferred')),
+      verify: verified,
+    );
+    expect((await row())['delivery_state'], 'expired');
+  });
   test('chat deletion preserves hidden HA recovery outbox', () async {
     await store.relayHa.stageOutgoing([intent()]);
     await store.addMessage(
@@ -164,6 +294,33 @@ void main() {
     await store.deleteMessages(['message']);
     expect((await row())['envelope_b64'], 'AQID');
   });
+
+  test(
+    'verified staged expiry persists without inventing replicated storage',
+    () async {
+      await store.relayHa.stageOutgoing([intent()]);
+      final proof = {
+        ...receipt('staged_single'),
+        'delivery_state': 'expired',
+        'expiry_evidence': {
+          'expected_object_version': '0',
+          'expired_at': '9000',
+        },
+      };
+      await store.relayHa.applyStorageEvidence(
+        jsonEncode(proof),
+        verify: verified,
+      );
+      await reopen();
+      expect((await row())['storage_state'], 'staged_single');
+      expect((await row())['delivery_state'], 'expired');
+      await store.relayHa.applyStorageEvidence(
+        jsonEncode(receipt('staged_single')),
+        verify: verified,
+      );
+      expect((await row())['delivery_state'], 'expired');
+    },
+  );
 
   test(
     'prepared batch retains unattempted parts before any transport starts',

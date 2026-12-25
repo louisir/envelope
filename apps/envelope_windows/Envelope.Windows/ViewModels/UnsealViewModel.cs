@@ -11,6 +11,7 @@ public sealed class UnsealViewModel : PageViewModel
     private string _envelopeBase64 = string.Empty;
     private string _selectedFileName = string.Empty;
     private bool _identityReady;
+    private string? _sessionKeyId;
     private string? _pendingExternalPath;
     private int _importingPendingPath;
 
@@ -18,10 +19,10 @@ public sealed class UnsealViewModel : PageViewModel
     {
         _workspace = workspace;
         RecentEnvelopes = new ObservableCollection<RecentEnvelopeUiModel>();
-        ChooseFileCommand = new AsyncRelayCommand(_ => ChooseFileAsync());
+        ChooseFileCommand = new AsyncRelayCommand(_ => ChooseFileAsync(), _ => IdentityReady);
         ImportPathCommand = new AsyncRelayCommand(
             parameter => ImportPathAsync(parameter?.ToString()),
-            parameter => !string.IsNullOrWhiteSpace(parameter?.ToString()));
+            parameter => IdentityReady && !string.IsNullOrWhiteSpace(parameter?.ToString()));
         PasteCommand = new AsyncRelayCommand(_ => PasteAsync());
         OpenTextCommand = new AsyncRelayCommand(
             _ => OpenTextAsync(),
@@ -55,6 +56,8 @@ public sealed class UnsealViewModel : PageViewModel
         {
             if (SetProperty(ref _identityReady, value))
             {
+                ChooseFileCommand.RaiseCanExecuteChanged();
+                ImportPathCommand.RaiseCanExecuteChanged();
                 OpenTextCommand.RaiseCanExecuteChanged();
             }
         }
@@ -72,6 +75,13 @@ public sealed class UnsealViewModel : PageViewModel
 
     public override void ApplySnapshot(UiWorkspaceSnapshot snapshot)
     {
+        if (_sessionKeyId is not null && _sessionKeyId != snapshot.Identity?.SessionKeyId)
+        {
+            _pendingExternalPath = null;
+            EnvelopeBase64 = string.Empty;
+            SelectedFileName = string.Empty;
+        }
+        _sessionKeyId = snapshot.Identity?.SessionKeyId;
         IdentityReady = snapshot.Identity?.IsReady == true;
         RecentEnvelopes.Clear();
         foreach (var item in snapshot.RecentEnvelopes.OrderByDescending(item => item.OpenedAt))

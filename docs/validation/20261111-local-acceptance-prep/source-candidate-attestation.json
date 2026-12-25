@@ -1,0 +1,35 @@
+{
+  "verified": true,
+  "candidate_id": "SRC-20261111-LOCAL01",
+  "files": 384,
+  "archive_sha256": "af503c3a83409da88db98100a91323d1dcec7dd2335fb18766c51e5ef5fe2b16",
+  "extracted": null,
+  "source_manifest_sha256": "47b668c69ae2db720e50bb80437ced3bab42272cc73b450a168ddde87c51cd05",
+  "captured_source_files_match_worktree": true,
+  "restored_source_files_unchanged_after_build": true,
+  "restored_windows_build": {
+    "exit_code": 0,
+    "warnings": 0,
+    "errors": 0
+  },
+  "restored_wpf": {
+    "exit_code": 0,
+    "passed": 225,
+    "binding_errors": 0
+  },
+  "restored_helper_tests": {
+    "exit_code": 0,
+    "passed": 23,
+    "native_library_external_dependency": "target/release/envelope_ffi.dll",
+    "native_library_sha256": "45caa1b620e1cf03e2ebe9d06ce106b7b39069b8138e0bda559783dd28b3d723"
+  },
+  "formal_acceptance": false,
+  "release_candidate": false,
+  "post_snapshot_attestation": true,
+  "logs": {
+    "restored-wpf.log": "a765ca04ce2de6cca2094a9c0073198787552ca1fc92ca9a6bfbfbb8f995bc92",
+    "restored-tools.log": "60e38efe254a3bca58a692ec4437008eada6975425cb442d54213b8b82989b84",
+    "restored-windows-build.log": "5c446232bb12958e31d81b3dd16bfd84b9741d0007c7648893c4a0bb73d15f5a"
+  },
+  "source_snapshot_excludes_this_post_capture_attestation": true
+}

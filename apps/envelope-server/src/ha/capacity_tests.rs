@@ -2,7 +2,6 @@ use super::*;
 use crate::storage::v2::DatabaseIdentity;
 use envelope_core::{Identity, encode_bytes};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
-use std::path::PathBuf;
 
 struct Harness {
     coordinator: Coordinator,
@@ -26,7 +25,7 @@ impl Harness {
         let admin = Identity::generate("admin");
         let s1 = Identity::generate("S1");
         let s2 = Identity::generate("S2");
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let (stamp, directory) = crate::test_workspace::reserve("ha-capacity-tests");
         let mut config = ClusterConfigV2 {
             protocol_version: 2,
             cluster_id: format!("capacity-{stamp}"),
@@ -65,9 +64,7 @@ impl Harness {
                 .publish_ready(&session, 0, ServiceMode::Degraded)
                 .await?
         );
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/ha-capacity-tests/{stamp}/business.sqlite3"
-        ));
+        let path = directory.join("business.sqlite3");
         let store = V2Store::open(
             &path,
             DatabaseIdentity {

@@ -73,6 +73,9 @@ public sealed record GroupEventRecord(
     long CreatedAtUnixMs,
     string PayloadJson);
 
+public sealed record EnvelopeDevicePair(
+    string SenderDeviceId, ulong SenderGeneration, string RecipientDeviceId, ulong RecipientGeneration);
+
 public sealed record PendingEnvelopeRecord(
     string EnvelopeId,
     string RecipientKeyId,
@@ -87,7 +90,8 @@ public sealed record PendingEnvelopeRecord(
     int ChildCount = 1,
     DeliveryState DeliveryState = DeliveryState.Pending,
     string? LastRoute = null,
-    HaOutboundState? Ha = null);
+    HaOutboundState? Ha = null,
+    string? RecipientAccountKeyId = null, EnvelopeDevicePair? DevicePair = null);
 
 public sealed record MailboxQuarantineRecord(
     string EnvelopeId,
@@ -108,7 +112,8 @@ public sealed record DeferredMailboxEnvelopeRecord(
     int EnvelopeSizeBytes,
     long FirstDeferredAtUnixMs,
     long LastAttemptAtUnixMs,
-    int AttemptCount = 1);
+    int AttemptCount = 1,
+    long? NotAfterUnixMs = null);
 
 public sealed record SealedEnvelopeRecord(
     string EnvelopeId,
@@ -162,6 +167,9 @@ public sealed class WindowsClientState
     public string DeviceId { get; set; } = $"windows-{Guid.NewGuid():N}";
     public string? CurrentP2pTicket { get; set; }
     public SecureIdentityRecord? Identity { get; set; }
+    public MultiDeviceAccountState? MultiDeviceAccount { get; set; }
+    public PendingDeviceLinkState? PendingDeviceLink { get; set; }
+    public PendingAccountRecovery? PendingAccountRecovery { get; set; }
     public SecureStoreSettings Settings { get; set; } = new();
     public List<StoredContact> Contacts { get; init; } = [];
     public List<ChatMessageRecord> Messages { get; init; } = [];
@@ -299,17 +307,23 @@ public static class GroupRules
         string selfKeyId)
     {
         var snapshot = members.ToArray();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        if (!group.IsActive || !Enum.IsDefined(group.Policy) || snapshot.Any(member =>
+                member.GroupId != group.GroupId || string.IsNullOrWhiteSpace(member.KeyId) || !keys.Add(member.KeyId)))
+            throw new InvalidOperationException("群组或成员名单无效，请更新群成员后重试。");
         var self = snapshot.FirstOrDefault(member => member.KeyId == selfKeyId);
         if (self?.Status != GroupMemberStatus.Active)
         {
             throw new InvalidOperationException("你尚未加入该群，不能发送群消息。");
         }
 
-        return snapshot
+        var recipients = snapshot
             .Where(member => member.KeyId != selfKeyId && member.Status == GroupMemberStatus.Active)
-            .Where(member => !string.IsNullOrWhiteSpace(member.ContactJson))
             .Where(member => group.Policy != GroupPolicy.Verified || member.TrustState is
                 GroupTrustState.Verified or GroupTrustState.Inviter or GroupTrustState.ConsensusAdmitted)
             .ToArray();
+        if (recipients.Any(member => string.IsNullOrWhiteSpace(member.ContactJson)))
+            throw new InvalidOperationException("群成员的联系人资料不完整，请更新群成员后重试。");
+        return recipients;
     }
 }

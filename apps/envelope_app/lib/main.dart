@@ -5,10 +5,9 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:crypto/crypto.dart' as crypto;
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:path/path.dart' as p;
 import 'package:qr_flutter/qr_flutter.dart';
@@ -17,14 +16,26 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'app_localizations.dart';
 import 'android_chat_store.dart';
 import 'android_db_store.dart';
+import 'android_group_delivery.dart';
+import 'android_inbox_refresh.dart';
 import 'android_mailbox_reliability.dart';
+import 'android_mailbox_wakeup.dart';
 import 'android_p2p.dart';
 import 'android_relay_ha_adapter.dart';
 import 'android_relay_ha_client.dart';
+import 'android_relay_ha_store.dart';
+import 'android_multi_device.dart';
+import 'android_multi_device_outbox.dart';
+import 'android_multi_device_routes.dart';
+import 'android_account_recovery.dart';
+import 'account_recovery_actions.dart';
 import 'android_server.dart';
 import 'android_secure_store.dart';
 import 'diagnostic_log.dart';
 import 'envelope_native.dart';
+
+part 'private_lab.dart';
+part 'private_lab_ui_source.dart';
 
 const String _defaultDisplayName = 'Envelope User';
 const String _defaultDesktopMessageHint = '你好，这是一条来自 Envelope UI 的消息。';
@@ -34,9 +45,9 @@ const String _sourceRepositoryUrl = 'https://github.com/louisir/envelope';
 const String _appLicense = 'AGPL-3.0-or-later';
 const String _appDisplayVersion = String.fromEnvironment(
   'ENVELOPE_APP_VERSION',
-  defaultValue: 'v1.0.1.dev',
+  defaultValue: '0.0.000000.000000.000',
 );
-const bool _adbBridgeEnabled = bool.fromEnvironment(
+const bool _adbBridgeEnabled = !_privateLabEnabled && bool.fromEnvironment(
   'ENVELOPE_ADB_BRIDGE',
   defaultValue: kDebugMode,
 );
@@ -176,6 +187,7 @@ class _AndroidDeferredMailboxRetryResult {
 }
 
 void main() {
+  if (_privateLabEnabled) HttpOverrides.global = _PrivateLabHttp();
   runApp(const EnvelopeApp());
 }
 
@@ -197,9 +209,7 @@ class EnvelopeApp extends StatelessWidget {
       supportedLocales: EnvelopeLocalizations.supportedLocales,
       localizationsDelegates: const [
         EnvelopeLocalizations.delegate,
-        GlobalMaterialLocalizations.delegate,
-        GlobalWidgetsLocalizations.delegate,
-        GlobalCupertinoLocalizations.delegate,
+        ...GlobalMaterialLocalizations.delegates,
       ],
       theme: ThemeData(
         colorScheme: scheme,
@@ -233,6 +243,12 @@ class EnvelopeHomePage extends StatefulWidget {
   const EnvelopeHomePage({super.key, required this.autoRefresh});
 
   final bool autoRefresh;
+
+  // The Android scaffold uses its own secure chat store. The CLI fallback
+  // would probe for a desktop executable and then try to run Cargo.
+  @visibleForTesting
+  bool shouldRefreshCliOnStartup({required bool isAndroid}) =>
+      autoRefresh && !isAndroid;
 
   @override
   State<EnvelopeHomePage> createState() => _EnvelopeHomePageState();
@@ -278,7 +294,12 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   late final AndroidSecureIdentityStore _secureStore;
   late final AndroidP2pTransport _androidP2p;
   Future<AndroidRelayHaClient>? _androidRelayClient;
-  bool _androidRelaySyncInFlight = false;
+  _PrivateLab? _lab;
+  Completer<void>? _androidRelaySync;
+  AndroidMultiDeviceOutbox _multiDeviceOutbox = AndroidMultiDeviceOutbox();
+  final _deviceRoutes = <String, DeviceRouteRow>{};
+  String? _publishedDeviceTicket;
+  bool _receivingDeviceFrame = false;
   DateTime? _androidRelayRetryAfter;
   int _androidRelayOutboxOffset = 0;
 
@@ -296,6 +317,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   bool _androidLocalLockAvailable = false;
   bool _androidLocalLockUnlocked = true;
   bool _androidLocalLockBusy = false;
+  int _androidGroupLockGeneration = 0;
   DateTime? _androidLocalLockBackgroundedAt;
   String _androidSigningFingerprint = '';
   String? _androidP2pTicket;
@@ -318,7 +340,14 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   String? _androidLastMessageSyncError;
   String? _androidLastLocalBackupError;
   SecureIdentityRecord? _secureIdentity;
+  Future<void>? _initialIdentityRead;
+  AndroidMultiDeviceState? _multiDeviceState;
   AndroidChatStore _androidChatStore = AndroidChatStore.empty();
+  int _androidChatRefreshGeneration = 0;
+  bool _androidReadOnResume = false;
+  final _androidInboxWindow = AndroidInboxWindow(
+    pageSize: _androidMessagesPageSize,
+  );
   List<AndroidSealedEnvelopeRecord> _androidSealHistory = const [];
   final Map<String, int> _androidMessageLimitsByContact = <String, int>{};
   final Map<String, int> _androidMessageLimitsByGroup = <String, int>{};
@@ -328,7 +357,13 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   Map<String, int> _androidIncomingConversationCounts = const <String, int>{};
   int _androidMessageCount = 0;
   int _androidPendingCount = 0;
-  String? _selectedAndroidContactKeyId;
+  String? _androidSelectedPeer;
+  String? get _selectedAndroidContactKeyId => _androidSelectedPeer;
+  set _selectedAndroidContactKeyId(String? peer) {
+    if (_androidSelectedPeer != peer) _androidInboxWindow.reset();
+    _androidSelectedPeer = peer;
+  }
+
   String? _selectedAndroidGroupId;
   bool _androidMessageSelectionMode = false;
   bool _androidLoadingEarlierMessages = false;
@@ -342,6 +377,16 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   String? _nativeError;
   Process? _p2pProcess;
   Timer? _androidMailboxPullTimer;
+  late final _androidMailboxWakeup = AndroidMailboxWakeup(
+    () => unawaited(_pullAndroidServerMailboxSilently()),
+    onDispatch: _privateLabEnabled ? (wake) => _lab?.mailboxWake(wake) : null,
+    canWake: () =>
+        mounted &&
+        _androidMailboxPullTimer != null &&
+        !_busy &&
+        !_androidMailboxPullInFlight &&
+        _androidRelaySync == null,
+  );
   Timer? _androidAutoBackupTimer;
   AndroidPickedFile? _pendingExternalEnvelopeFile;
   Timer? _recoveryPhraseClearTimer;
@@ -411,23 +456,29 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     }
     unawaited(_initializeAndroidLocalLock());
     unawaited(_loadAndroidRuntimeSecurityInfo());
-    unawaited(_refreshSecureIdentity());
+    _initialIdentityRead = _refreshSecureIdentity().whenComplete(() {
+      _initialIdentityRead = null;
+    });
     unawaited(_refreshAndroidChatStore());
     if (Platform.isAndroid) {
       unawaited(_loadAndroidAutoBackupSettings());
       unawaited(
-        _loadAndroidSyncServiceUrl().whenComplete(() {
+        (_privateLabEnabled
+                ? (_lab = _PrivateLab(this)).start()
+                : _loadAndroidSyncServiceUrl())
+            .whenComplete(() {
           if (mounted) _startAndroidMailboxAutoPull();
         }),
       );
     }
-    if (widget.autoRefresh) {
+    if (widget.shouldRefreshCliOnStartup(isAndroid: Platform.isAndroid)) {
       unawaited(_refreshStore());
     }
   }
 
   @override
   void dispose() {
+    _lab?.stop();
     WidgetsBinding.instance.removeObserver(this);
     _storeDirController.dispose();
     _displayNameController.dispose();
@@ -454,7 +505,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     unawaited(_p2pStdoutSubscription?.cancel());
     unawaited(_p2pStderrSubscription?.cancel());
     _p2pProcess?.kill();
-    _androidMailboxPullTimer?.cancel();
+    _stopAndroidMailboxAutoPull();
     _androidAutoBackupTimer?.cancel();
     final relay = _androidRelayClient;
     if (relay != null) {
@@ -467,12 +518,13 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!Platform.isAndroid) return;
-    if (state == AppLifecycleState.paused ||
+    if (state == AppLifecycleState.detached ||
+        state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
+      _discardAndroidInboxWindow(keepSelection: _androidMessageSelectionMode);
       _clearRecoveryPhrase(refresh: false);
-      _androidMailboxPullTimer?.cancel();
-      _androidMailboxPullTimer = null;
+      _stopAndroidMailboxAutoPull();
       _androidAutoBackupTimer?.cancel();
       _androidAutoBackupTimer = null;
       if (_androidLocalLockEnabled) {
@@ -481,6 +533,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       return;
     }
     if (state != AppLifecycleState.resumed) return;
+    _resumeAndroidChatRead();
     _startAndroidMailboxAutoPull();
     _scheduleAndroidAutoBackupTimer();
     unawaited(_maybeRunAndroidAutoBackup(reason: 'app_resumed'));
@@ -490,6 +543,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     if (backgroundedAt == null) return;
     final elapsed = DateTime.now().difference(backgroundedAt);
     if (elapsed >= _androidLocalLockResumeGrace && mounted) {
+      _androidGroupLockGeneration++;
       setState(() => _androidLocalLockUnlocked = false);
     }
   }
@@ -499,7 +553,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     return text.isEmpty ? fallback : text;
   }
 
-  String get _configuredEnvelopeServerUrl => _textOrDefault(
+  String get _configuredEnvelopeServerUrl => _privateLabEnabled
+      ? (_lab?.url ?? '')
+      : _textOrDefault(
     _envelopeServerUrlController,
     _defaultEnvelopeServerUrl,
   ).trim();
@@ -617,9 +673,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     final delay = _nextAndroidAutoBackupDelay();
     _androidAutoBackupTimer = Timer(delay, () {
       unawaited(
-        _maybeRunAndroidAutoBackup(
-          reason: 'timer',
-        ).whenComplete(_scheduleAndroidAutoBackupTimer),
+        _maybeRunAndroidAutoBackup(reason: 'timer')
+            .whenComplete(_scheduleAndroidAutoBackupTimer),
       );
     });
   }
@@ -649,6 +704,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       await _secureStore.writeSyncServiceUrl(normalized);
     }
     EnvelopeServerClient.clearNodeCache();
+    _androidMailboxWakeup.stop();
     final priorRelay = _androidRelayClient;
     _androidRelayClient = null;
     if (priorRelay != null) {
@@ -740,30 +796,84 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
 
   void _startAndroidMailboxAutoPull() {
     if (!Platform.isAndroid) return;
-    _androidMailboxPullTimer?.cancel();
-    unawaited(_pullAndroidServerMailboxSilently());
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
+    _stopAndroidMailboxAutoPull();
     _androidMailboxPullTimer = Timer.periodic(
       _androidMailboxForegroundPullInterval,
-      (_) => unawaited(_pullAndroidServerMailboxSilently()),
+      (_) {
+        if (_androidRelaySync == null) _androidMailboxWakeup.signal();
+      },
     );
+    _androidMailboxWakeup.signal();
+  }
+
+  void _stopAndroidMailboxAutoPull() {
+    _androidMailboxPullTimer?.cancel();
+    _androidMailboxPullTimer = null;
+    _androidMailboxWakeup.stop();
+  }
+
+  void _deferAndroidRelay(Duration delay) {
+    final until = DateTime.now().add(delay);
+    if (_androidRelayRetryAfter == null ||
+        until.isAfter(_androidRelayRetryAfter!)) {
+      _androidRelayRetryAfter = until;
+    }
   }
 
   Future<void> _pullAndroidServerMailboxSilently() async {
     if (!mounted || !Platform.isAndroid || !_secureStore.isSupported) return;
     if (_configuredEnvelopeServerUrl.isEmpty) return;
-    if (_androidMailboxPullInFlight || _androidRelaySyncInFlight) return;
     final retryAfter = _androidRelayRetryAfter;
     if (retryAfter != null && DateTime.now().isBefore(retryAfter)) return;
-    _androidRelaySyncInFlight = true;
+    final sync = _androidRelaySync = Completer<void>();
     final startedAt = DateTime.now();
     try {
-      await _refreshSecureIdentity(startP2p: false);
+      // The very first automatic pull can race initState's secure-store
+      // read and migration. Join it; subsequent pulls still refresh identity.
+      _lab?.receivePhase('sync_begin_ms');
+      await (_initialIdentityRead ??
+          _refreshSecureIdentity(
+            startP2p: false,
+            onTiming: _lab?.identityTiming,
+          ));
+      _lab?.receivePhase('identity_ready_ms');
       if (!mounted || _secureIdentity == null) return;
-      await _reconcileAndroidRelayOutbox();
+      final multi = _multiDeviceState?.isBound == true;
+      if (multi) await _advertiseDeviceListener();
+      if (!multi) await _reconcileAndroidRelayOutbox();
       final pull = await _pullAndroidServerMailbox(
         updateDetails: false,
         refreshIdentity: false,
+        automatic: true,
       );
+      if (multi) {
+        await _syncMultiDeviceOutgoing(
+          deferForForeground: () {
+            if (!_busy || !mounted || _androidMailboxPullTimer == null) {
+              return false;
+            }
+            // Both _busy and _androidRelaySync still gate dispatch. _run
+            // flushes this hint on release, or stop() discards it on logout.
+            _androidMailboxWakeup.signal();
+            return true;
+          },
+        );
+        final relay = await _getAndroidRelayClient();
+        final identity = _secureIdentity;
+        if (mounted && _androidMailboxPullTimer != null && identity != null) {
+          // This wait never owns _androidRelaySync. A user send, account
+          // replacement or manual refresh must not queue behind a long poll.
+          unawaited(
+            _androidMailboxWakeup.arm(
+              client: relay,
+              actorId: identity.keyId,
+              identityJson: identity.identityJson,
+            ),
+          );
+        }
+      }
       final receipts = await _syncAndroidDeliveryReceiptsSilently();
       _markAndroidMessageSyncSucceeded();
       _logDiagnostic('info', 'mailbox_auto_sync_success', {
@@ -779,9 +889,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       });
     } catch (error) {
       if (error is RelayHaException && error.code == 'RATE_LIMITED') {
-        _androidRelayRetryAfter = DateTime.now().add(
-          error.retryAfter ?? const Duration(seconds: 30),
-        );
+        _androidMailboxWakeup.stop();
+        _deferAndroidRelay(error.retryAfter ?? const Duration(seconds: 30));
       }
       _markAndroidMessageSyncFailed(error);
       _logDiagnostic('warn', 'mailbox_auto_sync_failure', {
@@ -790,7 +899,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       });
       debugPrint('Envelope mailbox auto-pull failed: $error');
     } finally {
-      _androidRelaySyncInFlight = false;
+      _androidRelaySync = null;
+      sync.complete();
+      _androidMailboxWakeup.flush();
     }
   }
 
@@ -1030,6 +1141,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       _androidHomeTab = _AndroidHomeTab.unseal;
       _androidMessageSelectionMode = false;
       _selectedAndroidMessageIds.clear();
+      _discardAndroidInboxWindow();
     });
     if (kind == 'open') return;
 
@@ -1072,6 +1184,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     });
 
     try {
+      // A foreground identity replacement must not overlap a background pull
+      // still writing the previous account's directory, inbox or result rows.
+      await _androidRelaySync?.future;
+      if (!mounted) return;
       await action();
       _logDiagnostic('info', 'operation_success', {
         'label': label,
@@ -1098,14 +1214,14 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       if (mounted) {
         setState(() => _busy = false);
         _schedulePendingExternalEnvelopeImport();
+        _androidMailboxWakeup.flush();
       }
     }
   }
 
   void _showRunErrorSnackBar(String message) {
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _scheduleRecoveryPhraseClear() {
@@ -1167,6 +1283,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         _details = '本地锁屏状态读取失败：$error';
       });
     }
+    _resumeAndroidChatRead();
   }
 
   Future<void> _loadAndroidRuntimeSecurityInfo() async {
@@ -1217,6 +1334,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     } finally {
       if (mounted) {
         setState(() => _androidLocalLockBusy = false);
+        _resumeAndroidChatRead();
       }
     }
   }
@@ -1358,15 +1476,23 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     String? details,
     SecureIdentityRecord? identity,
   }) {
+    _androidMailboxWakeup.stop();
     _secureIdentityReady = identity != null;
+    _androidInboxWindow.reset();
     _secureIdentity = identity;
-    _secureIdentityLabel = identity?.label;
+    _secureIdentityLabel = _multiDeviceState?.isBound == true
+        ? '${_multiDeviceState!.accountContact['display_name']} / ${_multiDeviceState!.accountKeyId}'
+        : identity?.label;
     _androidP2pListening = false;
     _androidP2pTicket = null;
     _androidP2pAddrs = const [];
     _androidP2pPort = null;
     _androidServerRegistrationTicketByUri.clear();
     _androidLastMessageSyncAt = null;
+    _multiDeviceOutbox = AndroidMultiDeviceOutbox();
+    _deviceRoutes.clear();
+    _publishedDeviceTicket = null;
+    _androidRelayOutboxOffset = 0;
     final relay = _androidRelayClient;
     _androidRelayClient = null;
     if (relay != null) {
@@ -1390,9 +1516,15 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     if (details != null) {
       _details = details;
     }
+    if (identity != null && _androidMailboxPullTimer != null) {
+      _androidMailboxWakeup.signal();
+    }
   }
 
-  Future<void> _clearAndroidIdentityAndChatStorageForReplacement() async {
+  Future<void> _clearAndroidIdentityAndChatStorageForReplacement({
+    bool preserveRecovery = false,
+  }) async {
+    _androidMailboxWakeup.stop();
     await _androidP2p.stop();
     final existingIdentity =
         _secureIdentity ??
@@ -1407,7 +1539,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     if (AndroidDbStore.instance.isOpen) {
       await AndroidDbStore.instance.close();
     }
-    await _secureStore.clearIdentity();
+    await _secureStore.clearIdentity(preserveRecovery: preserveRecovery);
+    _multiDeviceState = null;
     await _secureStore.writeAutoBackupLastAtUnixMs(null);
   }
 
@@ -1457,7 +1590,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         false;
   }
 
-  Future<void> _refreshSecureIdentity({bool startP2p = true}) async {
+  Future<void> _refreshSecureIdentity({
+    bool startP2p = true,
+    void Function(String, int)? onTiming,
+  }) async {
     if (!_secureStore.isSupported) {
       if (!mounted) return;
       setState(() {
@@ -1469,13 +1605,66 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     }
 
     try {
-      final record = await _secureStore.readIdentity();
+      final timer = onTiming == null ? null : (Stopwatch()..start());
+      final recoveryJson = await _secureStore.readAccountRecovery();
+      if (recoveryJson != null) {
+        final journal = multiDeviceMap(jsonDecode(recoveryJson));
+        if (journal['phase'] == 'installing' ||
+            journal['phase'] == 'installed') {
+          // Finish a previously authorized local replacement before exposing it.
+          await _accountRecovery.restore();
+          _resetAndroidIdentityRuntimeState();
+        }
+      }
+      onTiming?.call('identity_recovery_us', timer!.elapsedMicroseconds);
+      timer?.reset();
+      final snapshot = await _secureStore.readIdentitySnapshot(
+        onTiming: onTiming,
+      );
+      onTiming?.call('identity_snapshot_us', timer!.elapsedMicroseconds);
+      timer?.reset();
+      var record = snapshot.identity;
+      final multiDeviceJson = snapshot.multiDeviceState;
+      final multiDevice = multiDeviceJson == null
+          ? null
+          : AndroidMultiDeviceState.fromJson(multiDeviceJson);
+      if (multiDevice?.isBound == true &&
+          record?.keyId != multiDevice!.deviceKeyId) {
+        final contact = multiDeviceMap(
+          jsonDecode(
+            _nativeCore.contactFromIdentityJson(multiDevice.deviceIdentityJson),
+          ),
+        );
+        if (contact['key_id'] != multiDevice.deviceKeyId) {
+          throw const SecureStoreException('设备密钥与账户授权状态不匹配。');
+        }
+        _nativeCore.multiDevice({
+          'op': 'verify_certificate',
+          'now_unix_ms': DateTime.now().millisecondsSinceEpoch,
+          'certificate': multiDevice.certificate,
+          'expected_root_contact': multiDevice.accountContact,
+        });
+        record = await _secureStore.writeIdentity(
+          multiDevice.deviceIdentityJson,
+        );
+      }
       if (!mounted) return;
       setState(() {
+        String? boundAccount(AndroidMultiDeviceState? state) =>
+            state != null && state.isBound ? state.accountKeyId : null;
+        if (_secureIdentity?.keyId != record?.keyId ||
+            boundAccount(_multiDeviceState) != boundAccount(multiDevice)) {
+          _discardAndroidInboxWindow();
+        }
         _secureIdentityReady = record != null;
         _secureIdentity = record;
-        _secureIdentityLabel = record?.label;
+        _multiDeviceState = multiDevice;
+        _secureIdentityLabel = multiDevice?.isBound == true
+            ? '${multiDevice!.accountContact['display_name']} / ${multiDevice.accountKeyId}'
+            : record?.label;
       });
+      onTiming?.call('identity_apply_us', timer!.elapsedMicroseconds);
+      timer?.reset();
       if (record != null && Platform.isAndroid) {
         final db = await _ensureAndroidDbStore();
         final oldStoreJson = await _secureStore.readChatStore();
@@ -1484,10 +1673,11 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
           await _secureStore.clearChatStore();
           await _refreshAndroidChatStore();
         }
-        if (startP2p) {
+        if (startP2p && multiDevice?.isBound != true) {
           unawaited(_ensureAndroidP2pListening());
         }
       }
+      onTiming?.call('identity_legacy_us', timer!.elapsedMicroseconds);
       _schedulePendingExternalEnvelopeImport();
     } catch (error) {
       if (!mounted) return;
@@ -1509,73 +1699,104 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
           throw const SecureStoreException('本地锁屏认证未通过。');
         }
         final phrase = _nativeCore.generateRecoveryPhrase();
+        _recoveryPhraseController.text = phrase;
         final summary = _nativeCore.recoverIdentity(
           displayName: _currentDisplayName,
           recoveryPhrase: phrase,
         );
-        final record = await _secureStore.writeIdentity(summary.identityJson);
         await _clearAndroidChatStorage(refresh: false);
-
-        final p2pStatus = await _androidP2p.start(
-          deviceId: _androidDeviceIdFor(record),
-          onEnvelope: _handleAndroidP2pEnvelope,
+        final multiDevice = AndroidMultiDevice.generate(
+          native: _nativeCore.multiDevice,
+          displayName: 'Android $_currentDisplayName',
+          rootIdentityJson: summary.identityJson,
         );
+        _multiDeviceState = multiDevice;
+        await _multiDeviceClient.initializePrimary();
+        final record = await _secureStore.readIdentity();
+        if (record == null) throw const SecureStoreException('设备密钥保存失败。');
+
         if (!mounted) return;
         setState(() {
           _recoveryPhraseController.text = phrase;
           _resetAndroidIdentityRuntimeState(identity: record);
-          _androidP2pListening = p2pStatus.listening;
-          _androidP2pTicket = p2pStatus.ticket;
-          _androidP2pAddrs = p2pStatus.addrs;
-          _androidP2pPort = p2pStatus.port;
           _details = [
             'Android 身份已写入本机加密存储',
             'display name: ${record.displayName}',
-            'key id: ${record.keyId}',
+            'account key id: ${multiDevice.accountKeyId}',
+            'device key id: ${record.keyId}',
             '恢复词已经显示在输入框中，请离线保存。恢复词泄露即等同身份可被恢复。',
           ].join('\n');
         });
       });
 
-  Future<void> _saveRecoveredAndroidIdentity() async {
+  AndroidAccountRecovery get _accountRecovery => AndroidAccountRecovery(
+    native: _nativeCore.multiDevice,
+    readJournal: _secureStore.readAccountRecovery,
+    writeJournal: _secureStore.writeAccountRecovery,
+    clearJournal: _secureStore.clearAccountRecovery,
+    request:
+        (
+          path,
+          kind,
+          body,
+          identityJson,
+          actorId,
+          method, {
+          operationId,
+        }) async => (await _getAndroidRelayClient()).request(
+          path: path,
+          requestKind: kind,
+          actorId: actorId,
+          operationId: operationId ?? '$kind-${multiDeviceId()}',
+          identityJson: identityJson,
+          body: body,
+          method: method,
+        ),
+    install: (state) async {
+      final current = await _secureStore.readMultiDeviceState();
+      // A crash after installing the device must not clear its new messages on retry.
+      if (current == null ||
+          AndroidMultiDeviceState.fromJson(current).deviceKeyId !=
+              state.deviceKeyId) {
+        await _clearAndroidIdentityAndChatStorageForReplacement(
+          preserveRecovery: true,
+        );
+        await _secureStore.writeMultiDeviceState(state.toJson());
+      }
+      await _secureStore.writeIdentity(state.deviceIdentityJson);
+    },
+  );
+
+  Future<void> _saveRecoveredAndroidIdentity({bool resume = false}) async {
     if (!await _confirmAndroidIdentityReplacement() || !mounted) {
       _clearRecoveryPhrase();
       return;
     }
-    await _run('保存恢复身份', () async {
-      final replacingExistingIdentity = _secureIdentityReady;
-      final phrase = _requiredRecoveryPhrase('请先填写 BIP39 24 词恢复词。');
+    await _run('恢复账户', () async {
       try {
-        final summary = _nativeCore.recoverIdentity(
-          displayName: _currentDisplayName,
-          recoveryPhrase: phrase,
-        );
         if (_secureIdentityReady &&
             !await _requireAndroidLocalUnlockForHighRisk(
-              '恢复身份会替换当前本机身份和聊天数据。',
+              '恢复账户会在成功后替换本机身份和聊天数据。',
             )) {
           throw const SecureStoreException('本地锁屏认证未通过。');
         }
-
-        await _clearAndroidIdentityAndChatStorageForReplacement();
-        final record = await _secureStore.writeIdentity(summary.identityJson);
-        final p2pStatus = await _androidP2p.start(
-          deviceId: _androidDeviceIdFor(record),
-          onEnvelope: _handleAndroidP2pEnvelope,
+        final root = resume
+            ? null
+            : _nativeCore
+                  .recoverIdentity(
+                    displayName: _currentDisplayName,
+                    recoveryPhrase: _requiredRecoveryPhrase(
+                      '请先填写 BIP39 24 词恢复词。',
+                    ),
+                  )
+                  .identityJson;
+        await _accountRecovery.restore(
+          rootIdentityJson: root,
+          displayName: 'Android $_currentDisplayName',
         );
-        if (!mounted) return;
-        setState(() {
-          _resetAndroidIdentityRuntimeState(identity: record);
-          _androidP2pListening = p2pStatus.listening;
-          _androidP2pTicket = p2pStatus.ticket;
-          _androidP2pAddrs = p2pStatus.addrs;
-          _androidP2pPort = p2pStatus.port;
-          _details = [
-            replacingExistingIdentity ? '本机身份已替换' : '恢复身份已写入 Android 本机加密存储',
-            'display name: ${record.displayName}',
-            'key id: ${record.keyId}',
-          ].join('\n');
-        });
+        _resetAndroidIdentityRuntimeState();
+        await _refreshSecureIdentity();
+        if (mounted) setState(() => _details = '账户恢复完成，本机已使用新的独立设备密钥。');
       } finally {
         _clearRecoveryPhrase();
       }
@@ -1772,14 +1993,16 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   Future<_AndroidLocalBackupWriteResult> _createAndroidLocalBackupFile({
     required SecureIdentityRecord identity,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备账户备份尚未接入，请保管账户恢复词。');
+    }
     final db = await _ensureAndroidDbStore();
     var store = await db.exportLocalBackupStore(
       recipientIdentityKeyId: identity.keyId,
     );
     store = _validateAndroidPortableGroupEvents(store);
-    final backupEnvelopeCounter = store.nextMessageCounter;
+    final backupEnvelopeCounter = await db.reserveMessageCounter();
     final nextCounter = androidAdvanceMessageCounter(backupEnvelopeCounter);
-    await db.setNextMessageCounter(nextCounter);
     store = store.copyWith(nextMessageCounter: nextCounter);
     final plaintext = _androidLocalBackupPayloadJson(
       identity: identity,
@@ -1897,6 +2120,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   });
 
   Future<void> _maybeRunAndroidAutoBackup({required String reason}) async {
+    if (_multiDeviceState?.isBound == true) return;
     if (!mounted ||
         !Platform.isAndroid ||
         !_secureStore.isSupported ||
@@ -2069,9 +2293,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     if (storeJson is! Map) {
       throw const SecureStoreException('本地备份缺少联系人和群组数据。');
     }
-    var store = AndroidChatStore.fromJson(
-      storeJson.cast<String, Object?>(),
-    ).copyWith(messages: const []);
+    var store = AndroidChatStore.fromJson(storeJson.cast<String, Object?>())
+        .copyWith(messages: const []);
     final replayRecipient = store.receivedCounterRecipientKeyId?.trim() ?? '';
     if (replayRecipient.isNotEmpty &&
         replayRecipient != effectiveRecovered.keyId) {
@@ -2279,17 +2502,114 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     });
   }
 
+  bool get _androidChatVisible =>
+      mounted &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      _androidHomeTab == _AndroidHomeTab.chat &&
+      _androidLocalLockChecked &&
+      !_androidLocalLockBusy &&
+      (!_androidLocalLockEnabled || _androidLocalLockUnlocked);
+
+  void _resumeAndroidChatRead() {
+    if (!_androidReadOnResume) return;
+    // Resume may re-lock the app in the same lifecycle callback. Wait until
+    // the chat is visible again before reconciling unread counts.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_androidReadOnResume || !_androidChatVisible) return;
+      _androidReadOnResume = false;
+      unawaited(_refreshAndroidChatStore());
+    });
+  }
+
+  AndroidInboxThread? get _activeAndroidInboxThread {
+    final peer = _selectedAndroidContactKeyId;
+    final state = _multiDeviceState;
+    if (peer == null ||
+        _selectedAndroidGroupId != null ||
+        !_androidChatVisible ||
+        state == null ||
+        !state.isBound ||
+        state.deviceKeyId != _secureIdentity?.keyId ||
+        _androidChatStore.findContact(peer) == null) {
+      return null;
+    }
+    return (account: state.accountKeyId, device: state.deviceKeyId, peer: peer);
+  }
+
+  AndroidInboxThread? get _growingAndroidInboxThread =>
+      _androidLoadingEarlierMessages ? null : _activeAndroidInboxThread;
+
+  void _discardAndroidInboxWindow({bool keepSelection = false}) {
+    _androidInboxWindow.reset(keepSelection: keepSelection);
+    _trimAndroidInboxPage();
+  }
+
+  void _trimAndroidInboxPage() {
+    final peer = _selectedAndroidContactKeyId;
+    if (peer == null ||
+        _selectedAndroidGroupId != null ||
+        _multiDeviceState?.isBound != true) {
+      return;
+    }
+    final messages = _androidChatStore.messages;
+    final limit = _androidMessageLimitForContact(peer);
+    if (messages.length > limit) {
+      _androidChatStore = _androidChatStore.copyWith(
+        messages: messages.sublist(messages.length - limit),
+      );
+    }
+  }
+
+  AndroidInboxView? _visibleAndroidInboxView() {
+    final peer = _selectedAndroidContactKeyId;
+    if (peer == null ||
+        !_androidChatVisible ||
+        _selectedAndroidGroupId != null ||
+        _androidMessageSelectionMode ||
+        _androidLoadingEarlierMessages) {
+      return null;
+    }
+    return (
+      peer: peer,
+      limit: _androidMessageLimitForContact(peer),
+      store: _androidChatStore,
+      generation: _androidChatRefreshGeneration,
+      account: _secureIdentity?.keyId,
+      device: _multiDeviceState?.deviceKeyId,
+    );
+  }
+
+  Future<void> _previewAndroidInbox(AndroidDbStore db) async {
+    try {
+      await previewAndroidInbox(
+        visible: _visibleAndroidInboxView,
+        load: (view) => db.getChatPage(peerKeyId: view.peer, limit: view.limit),
+        show: (view, page) => setState(() {
+          _androidChatStore = view.store.copyWith(messages: page.messages);
+          _androidMessageCount = page.total;
+          _markAndroidContactMessagesSeen(view.peer);
+        }),
+      );
+    } catch (error) {
+      // The message has already committed. Refresh failures must not turn it
+      // into a deferred delivery. finish() will still re-read the full store.
+      _logDiagnostic('warn', 'android_inbox_preview_failed', {'error': '$error'});
+    }
+  }
+
   Future<void> _refreshAndroidChatStore() async {
     if (!_secureStore.isSupported) return;
+    final generation = ++_androidChatRefreshGeneration;
     try {
       final db = await _ensureAndroidDbStore();
       final identityKeyId = _secureIdentity?.keyId.trim() ?? '';
       if (identityKeyId.isNotEmpty) {
         await db.bindLegacyReceivedCountersToIdentity(identityKeyId);
       }
-      final contacts = await db.getContacts();
-      var groups = await db.getGroups();
-      final groupMembers = await db.getGroupMembers();
+      final directory = await db.getChatDirectory();
+      final contacts = directory.contacts;
+      var groups = directory.groups;
+      final groupMembers = directory.groupMembers;
       final locallyDissolvedGroupIds = _androidGroupIdsToDissolveOnRefresh(
         groups: groups,
         groupMembers: groupMembers,
@@ -2339,49 +2659,47 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
           : selectedKeyId == null
           ? 0
           : _androidMessageLimitForContact(selectedKeyId);
-      final messages = selectedGroupId != null
-          ? await db.getMessages(
-              conversationId: selectedGroupId,
-              limit: messageLimit,
+      final page = selectedGroupId == null && selectedKeyId == null
+          ? (
+              messages: const <AndroidMessageRecord>[],
+              total: 0,
+              pendingCount: await db.getPendingMessageCount() +
+                  await db.getPendingGroupControlCount(),
             )
-          : selectedKeyId == null
-          ? const <AndroidMessageRecord>[]
-          : await db.getMessages(
+          : await db.getChatPageWithPending(
               peerKeyId: selectedKeyId,
-              excludeGroupConversations: true,
+              groupId: selectedGroupId,
               limit: messageLimit,
             );
-      final messageCount = selectedGroupId != null
-          ? await db.getMessageCount(conversationId: selectedGroupId)
-          : selectedKeyId == null
-          ? 0
-          : await db.getMessageCount(
-              peerKeyId: selectedKeyId,
-              excludeGroupConversations: true,
-            );
-      final pendingCount =
-          await db.getPendingMessageCount() +
-          await db.getPendingGroupControlCount();
       final nextCounter = await db.getNextMessageCounter();
-      final incomingCounts = await db.getIncomingMessageCountsByPeer();
-      final incomingConversationCounts = await db
-          .getIncomingMessageCountsByConversation();
-      final sealHistory = await db.getSealedEnvelopes();
+      final (:incomingCounts, :incomingConversationCounts, :sealHistory) =
+          await db.getChatActivity();
 
+      // A lock or navigation may have ended the automatic allowance while
+      // SQLite was reading. Never reinstall the old expanded page on return.
+      final currentLimit = selectedKeyId == null
+          ? messageLimit
+          : _androidMessageLimitForContact(selectedKeyId);
       final store = AndroidChatStore(
         contacts: contacts,
-        messages: messages,
+        messages: page.messages.length <= currentLimit
+            ? page.messages
+            : page.messages.sublist(page.messages.length - currentLimit),
         nextMessageCounter: nextCounter,
         groups: groups,
         groupMembers: groupMembers,
       );
 
-      if (!mounted) return;
+      if (!mounted ||
+          generation != _androidChatRefreshGeneration ||
+          identityKeyId != (_secureIdentity?.keyId.trim() ?? '')) {
+        return;
+      }
       setState(() {
         _androidChatStore = store;
         _androidSealHistory = sealHistory;
-        _androidMessageCount = messageCount;
-        _androidPendingCount = pendingCount;
+        _androidMessageCount = page.total;
+        _androidPendingCount = page.pendingCount;
         _androidIncomingMessageCounts = incomingCounts;
         _androidIncomingConversationCounts = incomingConversationCounts;
         _androidMessageLimitsByContact.removeWhere(
@@ -2410,11 +2728,14 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         _selectedAndroidMessageIds.removeWhere(
           (id) => !visibleMessageIds.contains(id),
         );
-        if (_selectedAndroidMessageIds.isEmpty) {
-          _androidMessageSelectionMode = false;
-        }
         _selectedAndroidContactKeyId = selectedKeyId;
         _selectedAndroidGroupId = selectedGroupId;
+        if (_selectedAndroidMessageIds.isEmpty) {
+          final wasSelecting = _androidMessageSelectionMode;
+          _androidMessageSelectionMode = false;
+          _androidInboxWindow.clearSelection();
+          if (wasSelecting) _trimAndroidInboxPage();
+        }
         if (_androidHomeTab == _AndroidHomeTab.chat &&
             selectedGroupId != null) {
           _markAndroidGroupMessagesSeen(selectedGroupId);
@@ -2434,8 +2755,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       throw const SecureStoreException('Android secure store is unavailable');
     }
     if (!AndroidDbStore.instance.isOpen) {
-      final password = await _secureStore.getDatabasePassword();
-      await AndroidDbStore.instance.init(password);
+      await AndroidDbStore.instance.ensureOpen(_secureStore.getDatabasePassword);
     }
     return AndroidDbStore.instance;
   }
@@ -2489,7 +2809,975 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   String _androidDeviceIdFor(SecureIdentityRecord identity) =>
+      _multiDeviceState?.deviceId ??
       'android-${identity.keyId.substring(0, 8)}';
+
+  AndroidMultiDevice get _multiDeviceClient {
+    final state = _multiDeviceState;
+    if (state == null) throw const SecureStoreException('请先创建账户或生成设备绑定请求。');
+    return AndroidMultiDevice(
+      state: state,
+      native: _nativeCore.multiDevice,
+      save: (saved) async {
+        await _secureStore.writeMultiDeviceState(saved.toJson());
+        if (saved.isBound && _secureIdentity?.keyId != saved.deviceKeyId) {
+          _secureIdentity = await _secureStore.writeIdentity(
+            saved.deviceIdentityJson,
+          );
+        }
+      },
+      request:
+          (
+            path,
+            kind,
+            body,
+            identityJson,
+            actorId,
+            method, {
+            operationId,
+          }) async => (await _getAndroidRelayClient()).request(
+            path: path,
+            requestKind: kind,
+            actorId: actorId,
+            operationId: operationId ?? '$kind-${multiDeviceId()}',
+            identityJson: identityJson,
+            body: body,
+            method: method,
+          ),
+    );
+  }
+
+  Future<int> _reserveMultiDeviceCounter() async {
+    final db = await _ensureAndroidDbStore();
+    return db.reserveMessageCounter();
+  }
+
+  Map<String, Object?> _multiDeviceEvent(
+    String kind,
+    String peerKeyId,
+    Map<String, Object?> payload,
+  ) {
+    final state = _multiDeviceState!;
+    final accounts = [state.accountKeyId, peerKeyId]..sort();
+    return {
+      'version': 1,
+      'logical_message_id': multiDeviceId(),
+      'conversation_id': kind == 'contact_sync'
+          ? state.accountKeyId
+          : 'account:${accounts.join(':')}',
+      'sender_account_id': state.accountKeyId,
+      'recipient_account_id': peerKeyId,
+      'sender_device_id': state.deviceId,
+      'sender_device_generation': state.certificate!['generation'],
+      'event_kind': kind,
+      'created_at_unix_ms': DateTime.now().millisecondsSinceEpoch,
+      'payload': payload,
+    };
+  }
+
+  Future<void> _stageMultiDeviceEvent(
+    Map<String, Object?> event,
+    List<Map<String, Object?>> sealed, {
+    AndroidMessageRecord? message,
+    String? contactSyncStamp,
+  }) async {
+    final db = await _ensureAndroidDbStore();
+    final relay = await _getAndroidRelayClient();
+    final state = _multiDeviceState!;
+    final recipients = <String, ({String account, String contact, String binding})>{};
+    for (final row in sealed) {
+      for (final roster in state.rosters.values) {
+        for (final raw in roster['devices'] as List) {
+          final contact = multiDeviceMap(multiDeviceMap(raw)['device_contact']);
+          if (contact['key_id'] == row['recipient_key_id']) {
+            final key = contact['key_id'] as String;
+            final binding = multiDeviceBinding(multiDeviceMap(raw));
+            if (recipients.containsKey(key) ||
+                binding != row['local_recipient_binding']) {
+              throw StateError('Ambiguous device in recipient rosters');
+            }
+            recipients[key] = (
+              account: multiDeviceMap(roster['root_contact'])['key_id'] as String,
+              contact: jsonEncode(contact),
+              binding: binding,
+            );
+          }
+        }
+      }
+    }
+    await db.stageMultiDeviceOutgoing(
+      message: message,
+      event: event,
+      recipients: recipients,
+      contactSyncStamp: contactSyncStamp,
+      envelopes: [
+        for (final row in sealed)
+          RelayOutgoingEnvelope(
+            clusterId: relay.clusterId,
+            senderKeyId: state.deviceKeyId,
+            recipientKeyId: row['recipient_key_id'] as String,
+            envelopeId: row['envelope_id'] as String,
+            operationId: 'send-${row['envelope_id']}',
+            logicalMessageId:
+                '${event['sender_account_id']}:${event['logical_message_id']}',
+            envelopeBase64: row['envelope_b64'] as String,
+            createdAt: (event['created_at_unix_ms'] as num).toInt(),
+            notAfter:
+                (event['created_at_unix_ms'] as num).toInt() +
+                const Duration(days: 7).inMilliseconds,
+          ),
+      ],
+    );
+  }
+
+  Future<Map<String, Object?>> _sendMultiDeviceText({
+    required String text,
+    String? recipientKeyId,
+  }) async {
+    if (text.trim().isEmpty) throw const SecureStoreException('请先输入消息。');
+    final contactKey = recipientKeyId ?? _selectedAndroidContactKeyId;
+    final db = await _ensureAndroidDbStore();
+    final contact = contactKey == null ? null : await db.getContact(contactKey);
+    if (contact == null) throw const SecureStoreException('未知账户联系人。');
+    final peer = multiDeviceMap(jsonDecode(contact.contactJson));
+    final event = _multiDeviceEvent('chat_text', contact.keyId, {
+      'text': text,
+      'peer_account_contact': peer,
+    });
+    _lab?.sendPhase('lookup_ms');
+    final sealed = await _multiDeviceClient.sealFanout(
+      peer: peer,
+      event: event,
+      reserveCounter: _reserveMultiDeviceCounter,
+      reserveBatch: (count) async {
+        final first = await db.reserveMessageCounter(count);
+        return [for (var i = 0; i < count; i++) androidAdvanceMessageCounter(first, i)];
+      },
+    );
+    _lab?.sendPhase('sealed_ms');
+    final message = AndroidMessageRecord(
+      envelopeId:
+          '${event['sender_account_id']}:${event['logical_message_id']}',
+      conversationId: event['conversation_id'] as String,
+      direction: 'outgoing',
+      peerKeyId: contact.keyId,
+      peerDisplayName: contact.displayLabel,
+      createdAtUnixMs: event['created_at_unix_ms'] as int,
+      messageCounter: 0,
+      text: text,
+      opaqueEnvelopeBase64: '',
+      deliveryStatus: AndroidDeliveryStatus.pending,
+    );
+    await _stageMultiDeviceEvent(event, sealed, message: message);
+    _lab?.queued(text, event, sealed);
+    try {
+      // Submit immediately after the transaction. A full history reload can
+      // take dozens of SQL calls and must not delay network transmission.
+      await Future.wait([
+        _syncMultiDeviceOutgoing(justStagedLogicalId: message.envelopeId),
+        _refreshAndroidChatStore(),
+      ]);
+      _lab?.sendPhase('submitted_ms');
+      await _refreshAndroidChatStore();
+    } catch (error) {
+      if (error is RelayHaException && error.code == 'RATE_LIMITED') {
+        _androidMailboxWakeup.stop();
+        _deferAndroidRelay(error.retryAfter ?? const Duration(seconds: 30));
+      }
+      _logDiagnostic('warn', 'multi_device_send_pending', {
+        'logical_message_id': message.envelopeId,
+        'error': '$error',
+      });
+    }
+    final saved =
+        await (await _ensureAndroidDbStore()).getMessage(message.envelopeId) ??
+        message;
+    return {
+      'ack': {
+        'status': saved.deliveryStatus,
+        'route': 'multi_device',
+        'envelope_id': message.envelopeId,
+        'target_devices': sealed.length,
+      },
+      'message': _messageToAdbJson(saved),
+    };
+  }
+
+  AndroidMultiDeviceRoutes _deviceRouter(
+    AndroidMultiDeviceState state,
+    AndroidDbStore db,
+    AndroidRelayHaAdapter adapter,
+    AndroidRelayHaClient relay,
+  ) {
+    bool active() => mounted && identical(state, _multiDeviceState) &&
+        _secureIdentity?.keyId == state.deviceKeyId;
+    return AndroidMultiDeviceRoutes(
+      client: _multiDeviceClient,
+      native: _nativeCore,
+      db: db,
+      clusterId: relay.clusterId,
+      isCurrent: active,
+      endpoints: _deviceRoutes,
+      direct: (ticket, row) async {
+        final key = row['recipient_key_id'] as String;
+        if (!_androidP2pCooldown.canAttempt(recipientKeyId: key, ticket: ticket)) return null;
+        try {
+          final ack = await _androidP2p.sendEnvelope(
+            ticket: ticket,
+            envelopeBytes: _decodeOpaqueEnvelopeBase64(row['envelope_b64'] as String),
+          );
+          if (ack.envelopeId != row['envelope_id'] ||
+              ack.recipientResult == null || ack.recipientResults.isNotEmpty) {
+            return null;
+          }
+          return jsonEncode(ack.recipientResult);
+        } on AndroidP2pException {
+          _androidP2pCooldown.recordFailure(recipientKeyId: key, ticket: ticket);
+          rethrow;
+        }
+      },
+      submit: (row) async {
+        if (!active()) throw StateError('Device session changed');
+        await adapter.submitStagedEnvelope(row);
+      },
+    );
+  }
+
+  Future<void> _advertiseDeviceListener() async {
+    final state = _multiDeviceState;
+    if (state == null || !state.isBound || !mounted) return;
+    try {
+      final status = await _ensureAndroidP2pListening(syncServerEndpoint: false);
+      final stamp = '${state.deviceKeyId}:${state.roster!['roster_version']}:${status.ticket}';
+      if (_publishedDeviceTicket == stamp || !identical(state, _multiDeviceState)) return;
+      final db = await _ensureAndroidDbStore();
+      final relay = await _getAndroidRelayClient();
+      if (!identical(state, _multiDeviceState)) return;
+      final adapter = _createEnvelopeServerClient() as AndroidRelayHaAdapter;
+      try {
+        await _deviceRouter(state, db, adapter, relay).register(status.ticket);
+        _publishedDeviceTicket = stamp;
+      } finally {
+        adapter.close();
+      }
+    } catch (error) {
+      _logDiagnostic('warn', 'device_listener_unavailable', {'type': error.runtimeType.toString()});
+    }
+  }
+
+  Future<void> _syncMultiDeviceOutgoing({
+    String? justStagedLogicalId,
+    bool Function()? deferForForeground,
+  }) async {
+    final db = await _ensureAndroidDbStore();
+    final state = _multiDeviceState!;
+    if (justStagedLogicalId == null && await db.pendingContactSync() != null) {
+      try {
+        await _stageMultiDeviceContacts();
+      } catch (error) {
+        _logDiagnostic('warn', 'multi_device_contact_sync_pending', {
+          'error': '$error',
+        });
+      }
+    }
+    if (justStagedLogicalId == null && identical(state, _multiDeviceState)) {
+      try {
+        final ids = await db.pendingReadIds();
+        if (ids.isNotEmpty && identical(state, _multiDeviceState)) {
+          await _stageOwnDeviceSync(readIds: ids);
+        }
+      } catch (error) {
+        _logDiagnostic('warn', 'multi_device_read_sync_pending', {
+          'error': error.runtimeType.toString(),
+        });
+      }
+    }
+    if (!identical(state, _multiDeviceState)) {
+      throw StateError('Device changed while staging synchronization');
+    }
+    final client = _createEnvelopeServerClient() as AndroidRelayHaAdapter;
+    try {
+      final updated = await _multiDeviceOutbox.sync(
+        db: db,
+        senderKeyId: state.deviceKeyId,
+        justStagedLogicalId: justStagedLogicalId,
+        deferForForeground: deferForForeground,
+        checkStatus: (ids) => client.deliveryStatus(
+          senderKeyId: state.deviceKeyId,
+          statusRequestJson: jsonEncode({'envelope_ids': ids}),
+        ),
+        authorizeRetry: (id) async {
+          final binding = await db.multiDeviceRecipient(id);
+          if (!identical(state, _multiDeviceState)) {
+            throw StateError('Device changed before pending recipient lookup');
+          }
+          if (binding == null) {
+            throw const RelayHaException('MISSING_RECIPIENT_PROOF');
+          }
+          try {
+            return await _multiDeviceClient.retryTargetActive(
+              deviceKeyId: id,
+              accountKeyId: binding.account,
+              contactJson: binding.contact,
+              binding: binding.binding,
+            );
+          } on FormatException {
+            throw const RelayHaException('INVALID_RECIPIENT_PROOF');
+          } on EnvelopeNativeException {
+            throw const RelayHaException('INVALID_RECIPIENT_PROOF');
+          }
+        },
+        submit: (row) async {
+          if (!identical(state, _multiDeviceState) ||
+              _secureIdentity?.keyId != state.deviceKeyId) {
+            throw StateError('Device changed before pending delivery');
+          }
+          await _deviceRouter(state, db, client, await _getAndroidRelayClient()).send(row);
+        },
+        report: (id, error) => _logDiagnostic('warn', 'relay_outbox_retry', {
+          'envelope_id': id,
+          'code': error.code,
+        }),
+      );
+      if (updated && justStagedLogicalId == null) {
+        await _refreshAndroidChatStore();
+      }
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<({AndroidMessageRecord? message, bool duplicate})>
+  _importMultiDeviceEnvelope(
+    String senderDeviceKeyId,
+    String envelopeBase64, {
+    bool recordRelayReceipt = true,
+    bool refreshChat = true,
+    String? expectedEnvelopeId,
+    Map<String, Object?>? preopened,
+    AndroidMultiDevice? inboxReader,
+    Map<String, Object?>? nextEnvelope,
+  }) async {
+    final state = _multiDeviceState!;
+    final db = await _ensureAndroidDbStore();
+    if (inboxReader != null &&
+        (!identical(inboxReader.state, _multiDeviceState) ||
+            !identical(inboxReader.state, state))) {
+      throw StateError('Device changed before opening inbox');
+    }
+    if (recordRelayReceipt) _lab?.receivePhase('open_begin_ms');
+    AndroidContactRecord? verificationContact;
+    final opened =
+        preopened ??
+        await (inboxReader ?? _multiDeviceClient).open(
+          senderDeviceKeyId: senderDeviceKeyId,
+          envelopeBase64: envelopeBase64,
+          findContact: (id) async {
+            final contact = await db.getContact(id);
+            verificationContact = contact;
+            return contact == null
+                ? null
+                : multiDeviceMap(jsonDecode(contact.contactJson));
+          },
+          expectedEnvelopeId: expectedEnvelopeId,
+          onDirectoryRead: _lab?.directoryRead,
+          onInboxOverlap: _lab?.inboxOverlap,
+        );
+    if (recordRelayReceipt) _lab?.receivePhase('open_ready_ms');
+    if (!identical(state, _multiDeviceState)) {
+      throw StateError('Device changed while opening inbox');
+    }
+    try {
+      final event = multiDeviceMap(opened['event']);
+      validateMultiDeviceApplicationEvent(
+        event,
+        state.accountKeyId,
+        authorizedContactAuthors: {
+          for (final raw in state.roster!['devices'] as List)
+            multiDeviceMap(raw)['device_id'] as String,
+          ...List<String>.from(state.roster!['revoked_device_ids'] as List),
+        },
+      );
+      final payload = multiDeviceMap(event['payload']);
+      final own = event['sender_account_id'] == state.accountKeyId;
+      AndroidMessageRecord? message;
+      AndroidContactRecord? provisionalContact;
+      AndroidContactRecord? authorizedContact;
+      List<Map<String, Object?>> synchronized = const [];
+      if (event['event_kind'] == 'chat_text') {
+        final peerContact = _nativeCore.parseContact(
+          jsonEncode(payload['peer_account_contact']),
+        );
+        final peerId =
+            (own ? event['recipient_account_id'] : event['sender_account_id'])
+                as String;
+        // Only a directly received message has an authorization-time local
+        // contact. Its second read happens in the same transaction as replay
+        // checks. Mirrors and offline imports retain their original paths.
+        if (recordRelayReceipt && !own && verificationContact?.keyId == peerId) {
+          authorizedContact = verificationContact;
+        }
+        var peer = authorizedContact ?? await db.getContact(peerId);
+        if (peer == null && own) {
+          peer = AndroidContactRecord(
+            keyId: peerId,
+            displayName: peerContact.displayName,
+            contactJson: peerContact.contactJson,
+          );
+          provisionalContact = peer;
+        }
+        if (peer == null) {
+          throw const FormatException('Message account is not a known contact');
+        }
+        message = AndroidMessageRecord(
+          envelopeId:
+              '${event['sender_account_id']}:${event['logical_message_id']}',
+          conversationId: event['conversation_id'] as String,
+          direction: own ? 'outgoing' : 'incoming',
+          peerKeyId: peerId,
+          peerDisplayName: peer.displayLabel,
+          createdAtUnixMs: (event['created_at_unix_ms'] as num).toInt(),
+          messageCounter: (opened['message_counter'] as num).toInt(),
+          text: payload['text'] as String,
+          opaqueEnvelopeBase64: '',
+          isRead: own,
+          deliveryStatus: own
+              ? AndroidDeliveryStatus.serverMailbox
+              : AndroidDeliveryStatus.received,
+        );
+      } else if (event['event_kind'] == 'read_sync') {
+        // Validated above. Apply the IDs and replay marker in one transaction.
+        if (!recordRelayReceipt) {
+          throw const FormatException('Unexpected read event outside mailbox');
+        }
+      } else if (event['event_kind'] == 'contact_sync') {
+        if (!own || event['recipient_account_id'] != state.accountKeyId) {
+          throw const FormatException(
+            'Contact synchronization must be from this account',
+          );
+        }
+        synchronized = [];
+        for (final raw in payload['contacts'] as List) {
+          final item = multiDeviceMap(raw);
+          final contact = multiDeviceMap(item['contact']);
+          if (contact['key_id'] == state.accountKeyId) continue;
+          _nativeCore.parseContact(jsonEncode(contact));
+          synchronized.add(item);
+        }
+      } else {
+        throw const FormatException('Unsupported multi-device event kind');
+      }
+      if (!identical(state, _multiDeviceState)) {
+        throw StateError('Device changed before inbox commit');
+      }
+      if (recordRelayReceipt) _lab?.receivePhase('sql_begin_ms');
+      if (message != null && recordRelayReceipt && nextEnvelope != null) {
+        inboxReader?.startNextInboxRead(nextEnvelope);
+      }
+      final fresh = await db.commitMultiDeviceIncoming(
+        opened: opened,
+        envelopeBase64: envelopeBase64,
+        message: message,
+        contacts: synchronized,
+        recordRelayReceipt: recordRelayReceipt,
+        provisionalContact: provisionalContact,
+        authorizedContact: authorizedContact,
+        onPhase: recordRelayReceipt ? _lab?.receivePhase : null,
+      );
+      if (fresh && message != null && recordRelayReceipt) {
+        _lab?.stored(message, opened);
+      }
+      if (fresh && event['event_kind'] == 'read_sync') {
+        _lab?._emit(
+          readSyncObservation('read_applied', opened['envelope_id'] as String, event),
+          readControl: true,
+        );
+      }
+      if (refreshChat) await _refreshAndroidChatStore();
+      return (message: message, duplicate: !fresh);
+    } on AndroidMultiDeviceRejected {
+      rethrow;
+    } on FormatException catch (error) {
+      throw AndroidMultiDeviceRejected('invalid_event_payload', '$error');
+    } on TypeError catch (error) {
+      throw AndroidMultiDeviceRejected('invalid_event_payload', '$error');
+    } on EnvelopeNativeException catch (error) {
+      throw AndroidMultiDeviceRejected('invalid_event_payload', '$error');
+    }
+  }
+
+  Future<Map<String, Object?>> _pullMultiDeviceMailbox({
+    bool automatic = false,
+  }) async {
+    if (_androidMailboxPullInFlight) {
+      return {'pulled': 0, 'imported': 0, 'duplicates': 0, 'acked': 0};
+    }
+    _androidMailboxPullInFlight = true;
+    final state = _multiDeviceState!;
+    final client = _createEnvelopeServerClient() as AndroidRelayHaAdapter;
+    try {
+      await _resumeMultiDeviceSnapshot();
+      _lab?.receivePhase('pull_begin_ms');
+      final pulled = await client.pullMultiDevicePages();
+      _lab?.receivePhase('pull_ready_ms');
+      final db = await _ensureAndroidDbStore();
+      final clock = Stopwatch()..start();
+      final refresh = AndroidInboxRefresh(
+        full: _refreshAndroidChatStore,
+        preview: () => _previewAndroidInbox(db),
+        elapsed: () => clock.elapsed,
+      );
+      bool sameDevice() =>
+          mounted &&
+          identical(state, _multiDeviceState) &&
+          state.isBound &&
+          state.deviceKeyId == _secureIdentity?.keyId;
+      final inboxReader = _multiDeviceClient;
+      _androidInboxWindow.begin(
+        automatic: automatic,
+        active: _growingAndroidInboxThread,
+        cursor: pulled.cursor,
+      );
+      final stats = await db.processMultiDeviceInbox(
+        recipientKeyId: state.deviceKeyId,
+        importEnvelope: (envelope, next) async {
+          if (!sameDevice()) throw StateError('Mailbox device changed');
+          final result = await _importMultiDeviceEnvelope(
+            envelope['sender_key_id'] as String,
+            envelope['envelope_b64'] as String,
+            expectedEnvelopeId: envelope['envelope_id'] as String,
+            refreshChat: false,
+            inboxReader: inboxReader,
+            nextEnvelope: next,
+          );
+          _androidInboxWindow.committed(
+            active: _growingAndroidInboxThread,
+            message: result.message,
+            duplicate: result.duplicate,
+          );
+          if (!result.duplicate) await refresh.committed();
+          return !result.duplicate;
+        },
+        report: (envelope, error, permanent) => _logDiagnostic(
+          'warn',
+          permanent
+              ? 'multi_device_mailbox_rejected'
+              : 'multi_device_mailbox_deferred',
+          {'envelope_id': envelope['envelope_id'], 'error': '$error'},
+        ),
+      );
+      _androidInboxWindow.finish(pulled.nextCursor);
+      await refresh.finish();
+      var acknowledged = 0;
+      for (var page = 0; page < pulled.pages; page++) {
+        if (!sameDevice()) throw StateError('Mailbox device changed');
+        final ack = await client.ackMailbox(
+          recipientKeyId: state.deviceKeyId,
+          ackRequestJson: '{}',
+        );
+        acknowledged += ack.deletedCount;
+        if (ack.deletedCount < 50) break;
+      }
+      return {
+        'pulled': pulled.count,
+        ...stats,
+        'acked': acknowledged,
+      };
+    } finally {
+      client.close();
+      _androidMailboxPullInFlight = false;
+    }
+  }
+
+  Future<void> _syncMultiDeviceContacts() async {
+    await _stageMultiDeviceContacts();
+    await _syncMultiDeviceOutgoing();
+  }
+
+  Future<void> _stageMultiDeviceContacts() => _stageOwnDeviceSync();
+
+  Future<void> _stageOwnDeviceSync({List<String>? readIds}) async {
+    final state = _multiDeviceState;
+    if (state?.isBound != true) return;
+    final db = await _ensureAndroidDbStore();
+    final syncStamp = readIds == null ? await db.pendingContactSync() : null;
+    final contacts = readIds == null ? await db.multiDeviceContactSnapshot(
+      state!.deviceId, localAccountId: state.accountKeyId,
+    ) : null;
+    final own = await _multiDeviceClient.lookup(state!.accountContact);
+    if (!identical(state, _multiDeviceState)) {
+      throw StateError('Device changed during roster lookup');
+    }
+    final others = (own['devices'] as List)
+        .map(multiDeviceMap)
+        .where(
+          (c) =>
+              multiDeviceMap(c['device_contact'])['key_id'] !=
+              state.deviceKeyId,
+        )
+        .toList();
+    if (others.isEmpty) {
+      if (syncStamp != null) await db.finishContactSyncWithoutPeers(syncStamp);
+      if (readIds != null) await db.finishReadSyncWithoutPeers(readIds);
+      return;
+    }
+    final event = readIds == null
+        ? _multiDeviceEvent('contact_sync', state.accountKeyId, {'contacts': contacts})
+        : _multiDeviceClient.readSyncEvent(readIds);
+    final sealed = [
+      for (final cert in others)
+        _multiDeviceClient.sealDeviceChild({
+          'device_identity_json': state.deviceIdentityJson,
+          'sender_certificate': state.certificate,
+          'sender_roster': own,
+          'recipient_certificate': cert,
+          'recipient_roster': own,
+          'event': event,
+          'message_counter': await _reserveMultiDeviceCounter(),
+        }),
+    ];
+    if (!identical(state, _multiDeviceState)) {
+      throw StateError('Device changed while sealing synchronization');
+    }
+    await _stageMultiDeviceEvent(event, sealed, contactSyncStamp: syncStamp);
+    if (readIds != null && _lab != null) {
+      for (final row in sealed) {
+        _lab?._emit(
+          readSyncObservation('read_sent', row['envelope_id'] as String, event),
+          readControl: true,
+        );
+      }
+    }
+  }
+
+  Future<void> _showDeviceTransfer(
+    String title,
+    Map<String, Object?> value,
+  ) async {
+    final text = jsonEncode(value);
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: SizedBox(
+          width: 480,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (text.length < 1800) QrImageView(data: text, size: 240),
+                SelectableText(text, style: const TextStyle(fontSize: 11)),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async => Clipboard.setData(ClipboardData(text: text)),
+            child: const Text('复制'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('完成'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _generateMultiDeviceRequest() => _run('生成设备绑定请求', () async {
+    if (_secureIdentityReady) {
+      throw const SecureStoreException('这台设备已有账户，请在新的设备上生成绑定请求。');
+    }
+    final state = AndroidMultiDevice.generate(
+      native: _nativeCore.multiDevice,
+      displayName: 'Android $_currentDisplayName',
+    );
+    await _secureStore.writeMultiDeviceState(state.toJson());
+    _multiDeviceState = state;
+    await _showDeviceTransfer('把此请求交给账户主设备批准（10 分钟有效）', state.pairingRequest);
+  });
+
+  Future<Map<String, Object?>> _deviceTransferFromClipboard() async {
+    final text =
+        (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim() ?? '';
+    return multiDeviceMap(jsonDecode(text));
+  }
+
+  Future<void> _approveMultiDeviceRequest() => _run('批准设备绑定', () async {
+    final state = _multiDeviceState;
+    if (state?.isPrimary != true || state?.isBound != true) {
+      throw const SecureStoreException('请在持有恢复权限的账户主设备上批准。');
+    }
+    final pairing = await _deviceTransferFromClipboard();
+    final contact = multiDeviceMap(pairing['device_contact']);
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('授权新设备独立收发消息'),
+        content: SelectableText(
+          '设备：${contact['display_name']}\n设备 ID：${pairing['device_id']}\n'
+          '公钥指纹：${contact['key_id']}\n确认码：${pairing['challenge']}\n'
+          '请与新设备显示的请求逐项核对。批准后该设备可以读取后续消息并以本账户发消息。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('已核对，批准'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    if (!await _requireAndroidLocalUnlockForHighRisk('授权新设备加入账户。')) {
+      throw const SecureStoreException('本地认证未通过。');
+    }
+    final db = await _ensureAndroidDbStore();
+    final approval = await _multiDeviceClient.approve(
+      pairing,
+      confirmedChallenge: pairing['challenge'] as String,
+      contacts: await db.multiDeviceContactSnapshot(
+        state!.deviceId,
+        localAccountId: state.accountKeyId,
+      ),
+      snapshotCounter: await _reserveMultiDeviceCounter(),
+    );
+    await _showDeviceTransfer('把授权包交给刚才的新设备完成绑定', approval);
+  });
+
+  Future<void> _completeMultiDeviceBinding() => _run('完成设备绑定', () async {
+    final state = _multiDeviceState;
+    if (state == null || state.isBound) {
+      throw const SecureStoreException('请先在本机生成设备绑定请求。');
+    }
+    final approval = await _deviceTransferFromClipboard();
+    if (approval['kind'] != 'envelope.device-link' ||
+        approval['version'] != 1) {
+      throw const FormatException('无效的设备授权包。');
+    }
+    if (multiDeviceCanonical(approval['pairing_request']) !=
+        multiDeviceCanonical(state.pairingRequest)) {
+      throw const FormatException('授权包对应另一个绑定请求。');
+    }
+    await _multiDeviceClient.complete(approval, _nativeCore.parseContact);
+    await _refreshSecureIdentity();
+    await _resumeMultiDeviceSnapshot();
+    if (mounted) {
+      setState(() {
+        _details = '本设备已绑定账户 ${state.accountKeyId}。两端可以独立收发私聊文字。';
+      });
+    }
+  });
+
+  Future<void> _resumeMultiDeviceSnapshot() async {
+    final state = _multiDeviceState;
+    if (state?.isBound != true || state?.pendingApproval == null) return;
+    await _multiDeviceClient.applyPendingSnapshot((
+      opened,
+      envelopeBase64,
+    ) async {
+      await _importMultiDeviceEnvelope(
+        opened['sender_key_id'] as String,
+        envelopeBase64,
+        recordRelayReceipt: false,
+        preopened: opened,
+      );
+    });
+  }
+
+  Future<void> _revokeMultiDevice(Map<String, Object?> cert) =>
+      _run('撤销设备', () async {
+        final state = _multiDeviceState!;
+        if (cert['device_id'] == state.deviceId) {
+          throw const SecureStoreException('不能在此处撤销当前主设备。');
+        }
+        if (!await _requireAndroidLocalUnlockForHighRisk('撤销设备的账户访问权限。')) {
+          throw const SecureStoreException('本地认证未通过。');
+        }
+        final current = await _multiDeviceClient.lookup(state.accountContact);
+        state.roster = multiDeviceMap(
+          _multiDeviceClient.command('create_roster', {
+            'root_identity_json': state.rootIdentityJson,
+            'roster_version': (current['roster_version'] as num).toInt() + 1,
+            'devices': [
+              for (final raw in current['devices'] as List)
+                if (multiDeviceMap(raw)['device_id'] != cert['device_id']) raw,
+            ],
+            'revoked_device_ids': [
+              ...current['revoked_device_ids'] as List,
+              cert['device_id'],
+            ],
+            'roster_expires_at_unix_ms':
+                DateTime.now().millisecondsSinceEpoch +
+                const Duration(days: 365).inMilliseconds,
+          })['roster'],
+        );
+        await _multiDeviceClient.persistPendingRoster();
+        await _multiDeviceClient.publish();
+        if (mounted) {
+          setState(() {
+            _details = '已撤销设备 ${cert['device_id']}。';
+          });
+        }
+      });
+
+  Future<void> _showMultiDeviceManagement() async {
+    if (_multiDeviceState?.isBound == true) {
+      try {
+        await _multiDeviceClient.lookup(_multiDeviceState!.accountContact);
+      } catch (error) {
+        _appendDetails('设备名单刷新失败：$error');
+      }
+    }
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) {
+          final state = _multiDeviceState;
+          Future<void> action(Future<void> Function() callback) async {
+            await callback();
+            if (context.mounted) setSheetState(() {});
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      '账户与设备',
+                      style: TextStyle(
+                        fontSize: 21,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    const Text('当前支持多端独立收发私聊文字、联系人及备注同步。群聊和文件稍后接入。'),
+                    if (state?.isBound == true)
+                      SelectableText(
+                        '账户：${state!.accountKeyId}\n本机设备：${state.deviceId}\n${state.isPrimary ? '账户主设备' : '已授权设备'}',
+                      ),
+                    if (state?.pendingApproval != null &&
+                        state?.isBound == true)
+                      FilledButton(
+                        onPressed: _busy
+                            ? null
+                            : () => action(
+                                () => _run(
+                                  '继续导入联系人快照',
+                                  _resumeMultiDeviceSnapshot,
+                                ),
+                              ),
+                        child: const Text('继续导入联系人快照'),
+                      ),
+                    if (!_secureIdentityReady && state?.isPrimary != true) ...[
+                      FilledButton(
+                        onPressed: _busy
+                            ? null
+                            : () => action(_generateMultiDeviceRequest),
+                        child: const Text('生成绑定请求'),
+                      ),
+                      if (state != null && !state.isBound)
+                        FilledButton(
+                          onPressed: _busy
+                              ? null
+                              : () => action(_completeMultiDeviceBinding),
+                          child: const Text('从剪贴板导入授权包'),
+                        ),
+                    ],
+                    if (state?.isPrimary == true) ...[
+                      if (state!.isBound)
+                        FilledButton(
+                          onPressed: _busy
+                              ? null
+                              : () => action(_approveMultiDeviceRequest),
+                          child: const Text('从剪贴板批准新设备'),
+                        ),
+                      TextButton(
+                        onPressed: _busy
+                            ? null
+                            : () => action(
+                                () => _run('发布设备名单', () async {
+                                  if (state.publishedRosterVersion == 0) {
+                                    // Initial directory lookup may have failed
+                                    // after persisting the primary certificate.
+                                    await _multiDeviceClient
+                                        .initializePrimary();
+                                  } else {
+                                    await _multiDeviceClient.publish();
+                                  }
+                                  await _refreshSecureIdentity();
+                                }),
+                              ),
+                        child: const Text('重新发布设备名单'),
+                      ),
+                    ],
+                    if (state?.isBound == true) ...[
+                      TextButton(
+                        onPressed: () => action(
+                          () => _showDeviceTransfer(
+                            '分享账户联系人',
+                            state!.accountContact,
+                          ),
+                        ),
+                        child: const Text('显示账户联系人二维码 / 复制'),
+                      ),
+                      TextButton(
+                        onPressed: () => action(
+                          () => _run('同步联系人', _syncMultiDeviceContacts),
+                        ),
+                        child: const Text('同步联系人和备注到其他设备'),
+                      ),
+                      for (final raw in state!.roster!['devices'] as List)
+                        ListTile(
+                          title: Text(
+                            multiDeviceMap(
+                                  multiDeviceMap(raw)['device_contact'],
+                                )['display_name']
+                                as String,
+                          ),
+                          subtitle: Text(
+                            multiDeviceMap(raw)['device_id'] as String,
+                          ),
+                          trailing:
+                              state.isPrimary &&
+                                  multiDeviceMap(raw)['device_id'] !=
+                                      state.deviceId
+                              ? IconButton(
+                                  icon: const Icon(Icons.link_off),
+                                  onPressed: () => action(
+                                    () =>
+                                        _revokeMultiDevice(multiDeviceMap(raw)),
+                                  ),
+                                )
+                              : null,
+                        ),
+                    ],
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('关闭'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
 
   String _serverUrl([String? serverUrl]) {
     final value = (serverUrl == null || serverUrl.trim().isEmpty)
@@ -2503,14 +3791,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
 
   Future<AndroidRelayHaClient> _getAndroidRelayClient() {
     return _androidRelayClient ??= () async {
-      final bootstrap =
-          (jsonDecode(
-                    await rootBundle.loadString(
-                      'assets/relay/ha-bootstrap.json',
-                    ),
-                  )
-                  as Map)
-              .cast<String, Object?>();
+      final bootstrap = _privateLabEnabled ? _lab!.bootstrap! : (jsonDecode(
+        await rootBundle.loadString('assets/relay/ha-bootstrap.json'),
+      ) as Map).cast<String, Object?>();
       final db = await _ensureAndroidDbStore();
       return AndroidRelayHaClient(
         adminPublic: bootstrap['admin_public'] as String,
@@ -2521,6 +3804,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         ].map((url) => url.endsWith('/') ? url : '$url/').toList(),
         native: _nativeCore.haV2,
         store: db.relayHa,
+        now: _privateLabEnabled ? _lab!.relayNow : null,
       );
     }();
   }
@@ -2535,6 +3819,15 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       contactJson: _nativeCore.contactFromIdentityJson(identity.identityJson),
       actorId: identity.keyId,
       native: _nativeCore,
+      onResultReplicated: _lab?.acknowledged,
+      onPullPage: _lab?.pullPage,
+      onPullTiming: _lab?.pullTiming,
+      onBlockedResult: (id, code) => _logDiagnostic(
+        'warn',
+        'relay_result_blocked',
+        {'envelope_id': id, 'code': code},
+      ),
+      persistMultiDeviceInbox: _multiDeviceState?.isBound == true,
     );
   }
 
@@ -2705,6 +3998,17 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
 
   Future<void> _syncAndroidMessagesFromUi() => _run('立即同步消息', () async {
     try {
+      if (_multiDeviceState?.isBound == true) {
+        await _syncMultiDeviceOutgoing();
+        await _pullMultiDeviceMailbox();
+        _markAndroidMessageSyncSucceeded();
+        if (mounted) {
+          setState(() {
+            _details = '本设备消息已同步。';
+          });
+        }
+        return;
+      }
       await _registerAndroidServerEndpoint(updateDetails: false);
       await _pullAndroidServerMailbox(updateDetails: false);
       await _syncAndroidDeliveryReceipts();
@@ -2832,8 +4136,18 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     return invites;
   }
 
-  int _androidMessageLimitForContact(String keyId) =>
-      _androidMessageLimitsByContact[keyId] ?? _androidMessagesPageSize;
+  int _androidMessageLimitForContact(String keyId) {
+    return _androidInboxWindow.limitFor(
+      active: _activeAndroidInboxThread,
+      peer: keyId,
+      manual: _androidMessageLimitsByContact[keyId] ?? _androidMessagesPageSize,
+      selectionSize: _androidMessageSelectionMode &&
+              _selectedAndroidContactKeyId == keyId &&
+              _selectedAndroidGroupId == null
+          ? _androidChatStore.messages.length
+          : 0,
+    );
+  }
 
   int _androidMessageLimitForGroup(String groupId) =>
       _androidMessageLimitsByGroup[groupId] ?? _androidMessagesPageSize;
@@ -2855,18 +4169,30 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   void _markAndroidContactMessagesSeen(String keyId) {
+    if (!_androidChatVisible) {
+      _androidReadOnResume = true;
+      return;
+    }
+    _androidReadOnResume = false;
     _androidIncomingMessageCounts = {
       ..._androidIncomingMessageCounts,
       keyId: 0,
     };
     if (AndroidDbStore.instance.isOpen) {
       unawaited(
-        AndroidDbStore.instance.markIncomingMessagesRead(peerKeyId: keyId),
+        AndroidDbStore.instance.markIncomingMessagesRead(
+          peerKeyId: keyId, localAccountId: _multiDeviceState?.accountKeyId,
+        ),
       );
     }
   }
 
   void _markAndroidGroupMessagesSeen(String groupId) {
+    if (!_androidChatVisible) {
+      _androidReadOnResume = true;
+      return;
+    }
+    _androidReadOnResume = false;
     _androidIncomingConversationCounts = {
       ..._androidIncomingConversationCounts,
       groupId: 0,
@@ -3095,6 +4421,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       _selectedAndroidGroupId = null;
       _androidHomeTab = _AndroidHomeTab.chat;
       _androidMessageSelectionMode = false;
+      _androidInboxWindow.clearSelection();
       _selectedAndroidMessageIds.clear();
       _markAndroidContactMessagesSeen(contact.keyId);
     });
@@ -3156,6 +4483,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       if (tab != _AndroidHomeTab.chat) {
         _androidMessageSelectionMode = false;
         _selectedAndroidMessageIds.clear();
+        _discardAndroidInboxWindow();
       } else if (_selectedAndroidGroupId != null) {
         _markAndroidGroupMessagesSeen(_selectedAndroidGroupId!);
       } else if (_selectedAndroidContactKeyId != null) {
@@ -3181,7 +4509,16 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     bool updateDetails = false,
     bool syncServerEndpoint = true,
   }) async {
+    final state = _multiDeviceState;
     final identity = _requireAndroidIdentity();
+    if (state != null && state.isBound) {
+      if (identity.keyId != state.deviceKeyId) throw StateError('Device identity changed');
+      final existing = _androidP2p.status;
+      if (existing != null && AndroidP2pTicket.parse(existing.ticket).deviceId != state.deviceId) {
+        await _androidP2p.stop();
+      }
+      return _androidP2p.start(deviceId: state.deviceId, onEnvelope: _handleAndroidP2pEnvelope);
+    }
     final previousTicket = _androidP2pTicket;
     final status = await _androidP2p.start(
       deviceId: _androidDeviceIdFor(identity),
@@ -3211,6 +4548,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     bool updateDetails = false,
     bool syncServerEndpoint = true,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备消息请使用账户设备邮箱。');
+    }
     final identity = _requireAndroidIdentity();
     final status = await _androidP2p.restart(
       deviceId: _androidDeviceIdFor(identity),
@@ -3232,9 +4572,65 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     return status;
   }
 
+  Future<AndroidP2pAck> _receiveDeviceFrame(Uint8List bytes) async {
+    if (_receivingDeviceFrame || _androidMailboxPullInFlight ||
+        (_androidLocalLockEnabled && !_androidLocalLockUnlocked)) {
+      return AndroidP2pAck.error('', 'busy');
+    }
+    _receivingDeviceFrame = true;
+    try {
+      final state = _multiDeviceState!;
+      final client = _multiDeviceClient;
+      if (!mounted || _requireAndroidIdentity().keyId != state.deviceKeyId) {
+        throw StateError('Inactive device');
+      }
+      final opaque = _encodeOpaqueEnvelopeBase64(bytes);
+      // Keep the wire opaque. A bounded local open only identifies the
+      // sender. The inbox path checks both live rosters before committing.
+      final candidates = state.rosters.values
+          .expand((r) => r['devices'] as List).take(32);
+      for (final raw in candidates) {
+        final cert = multiDeviceMap(raw);
+        final owner = multiDeviceMap(cert['root_contact'])['key_id'];
+        final sender = multiDeviceMap(cert['device_contact'])['key_id'] as String;
+        if (sender == state.deviceKeyId) continue;
+        Map<String, Object?> opened;
+        try {
+          opened = client.command('open', {
+            'device_identity_json': state.deviceIdentityJson,
+            'recipient_certificate': state.certificate,
+            'recipient_roster': state.roster,
+            'sender_certificate': cert,
+            'sender_roster': state.rosters[owner],
+            'envelope_b64': opaque,
+          });
+        } on EnvelopeNativeException {
+          continue;
+        }
+        final id = opened['envelope_id'] as String;
+        final result = await _importMultiDeviceEnvelope(
+          sender, opaque, expectedEnvelopeId: id, inboxReader: client,
+        );
+        if (!identical(state, _multiDeviceState)) throw StateError('Device changed');
+        final receipt = await _signIncomingReceipt(sender, id);
+        if (receipt == null) throw StateError('Receipt missing');
+        return AndroidP2pAck.ok(id, result.duplicate ? 'duplicate' : 'stored',
+          recipientResult: receipt);
+      }
+    } catch (error) {
+      _logDiagnostic('warn', 'device_frame_rejected', {'type': error.runtimeType.toString()});
+    } finally {
+      _receivingDeviceFrame = false;
+    }
+    return AndroidP2pAck.error('', 'not confirmed');
+  }
+
   Future<AndroidP2pAck> _handleAndroidP2pEnvelope(
     Uint8List envelopeBytes,
   ) async {
+    if (_multiDeviceState?.isBound == true) {
+      return _receiveDeviceFrame(envelopeBytes);
+    }
     await _refreshSecureIdentity();
     await _refreshAndroidChatStore();
     try {
@@ -3275,12 +4671,16 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     AndroidMessageRecord message, {
     String? envelopeId,
   }) async {
+    return _signIncomingReceipt(message.peerKeyId, envelopeId ?? message.envelopeId);
+  }
+
+  Future<Map<String, Object?>?> _signIncomingReceipt(String sender, String id) async {
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
     final pending = await db.relayHa.incomingResult(
-      senderKeyId: message.peerKeyId,
+      senderKeyId: sender,
       recipientKeyId: identity.keyId,
-      envelopeId: envelopeId ?? message.envelopeId,
+      envelopeId: id,
     );
     if (pending == null) return null;
     final persisted = pending['signed_result_json'];
@@ -3414,6 +4814,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   Future<void> _showAndroidIntroQr() => _run('生成临时二维码', () async {
+    if (_multiDeviceState?.isBound == true) {
+      await _showDeviceTransfer('分享账户联系人', _multiDeviceState!.accountContact);
+      return;
+    }
     final intro = await _createAndroidIntroBundle(
       ttlSeconds: _androidIntroQrTtlSeconds,
     );
@@ -3597,9 +5001,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                 onPressed: () async {
                   await Clipboard.setData(ClipboardData(text: payload));
                   if (!context.mounted) return;
-                  ScaffoldMessenger.of(
-                    context,
-                  ).showSnackBar(const SnackBar(content: Text('二维码内容已复制')));
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(const SnackBar(content: Text('二维码内容已复制')));
                 },
                 child: const Text('复制二维码内容'),
               ),
@@ -3653,6 +5056,32 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     String payload, {
     required String source,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      if (!payload.trim().startsWith('{')) {
+        throw const SecureStoreException('多设备模式请使用账户联系人二维码。');
+      }
+      final parsed = _nativeCore.parseContact(payload);
+      if (!mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('添加账户联系人'),
+          content: SelectableText('${parsed.displayName}\n${parsed.keyId}'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('确认添加'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true) await _saveAndroidContactJson(payload);
+      return;
+    }
     final decodedPayload = _decodeAndroidIntroQrPayload(payload);
     final intro = _nativeCore.verifyIntroBundle(decodedPayload.bundleJson);
     if (!mounted) return;
@@ -3783,8 +5212,22 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   Future<void> _saveAndroidContactRecord(AndroidContactRecord contact) async {
+    final state = _multiDeviceState;
+    if (state?.isBound == true) {
+      requireMultiDevicePeer(state!.accountKeyId, contact.keyId);
+    }
     final db = await _ensureAndroidDbStore();
-    await db.upsertContact(contact);
+    await db.upsertContact(
+      contact,
+      authorDeviceId: state?.isBound == true ? state!.deviceId : null,
+    );
+    if (state?.isBound == true) {
+      try {
+        await _syncMultiDeviceContacts();
+      } catch (error) {
+        _appendDetails('联系人待同步：$error');
+      }
+    }
     final savedContact = await db.getContact(contact.keyId) ?? contact;
     await _refreshAndroidChatStore();
     if (!mounted) return;
@@ -3800,9 +5243,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
 
   AndroidContactRecord _currentAndroidContactRecord() {
     final identity = _requireAndroidIdentity();
-    final contactJson = _nativeCore.contactFromIdentityJson(
-      identity.identityJson,
-    );
+    final contactJson = _multiDeviceState?.isBound == true
+        ? jsonEncode(_multiDeviceState!.accountContact)
+        : _nativeCore.contactFromIdentityJson(identity.identityJson);
     final parsed = _nativeCore.parseContact(contactJson);
     return AndroidContactRecord(
       keyId: parsed.keyId,
@@ -4363,38 +5806,36 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
 
   Future<AndroidMessageRecord> _sendAndroidGroupText({
     required AndroidGroupRecord group,
+    AndroidGroupAudience? selection,
     required String text,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备群聊尚未接入。');
+    }
     final normalizedText = text.trim();
     if (normalizedText.isEmpty) {
       throw const SecureStoreException('请先输入消息内容。');
     }
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
-    final members = await db.getGroupMembers(groupId: group.groupId);
-    final recipients = _androidGroupMessageRecipients(
-      group: group,
-      members: members,
-      selfKeyId: identity.keyId,
+    final audience = selection ?? _groupAudience(
+      group,
+      await db.getGroupMembers(groupId: group.groupId),
+      identity.keyId,
     );
-    if (recipients.isEmpty) {
-      throw const SecureStoreException('该群没有可投递的活跃成员。');
-    }
+    audience.checkSession();
+    final recipients = audience.recipients;
+
 
     final now = DateTime.now().millisecondsSinceEpoch;
     final payload = _groupControlPayload(
       type: 'group_message',
       group: group,
-      members: members,
+      members: audience.members,
       now: now,
       extra: {'text': normalizedText},
     );
-    final baseCounter = await db.getNextMessageCounter();
-    final nextCounter = androidAdvanceMessageCounter(
-      baseCounter,
-      recipients.length,
-    );
-    await db.setNextMessageCounter(nextCounter);
+    final baseCounter = await db.reserveMessageCounter(recipients.length);
     var counter = baseCounter;
     final drafts = <_AndroidStagedEnvelopeDraft>[];
     for (var index = 0; index < recipients.length; index += 1) {
@@ -4454,6 +5895,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       deliveryUpdatedAtUnixMs: now,
     );
     await db.stageOutboundEnvelopeBatch(
+      audience: audience,
+      partsPerMember: 1,
       logicalMessage: message,
       children: children,
       groupEvent: _groupEventFromPayload(group, payload),
@@ -4478,38 +5921,46 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     );
   }
 
-  List<AndroidGroupMemberRecord> _androidGroupMessageRecipients({
-    required AndroidGroupRecord group,
-    required List<AndroidGroupMemberRecord> members,
-    required String selfKeyId,
+  // Capture the displayed roster before waiting for sync, authentication or
+  // a picker. Never silently switch a group draft to the new conversation.
+  AndroidGroupAudience Function() _captureGroupSelection(AndroidGroupRecord group) {
+    final members = _androidChatStore.membersForGroup(group.groupId);
+    final key = _secureIdentity?.keyId ?? '';
+    return () => _groupAudience(group, members, key, fromSelection: true);
+  }
+
+  AndroidGroupAudience _groupAudience(
+    AndroidGroupRecord group,
+    List<AndroidGroupMemberRecord> members,
+    String key, {
+    bool fromSelection = false,
   }) {
-    AndroidGroupMemberRecord? self;
-    for (final member in members) {
-      if (member.keyId == selfKeyId) {
-        self = member;
-        break;
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备群聊尚未接入。');
+    }
+    final generation = _androidGroupLockGeneration;
+    final audience = AndroidGroupAudience(
+      group: group,
+      members: members,
+      selfKeyId: key,
+      sessionCurrent: () => mounted &&
+          _secureIdentityReady &&
+          _secureIdentity?.keyId == key &&
+          _multiDeviceState?.isBound != true &&
+          _androidLocalLockChecked &&
+          !_androidLocalLockBusy &&
+          (!_androidLocalLockEnabled ||
+              (_androidLocalLockUnlocked &&
+                  _androidLocalLockBackgroundedAt == null)) &&
+          generation == _androidGroupLockGeneration &&
+          (!fromSelection || _selectedAndroidGroupId == group.groupId),
+    );
+    for (final member in audience.recipients) {
+      if (_nativeCore.parseContact(member.contactJson).keyId != member.keyId) {
+        audience.changed();
       }
     }
-    if (self == null || !self.isActive) {
-      throw const SecureStoreException('你尚未加入该群，不能发送群消息。');
-    }
-    final recipients = members
-        .where((member) {
-          if (!member.isActive || member.keyId == selfKeyId) return false;
-          if (group.policy == AndroidGroupPolicy.verified &&
-              !member.isLocallyTrusted) {
-            return false;
-          }
-          return member.contactJson.trim().isNotEmpty;
-        })
-        .toList(growable: false);
-    if (recipients.length > _androidMaximumOfflineGroupRecipients) {
-      throw SecureStoreException(
-        '群组可投递收件人超过 '
-        '$_androidMaximumOfflineGroupRecipients 人资源上限。',
-      );
-    }
-    return recipients;
+    return audience;
   }
 
   Future<_AndroidMemberDeliveryResult> _deliverAndroidPendingEnvelope(
@@ -4687,24 +6138,27 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
 
   Future<AndroidMessageRecord> _sendAndroidGroupFile({
     required AndroidGroupRecord group,
+    AndroidGroupAudience? selection,
     required AndroidPickedFile file,
     String? serverUrl,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备群文件尚未接入。');
+    }
+    final identity = _requireAndroidIdentity();
+    final db = await _ensureAndroidDbStore();
+    final audience = selection ?? _groupAudience(
+      group,
+      await db.getGroupMembers(groupId: group.groupId),
+      identity.keyId,
+    );
+    audience.checkSession();
+    final recipients = audience.recipients;
     final scan = await _scanAndroidPickedFile(
       file,
       tooLargeMessage: _androidOnlineFileTooLargeMessage(),
     );
-    final identity = _requireAndroidIdentity();
-    final db = await _ensureAndroidDbStore();
-    final members = await db.getGroupMembers(groupId: group.groupId);
-    final recipients = _androidGroupMessageRecipients(
-      group: group,
-      members: members,
-      selfKeyId: identity.keyId,
-    );
-    if (recipients.isEmpty) {
-      throw const SecureStoreException('该群没有可投递的活跃成员。');
-    }
+
 
     final fileName = file.name.trim().isEmpty ? 'file' : file.name.trim();
     final mime = file.mime.trim().isEmpty
@@ -4719,13 +6173,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       totalFileBytes: scan.totalSize,
       chunkCount: chunkCount,
     );
-    final baseCounter = await db.getNextMessageCounter();
-    final nextCounter = androidAdvanceMessageCounter(
-      baseCounter,
+    // Reserve every child counter before encryption or any network side effect.
+    final baseCounter = await db.reserveMessageCounter(
       recipients.length * envelopesPerMember,
     );
-    // Reserve every child counter before encryption or any network side effect.
-    await db.setNextMessageCounter(nextCounter);
 
     final manifestPayload = <String, Object?>{
       'version': 1,
@@ -4855,6 +6306,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       attachmentMime: mime,
     );
     await db.stageOutboundEnvelopeBatch(
+      audience: audience,
+      partsPerMember: envelopesPerMember,
       logicalMessage: message,
       children: children,
     );
@@ -4921,10 +6374,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         '$_androidMaximumOfflineGroupRecipients 人资源上限。',
       );
     }
-    final firstCounter = await db.getNextMessageCounter();
-    await db.setNextMessageCounter(
-      androidAdvanceMessageCounter(firstCounter, targets.length),
-    );
+    final firstCounter = await db.reserveMessageCounter(targets.length);
     var counter = firstCounter;
     final event = _groupEventFromPayload(group, payload);
     final logicalMessageId = 'group-event:${event.eventId}';
@@ -5662,6 +7112,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   Future<void> _showCreateAndroidGroupDialog() async {
+    if (_multiDeviceState?.isBound == true) {
+      _showRunErrorSnackBar('多设备群聊尚未接入。');
+      return;
+    }
     final createGroupLabel = context.l10n.createGroup;
     final nameController = TextEditingController();
     var policy = AndroidGroupPolicy.normal;
@@ -5911,13 +7365,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       return _endorseAndroidConsensusMember(group: group, member: member);
     }
     final db = await _ensureAndroidDbStore();
-    await db.updateGroupMemberState(
-      groupId: group.groupId,
-      keyId: member.keyId,
-      status: member.status,
-      trustState: AndroidGroupTrustState.verified,
-      joinedAtUnixMs: member.joinedAtUnixMs,
-    );
+    await db.verifyGroupMember(group, member);
     await _refreshAndroidChatStore();
     if (!mounted) return;
     setState(() {
@@ -5984,9 +7432,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
             FilledButton.icon(
               onPressed: selectedKeys.isEmpty
                   ? null
-                  : () => Navigator.of(
-                      context,
-                    ).pop(selectedKeys.toList(growable: false)),
+                  : () =>
+                        Navigator.of(context)
+                            .pop(selectedKeys.toList(growable: false)),
               icon: const Icon(Icons.person_add_alt_1_outlined),
               label: const Text('邀请'),
             ),
@@ -6566,7 +8014,20 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       if (remark == null) return;
       await _run('保存联系人备注', () async {
         final db = await _ensureAndroidDbStore();
-        await db.updateContactRemark(keyId: contact.keyId, remark: remark);
+        if (_multiDeviceState?.isBound == true) {
+          await db.updateMultiDeviceContactRemark(
+            contact.keyId,
+            remark,
+            _multiDeviceState!.deviceId,
+          );
+          try {
+            await _syncMultiDeviceContacts();
+          } catch (error) {
+            _appendDetails('备注待同步：$error');
+          }
+        } else {
+          await db.updateContactRemark(keyId: contact.keyId, remark: remark);
+        }
         await _refreshAndroidChatStore();
         if (!mounted) return;
         final updated = AndroidDbStore.instance.isOpen
@@ -6632,10 +8093,32 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     await _refreshAndroidChatStore();
     final current = _androidChatStore.findContact(contact.keyId) ?? contact;
     final db = await _ensureAndroidDbStore();
+    if (_multiDeviceState?.isBound == true) {
+      final deleted = await db.deleteMultiDeviceContact(
+        current.keyId,
+        _multiDeviceState!.deviceId,
+      );
+      if (_selectedAndroidContactKeyId == current.keyId) {
+        _selectedAndroidContactKeyId = null;
+      }
+      var delivery = '已同步账户联系人删除。';
+      try {
+        await _syncMultiDeviceContacts();
+      } catch (error) {
+        delivery = '删除已保存，待同步：$error';
+      }
+      await _refreshAndroidChatStore();
+      return {
+        'key_id': current.keyId,
+        'display_name': _contactTitle(current),
+        'deleted': deleted,
+        'delivery': delivery,
+      };
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     var delivery = '';
     try {
-      final messageCounter = await db.getNextMessageCounter();
+      final messageCounter = await db.reserveMessageCounter();
       final envelope = _encryptAndroidContactControlEnvelope(
         recipient: current,
         payload: _contactControlPayload(
@@ -6644,9 +8127,6 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
           now: now,
         ),
         messageCounter: messageCounter,
-      );
-      await db.setNextMessageCounter(
-        androidAdvanceMessageCounter(envelope.messageCounter),
       );
       delivery = await _deliverAndroidOpaqueEnvelopeToContact(
         contact: current,
@@ -6693,7 +8173,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }) async {
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
-    final messageCounter = await db.getNextMessageCounter();
+    final messageCounter = await db.reserveMessageCounter();
     final outbound = _nativeCore.encryptOpaqueText(
       identityJson: identity.identityJson,
       recipientContactJson: contact.contactJson,
@@ -6711,9 +8191,6 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       text: outbound.text,
       opaqueEnvelopeBase64: outbound.envelopeBase64,
       deliveryStatus: AndroidDeliveryStatus.created,
-    );
-    await db.setNextMessageCounter(
-      androidAdvanceMessageCounter(outbound.messageCounter),
     );
     await db.addMessage(message);
     await _refreshAndroidChatStore();
@@ -6873,16 +8350,13 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     );
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
-    final messageCounter = await db.getNextMessageCounter();
     final fileName = file.name.trim().isEmpty ? 'file' : file.name.trim();
     final mime = file.mime.trim().isEmpty
         ? 'application/octet-stream'
         : file.mime.trim();
     final transferId = _randomAndroidTransferId();
     final chunkCount = scan.chunkHashes.length;
-    await db.setNextMessageCounter(
-      androidAdvanceMessageCounter(messageCounter, chunkCount + 1),
-    );
+    final messageCounter = await db.reserveMessageCounter(chunkCount + 1);
 
     final manifestPayload = <String, Object?>{
       'version': 1,
@@ -6982,7 +8456,11 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     String? serverUrl,
     bool useServerFallback = true,
   }) async {
+    _lab?.sendPhase('action_ms');
     await _refreshSecureIdentity();
+    if (_multiDeviceState?.isBound == true) {
+      return _sendMultiDeviceText(text: text, recipientKeyId: recipientKeyId);
+    }
     await _refreshAndroidChatStore();
     if (text.trim().isEmpty) {
       throw const SecureStoreException('请先输入消息内容。');
@@ -7010,6 +8488,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     bool useServerFallback = true,
   }) async {
     await _refreshSecureIdentity();
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备文件发送尚未接入。');
+    }
     await _refreshAndroidChatStore();
     final contact = recipientKeyId == null || recipientKeyId.trim().isEmpty
         ? _requireSelectedAndroidContact()
@@ -7360,18 +8841,18 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         ticket: ticket,
         envelopes: envelopes,
       );
-      final detail = 'P2P 文件分片已送达：${envelopes.length} 个密文 envelope';
-      return _markAndroidFileTransferDelivery(
-        message: message,
-        transfer: transfer,
-        status: AndroidDeliveryStatus.sent,
-        detail: detail,
-        route: 'p2p_chunked',
-        envelopeCount: envelopes.length,
-      );
     } catch (error) {
       return fallback(error.toString());
     }
+    // A failed local status write must not trigger a second network delivery.
+    return _markAndroidFileTransferDelivery(
+      message: message,
+      transfer: transfer,
+      status: AndroidDeliveryStatus.sent,
+      detail: 'P2P 文件分片已送达：${envelopes.length} 个密文 envelope',
+      route: 'p2p_chunked',
+      envelopeCount: envelopes.length,
+    );
   }
 
   Future<Map<String, Object?>> _deliverAndroidServerFileTransfer(
@@ -7383,8 +8864,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     String? serverUrl,
   }) async {
     final client = _createEnvelopeServerClient(serverUrl);
+    var deliveredDirectly = false;
+    String routeDetail = '';
     try {
-      String routeDetail = '';
       var activeContact = contact;
       final deviceId = contact.deviceId?.trim() ?? '';
       if (deviceId.isNotEmpty) {
@@ -7409,16 +8891,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                 ticket: endpoint.p2pTicket,
                 envelopes: envelopes,
               );
-              final detail =
-                  '服务器已刷新直连信息; P2P 文件分片已送达：${envelopes.length} 个密文 envelope';
-              return _markAndroidFileTransferDelivery(
-                message: message,
-                transfer: transfer,
-                status: AndroidDeliveryStatus.sent,
-                detail: detail,
-                route: 'server_route_p2p_chunked',
-                envelopeCount: envelopes.length,
-              );
+              deliveredDirectly = true;
             } catch (error) {
               routeDetail = '服务器直连重试失败: $error';
             }
@@ -7432,27 +8905,16 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         routeDetail = '联系人暂无设备路由';
       }
 
-      for (final envelope in envelopes) {
-        await _submitAndroidEnvelopeToServer(
-          client: client,
-          envelopeId: envelope.envelopeId,
-          recipientKeyId: activeContact.keyId,
-          envelopeBase64: envelope.envelopeBase64,
-        );
+      if (!deliveredDirectly) {
+        for (final envelope in envelopes) {
+          await _submitAndroidEnvelopeToServer(
+            client: client,
+            envelopeId: envelope.envelopeId,
+            recipientKeyId: activeContact.keyId,
+            envelopeBase64: envelope.envelopeBase64,
+          );
+        }
       }
-      final detail = [
-        '已写入 Envelope Server 离线邮箱：${envelopes.length} 个文件分片 envelope',
-        '直连: $p2pFailureDetail',
-        routeDetail,
-      ].where((item) => item.trim().isNotEmpty).join(' / ');
-      return _markAndroidFileTransferDelivery(
-        message: message,
-        transfer: transfer,
-        status: AndroidDeliveryStatus.serverMailbox,
-        detail: detail,
-        route: 'server_mailbox_chunked',
-        envelopeCount: envelopes.length,
-      );
     } catch (error) {
       final detail = '直连: $p2pFailureDetail\n服务器: $error';
       return _markAndroidFileTransferPending(
@@ -7463,6 +8925,25 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     } finally {
       client.close();
     }
+    final detail = deliveredDirectly
+        ? '服务器已刷新直连信息，P2P 文件分片已送达：${envelopes.length} 个密文 envelope'
+        : [
+            '已写入 Envelope Server 离线邮箱：${envelopes.length} 个文件分片 envelope',
+            '直连: $p2pFailureDetail',
+            routeDetail,
+          ].where((item) => item.trim().isNotEmpty).join(' / ');
+    return _markAndroidFileTransferDelivery(
+      message: message,
+      transfer: transfer,
+      status: deliveredDirectly
+          ? AndroidDeliveryStatus.sent
+          : AndroidDeliveryStatus.serverMailbox,
+      detail: detail,
+      route: deliveredDirectly
+          ? 'server_route_p2p_chunked'
+          : 'server_mailbox_chunked',
+      envelopeCount: envelopes.length,
+    );
   }
 
   Future<Map<String, Object?>> _deliverAndroidServerFallbackOrPending(
@@ -7659,11 +9140,13 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     final status = ack['status'];
     if (!mounted) return;
     setState(() {
-      _details = status == 'ok'
-          ? '消息已送达。'
-          : status == AndroidDeliveryStatus.serverMailbox
-          ? '消息已存入离线邮箱，等待对方接收。'
-          : '消息暂未发送，将自动重试。';
+      _details = switch (status) {
+        'ok' || AndroidDeliveryStatus.sent => '消息已送达。',
+        AndroidDeliveryStatus.rejected => '接收方已拒绝。',
+        AndroidDeliveryStatus.expired => '消息已过期。',
+        AndroidDeliveryStatus.serverMailbox => '消息已存入离线邮箱，等待对方接收。',
+        _ => '消息暂未发送，将自动重试。',
+      };
     });
   });
 
@@ -7672,6 +9155,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     if (group == null) {
       return _sendAndroidP2pFromUi();
     }
+    final selection = _captureGroupSelection(group);
     return _run('发送群消息', () async {
       final originalText = _androidMessageController.text;
       final text = originalText.trim();
@@ -7679,7 +9163,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         setState(() => _androidMessageController.clear());
       }
       try {
-        await _sendAndroidGroupText(group: group, text: text);
+        await _sendAndroidGroupText(group: group, text: text, selection: selection());
       } catch (_) {
         if (mounted && _androidMessageController.text.isEmpty) {
           setState(() => _androidMessageController.text = originalText);
@@ -7693,41 +9177,57 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     });
   }
 
-  Future<void> _sendAndroidFileFromUi() => _run('发送文件', () async {
-    final pickedFile = await _secureStore.pickFileForSealing();
-    if (pickedFile == null) {
-      if (!mounted) return;
-      setState(() => _details = '已取消选择文件。');
-      return;
-    }
+  Future<void> _sendAndroidFileFromUi() {
     final group = _selectedAndroidGroup;
-    if (group != null) {
-      final message = await _sendAndroidGroupFile(
-        group: group,
-        file: pickedFile,
-      );
+    final selection = group == null ? null : _captureGroupSelection(group);
+    final contactKey = _selectedAndroidContactKeyId;
+    final selfKey = _secureIdentity?.keyId;
+    return _run('发送文件', () async {
+      if (_multiDeviceState?.isBound == true) {
+        throw const SecureStoreException('多设备文件发送尚未接入。');
+      }
+      final audience = selection?.call();
+      final pickedFile = await _secureStore.pickFileForSealing();
+      if (pickedFile == null) {
+        if (!mounted) return;
+        setState(() => _details = '已取消选择文件。');
+        return;
+      }
+      if (_selectedAndroidGroupId != group?.groupId ||
+          _selectedAndroidContactKeyId != contactKey ||
+          _secureIdentity?.keyId != selfKey ||
+          _multiDeviceState?.isBound == true) {
+        throw const SecureStoreException('会话已变化，请重新选择文件。');
+      }
+      if (group != null) {
+        final message = await _sendAndroidGroupFile(
+          group: group,
+          selection: audience,
+          file: pickedFile,
+        );
+        if (!mounted) return;
+        setState(() {
+          _details = message.deliveryStatus == AndroidDeliveryStatus.serverMailbox
+              ? '群文件已按成员逐一加密，部分已存入离线邮箱。'
+              : message.deliveryStatus == AndroidDeliveryStatus.pending
+              ? '群文件部分成员暂未发送，将保留发送状态。'
+              : '群文件已按成员逐一加密投递。';
+        });
+        return;
+      }
+      final result = await _sendAndroidP2pFile(file: pickedFile);
+      final ack = (result['ack'] as Map).cast<String, Object?>();
+      final status = ack['status'];
       if (!mounted) return;
       setState(() {
-        _details = message.deliveryStatus == AndroidDeliveryStatus.serverMailbox
-            ? '群文件已按成员逐一加密，部分已存入离线邮箱。'
-            : message.deliveryStatus == AndroidDeliveryStatus.pending
-            ? '群文件部分成员暂未发送，将保留发送状态。'
-            : '群文件已按成员逐一加密投递。';
+        _details = status == 'ok'
+            ? '文件已送达。'
+            : status == AndroidDeliveryStatus.serverMailbox
+            ? '文件已存入离线邮箱，等待对方接收。'
+            : '文件暂未发送，将自动重试。';
       });
-      return;
-    }
-    final result = await _sendAndroidP2pFile(file: pickedFile);
-    final ack = (result['ack'] as Map).cast<String, Object?>();
-    final status = ack['status'];
-    if (!mounted) return;
-    setState(() {
-      _details = status == 'ok'
-          ? '文件已送达。'
-          : status == AndroidDeliveryStatus.serverMailbox
-          ? '文件已存入离线邮箱，等待对方接收。'
-          : '文件暂未发送，将自动重试。';
     });
-  });
+  }
 
   Future<Map<String, Object?>> _retryAndroidPendingMessages({
     String? serverUrl,
@@ -7825,7 +9325,11 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     String? serverUrl,
     bool updateDetails = false,
     bool refreshIdentity = true,
+    bool automatic = false,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      return _pullMultiDeviceMailbox(automatic: automatic);
+    }
     if (_androidMailboxPullInFlight) {
       return {
         'pulled': 0,
@@ -8124,6 +9628,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   Future<Map<String, Object?>> _syncAndroidDeliveryReceipts({
     String? serverUrl,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      await _syncMultiDeviceOutgoing();
+      return {'checked': 0, 'delivered': 0};
+    }
     if (_androidDeliveryReceiptSyncInFlight) {
       return {'checked': 0, 'delivered': 0, 'skipped': 'already_running'};
     }
@@ -8154,9 +9662,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         for (final item in response.items.where((item) => item.isDelivered)) {
           final deliveredAt = item.deliveredAtUnixMs == null
               ? null
-              : DateTime.fromMillisecondsSinceEpoch(
-                  item.deliveredAtUnixMs!,
-                ).toLocal();
+              : DateTime.fromMillisecondsSinceEpoch(item.deliveredAtUnixMs!)
+                    .toLocal();
           await db.updateMessageDelivery(
             envelopeId: item.envelopeId,
             deliveryStatus: AndroidDeliveryStatus.sent,
@@ -8201,6 +9708,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   Future<Map<String, Object?>?> _syncAndroidDeliveryReceiptsSilently() async {
+    if (_multiDeviceState?.isBound == true) return null;
     try {
       return await _syncAndroidDeliveryReceipts();
     } catch (error) {
@@ -8505,15 +10013,12 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     }
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
-    final messageCounter = await db.getNextMessageCounter();
+    final messageCounter = await db.reserveMessageCounter();
     final outbound = _nativeCore.encryptOpaqueText(
       identityJson: identity.identityJson,
       recipientContactJson: contact.contactJson,
       text: normalizedText,
       messageCounter: messageCounter,
-    );
-    await db.setNextMessageCounter(
-      androidAdvanceMessageCounter(outbound.messageCounter),
     );
     final envelopeBytes = outbound.envelopeBytes;
     final file = await _writeAndroidOfflineEnvelopeFile(envelopeBytes);
@@ -8565,7 +10070,6 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   ) async {
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
-    final messageCounter = await db.getNextMessageCounter();
     final fileName = pickedFile.name.trim().isEmpty
         ? 'file'
         : pickedFile.name.trim();
@@ -8579,9 +10083,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     );
     final transferId = _randomAndroidTransferId();
     final chunkCount = scan.chunkHashes.length;
-    await db.setNextMessageCounter(
-      androidAdvanceMessageCounter(messageCounter, chunkCount + 1),
-    );
+    final messageCounter = await db.reserveMessageCounter(chunkCount + 1);
     final manifestPayload = <String, Object?>{
       'version': 1,
       'kind': 'offline_file_manifest',
@@ -8701,9 +10203,11 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   Future<_AndroidSealResult> _createAndroidGroupTextSealResult(
-    AndroidGroupRecord group,
+    AndroidGroupAudience audience,
     String text,
   ) async {
+    final group = audience.group;
+    audience.checkSession();
     final normalizedText = text.trim();
     if (normalizedText.isEmpty) {
       throw const SecureStoreException('请先输入要密封的群组文本。');
@@ -8714,43 +10218,32 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
 
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
-    final members = await db.getGroupMembers(groupId: group.groupId);
-    final recipients = _androidGroupMessageRecipients(
-      group: group,
-      members: members,
-      selfKeyId: identity.keyId,
-    );
-    if (recipients.isEmpty) {
-      throw const SecureStoreException('该群没有可离线密封的活跃成员。');
-    }
-    if (recipients.length > _androidMaximumOfflineGroupRecipients) {
-      throw SecureStoreException(
-        '群组离线密封收件人超过 '
-        '$_androidMaximumOfflineGroupRecipients 人资源上限。',
-      );
-    }
+    final recipients = audience.recipients;
 
     final now = DateTime.now().millisecondsSinceEpoch;
     final payload = _groupControlPayload(
       type: 'group_message',
       group: group,
-      members: members,
+      members: audience.members,
       now: now,
       extra: {'text': normalizedText},
     );
     final payloadBytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
-    final firstCounter = await db.getNextMessageCounter();
-    await db.setNextMessageCounter(
-      androidAdvanceMessageCounter(firstCounter, recipients.length),
-    );
+    final firstCounter = await db.reserveMessageCounter(recipients.length);
     var counter = firstCounter;
     String? firstEnvelopeId;
     final file = await _createAndroidOfflineEnvelopeFile();
     var writtenBytes = 0;
     var completed = false;
+    AndroidGroupSealWriter? writer;
     try {
-      writtenBytes += await _appendAndroidSavedFileAscii(
-        file,
+      final draft = writer = await AndroidGroupSealWriter.open(
+        uri: file.uri,
+        privateDirectory: db.privateSealDirectory,
+        check: audience.checkSession,
+        write: (bytes) => _secureStore.appendSavedFileBytes(uri: file.uri, bytes: bytes),
+      );
+      writtenBytes += await draft.append(
         '$_androidOfflineGroupStreamMagic\n',
       );
       for (final member in recipients) {
@@ -8764,37 +10257,43 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         );
         _ensureAndroidOfflineEnvelopeLineWithinLimit(outbound.envelopeBase64);
         firstEnvelopeId ??= outbound.envelopeId;
-        writtenBytes += await _appendAndroidSavedFileAscii(
-          file,
+        writtenBytes += await draft.append(
           '${outbound.envelopeBase64}\n',
         );
         counter = androidAdvanceMessageCounter(outbound.messageCounter);
       }
 
-      final sealedFile = await _secureStore.finishSavedFile(
-        file: file,
-        bytes: writtenBytes,
+      final record = await db.publishGroupSeal(
+        audience: audience,
+        publish: () async {
+          await draft.publish(writtenBytes);
+          audience.checkSession();
+          final sealedFile = await _secureStore.finishSavedFile(
+            file: file,
+            bytes: writtenBytes,
+          );
+          final savedPath = _androidSavedFileDisplayPath(sealedFile);
+          return AndroidSealedEnvelopeRecord(
+            envelopeId:
+                firstEnvelopeId ??
+                (throw const SecureStoreException('群组离线密封未生成任何收件人信封。')),
+            kind: 'group_text',
+            recipientKeyId: group.groupId,
+            recipientDisplayName: group.displayName,
+            createdAtUnixMs: now,
+            messageCounter: firstCounter,
+            sourceName: null,
+            payloadSize: payloadBytes.length,
+            envelopeSize: writtenBytes,
+            path: savedPath,
+            uri: sealedFile.uri,
+            displayPath: sealedFile.displayPath,
+            mime: sealedFile.mime,
+            sizeBytes: sealedFile.bytes,
+          );
+        },
       );
-      final savedPath = _androidSavedFileDisplayPath(sealedFile);
-      final record = AndroidSealedEnvelopeRecord(
-        envelopeId:
-            firstEnvelopeId ??
-            (throw const SecureStoreException('群组离线密封未生成任何收件人信封。')),
-        kind: 'group_text',
-        recipientKeyId: group.groupId,
-        recipientDisplayName: group.displayName,
-        createdAtUnixMs: now,
-        messageCounter: firstCounter,
-        sourceName: null,
-        payloadSize: payloadBytes.length,
-        envelopeSize: writtenBytes,
-        path: savedPath,
-        uri: sealedFile.uri,
-        displayPath: sealedFile.displayPath,
-        mime: sealedFile.mime,
-        sizeBytes: sealedFile.bytes,
-      );
-      await db.addSealedEnvelope(record);
+      final savedPath = record.path;
       completed = true;
       return _AndroidSealResult(
         label: '密封群组文本',
@@ -8810,47 +10309,39 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         ].join('\n'),
       );
     } finally {
-      if (!completed) {
-        await _secureStore.deleteSavedFile(
-          uri: file.uri,
-          path: file.displayPath,
-        );
+      try {
+        await writer?.close();
+      } finally {
+        if (!completed) {
+          await _secureStore.deleteSavedFile(
+            uri: file.uri,
+            path: file.displayPath,
+          );
+        }
       }
     }
   }
 
   Future<_AndroidSealResult?> _createAndroidGroupFileSealResult(
-    AndroidGroupRecord group,
+    AndroidGroupAudience audience,
   ) async {
     final pickedFile = await _secureStore.pickFileForSealing();
     if (pickedFile == null) return null;
-    return _createAndroidGroupFileSealResultForPickedFile(group, pickedFile);
+    return _createAndroidGroupFileSealResultForPickedFile(audience, pickedFile);
   }
 
   Future<_AndroidSealResult> _createAndroidGroupFileSealResultForPickedFile(
-    AndroidGroupRecord group,
+    AndroidGroupAudience audience,
     AndroidPickedFile pickedFile,
   ) async {
+    final group = audience.group;
+    audience.checkSession();
     if (!group.isActive) {
       throw const SecureStoreException('群组已解散，不能继续离线密封。');
     }
     final identity = _requireAndroidIdentity();
     final db = await _ensureAndroidDbStore();
-    final members = await db.getGroupMembers(groupId: group.groupId);
-    final recipients = _androidGroupMessageRecipients(
-      group: group,
-      members: members,
-      selfKeyId: identity.keyId,
-    );
-    if (recipients.isEmpty) {
-      throw const SecureStoreException('该群没有可离线密封的活跃成员。');
-    }
-    if (recipients.length > _androidMaximumOfflineGroupRecipients) {
-      throw SecureStoreException(
-        '群组离线密封收件人超过 '
-        '$_androidMaximumOfflineGroupRecipients 人资源上限。',
-      );
-    }
+    final recipients = audience.recipients;
 
     final fileName = pickedFile.name.trim().isEmpty
         ? 'file'
@@ -8898,10 +10389,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     final manifestBytes = Uint8List.fromList(
       utf8.encode(jsonEncode(manifestPayload)),
     );
-    final firstCounter = await db.getNextMessageCounter();
-    await db.setNextMessageCounter(
-      androidAdvanceMessageCounter(firstCounter, envelopeCount),
-    );
+    final firstCounter = await db.reserveMessageCounter(envelopeCount);
     String? firstEnvelopeId;
     final output = await _createAndroidOfflineEnvelopeFile();
     final digestSink = _AndroidDigestSink();
@@ -8910,9 +10398,15 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     var writtenPayloadBytes = 0;
     var writtenBytes = 0;
     var completed = false;
+    AndroidGroupSealWriter? writer;
     try {
-      writtenBytes += await _appendAndroidSavedFileAscii(
-        output,
+      final draft = writer = await AndroidGroupSealWriter.open(
+        uri: output.uri,
+        privateDirectory: db.privateSealDirectory,
+        check: audience.checkSession,
+        write: (bytes) => _secureStore.appendSavedFileBytes(uri: output.uri, bytes: bytes),
+      );
+      writtenBytes += await draft.append(
         '$_androidOfflineGroupStreamMagic\n',
       );
       for (
@@ -8936,8 +10430,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
           manifestEnvelope.envelopeBase64,
         );
         firstEnvelopeId ??= manifestEnvelope.envelopeId;
-        writtenBytes += await _appendAndroidSavedFileAscii(
-          output,
+        writtenBytes += await draft.append(
           '${manifestEnvelope.envelopeBase64}\n',
         );
       }
@@ -8978,8 +10471,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
           _ensureAndroidOfflineEnvelopeLineWithinLimit(
             chunkEnvelope.envelopeBase64,
           );
-          writtenBytes += await _appendAndroidSavedFileAscii(
-            output,
+          writtenBytes += await draft.append(
             '${chunkEnvelope.envelopeBase64}\n',
           );
         }
@@ -8994,30 +10486,37 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         throw const SecureStoreException('群组离线密封期间源文件发生变化，已拒绝生成不一致信封。');
       }
 
-      final sealedFile = await _secureStore.finishSavedFile(
-        file: output,
-        bytes: writtenBytes,
+      final record = await db.publishGroupSeal(
+        audience: audience,
+        publish: () async {
+          await draft.publish(writtenBytes);
+          audience.checkSession();
+          final sealedFile = await _secureStore.finishSavedFile(
+            file: output,
+            bytes: writtenBytes,
+          );
+          final savedPath = _androidSavedFileDisplayPath(sealedFile);
+          return AndroidSealedEnvelopeRecord(
+            envelopeId:
+                firstEnvelopeId ??
+                (throw const SecureStoreException('群组离线密封未生成 manifest。')),
+            kind: 'group_file',
+            recipientKeyId: group.groupId,
+            recipientDisplayName: group.displayName,
+            createdAtUnixMs: DateTime.now().millisecondsSinceEpoch,
+            messageCounter: firstCounter,
+            sourceName: fileName,
+            payloadSize: scan.totalSize,
+            envelopeSize: writtenBytes,
+            path: savedPath,
+            uri: sealedFile.uri,
+            displayPath: sealedFile.displayPath,
+            mime: sealedFile.mime,
+            sizeBytes: sealedFile.bytes,
+          );
+        },
       );
-      final savedPath = _androidSavedFileDisplayPath(sealedFile);
-      final record = AndroidSealedEnvelopeRecord(
-        envelopeId:
-            firstEnvelopeId ??
-            (throw const SecureStoreException('群组离线密封未生成 manifest。')),
-        kind: 'group_file',
-        recipientKeyId: group.groupId,
-        recipientDisplayName: group.displayName,
-        createdAtUnixMs: DateTime.now().millisecondsSinceEpoch,
-        messageCounter: firstCounter,
-        sourceName: fileName,
-        payloadSize: scan.totalSize,
-        envelopeSize: writtenBytes,
-        path: savedPath,
-        uri: sealedFile.uri,
-        displayPath: sealedFile.displayPath,
-        mime: sealedFile.mime,
-        sizeBytes: sealedFile.bytes,
-      );
-      await db.addSealedEnvelope(record);
+      final savedPath = record.path;
       completed = true;
       return _AndroidSealResult(
         label: '密封群组文件',
@@ -9044,11 +10543,15 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
           // Best-effort hash cleanup; the real failure is reported above.
         }
       }
-      if (!completed) {
-        await _secureStore.deleteSavedFile(
-          uri: output.uri,
-          path: output.displayPath,
-        );
+      try {
+        await writer?.close();
+      } finally {
+        if (!completed) {
+          await _secureStore.deleteSavedFile(
+            uri: output.uri,
+            path: output.displayPath,
+          );
+        }
       }
     }
   }
@@ -9070,6 +10573,13 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       }
       if (_selectedAndroidMessageIds.isEmpty) {
         _androidMessageSelectionMode = false;
+        _androidInboxWindow.clearSelection();
+        _trimAndroidInboxPage();
+      } else {
+        _androidInboxWindow.select(
+          _activeAndroidInboxThread,
+          _androidChatStore.messages.length,
+        );
       }
     });
   }
@@ -9078,6 +10588,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     setState(() {
       _androidMessageSelectionMode = false;
       _selectedAndroidMessageIds.clear();
+      _androidInboxWindow.clearSelection();
+      _trimAndroidInboxPage();
     });
   }
 
@@ -9094,6 +10606,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       _selectedAndroidMessageIds
         ..clear()
         ..addAll(visibleIds);
+      _androidInboxWindow.select(
+        _activeAndroidInboxThread,
+        _androidChatStore.messages.length,
+      );
     });
   }
 
@@ -9170,6 +10686,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       setState(() {
         _androidMessageSelectionMode = false;
         _selectedAndroidMessageIds.clear();
+        _androidInboxWindow.clearSelection();
         _details = [
           '已删除 $deletedMessageCount 条聊天记录。',
           if (deletedFileCount > 0) '已删除 $deletedFileCount 个接收文件。',
@@ -9209,6 +10726,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   Future<void> _importAndroidOfflineEnvelopeFileCore(
     AndroidPickedFile envelopeFile,
   ) async {
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备账户暂不支持导入旧格式离线信封。');
+    }
     final fileSize = envelopeFile.sizeBytes;
     debugPrint(
       'Envelope offline import picked file: '
@@ -9874,6 +11394,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     String envelopeBase64, {
     AndroidContactRecord? targetSenderContact,
   }) {
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备账户拒绝旧格式信封，请使用设备邮箱。');
+    }
     final identity = _requireAndroidIdentity();
     final normalizedBase64 = envelopeBase64.trim();
     if (normalizedBase64.isEmpty) {
@@ -9922,6 +11445,9 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     bool updateDetails = true,
     bool writeDuplicateFile = false,
   }) async {
+    if (_multiDeviceState?.isBound == true) {
+      throw const SecureStoreException('多设备账户拒绝旧格式信封，请使用设备邮箱。');
+    }
     final identity = _requireAndroidIdentity();
     if (envelopeBytes.isEmpty) {
       throw const AndroidInvalidEnvelopePayloadException('离线信封为空。');
@@ -12188,6 +13714,19 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     if (_androidLocalLockEnabled && !_androidLocalLockUnlocked) {
       return _buildAndroidLocalLockGate(context);
     }
+    if (_privateLabEnabled) {
+      return Scaffold(
+        body: SafeArea(
+          child: AbsorbPointer(
+            child: Banner(
+              message: 'LAB',
+              location: BannerLocation.topEnd,
+              child: _buildAndroidChatPage(context),
+            ),
+          ),
+        ),
+      );
+    }
     final body = switch (_androidHomeTab) {
       _AndroidHomeTab.about => _buildAndroidAboutPage(context),
       _AndroidHomeTab.contacts => _buildAndroidContactsPage(context),
@@ -13128,6 +14667,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                   }
                   final message = messages[index];
                   return _AndroidMessageTile(
+                    onBuildTile: _lab?.observeTile,
                     message: message,
                     peerLabel: group == null
                         ? _contactTitle(contact!)
@@ -13167,6 +14707,12 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
               ),
             ),
           );
+    if (_privateLabEnabled &&
+        contact != null &&
+        group == null &&
+        messages.isNotEmpty) {
+      _lab?.observeUiSource(context, contact.keyId, messages);
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [...inviteCards, messageArea],
@@ -13179,9 +14725,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   ) async {
     await Clipboard.setData(ClipboardData(text: path));
     if (!context.mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('密封文件路径已复制')));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('密封文件路径已复制')));
   }
 
   Future<void> _openAndroidPathFolder(BuildContext context, String path) async {
@@ -13191,9 +14736,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       _showAndroidOpenLocationResult(context, result);
     } catch (error) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('无法打开文件夹：$error')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法打开文件夹：$error')));
     }
   }
 
@@ -13202,9 +14746,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       await _secureStore.openSavedFile(path: path);
     } catch (error) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('无法打开文件：$error')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法打开文件：$error')));
     }
   }
 
@@ -13216,9 +14759,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     final uri = record.uri?.trim();
     final path = record.locationPath.trim();
     if ((uri == null || uri.isEmpty) && path.isEmpty) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('这条密封记录没有可打开的保存路径')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('这条密封记录没有可打开的保存路径')));
       return;
     }
     try {
@@ -13231,9 +14773,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       _showAndroidOpenLocationResult(context, result);
     } catch (error) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('无法打开保存位置：$error')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法打开保存位置：$error')));
     }
   }
 
@@ -13245,9 +14786,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     final uri = message.attachmentUri?.trim();
     final path = _androidSavedFilePathForMessage(message);
     if ((uri == null || uri.isEmpty) && (path == null || path.isEmpty)) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('这条记录没有可打开的文件路径')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('这条记录没有可打开的文件路径')));
       return;
     }
     try {
@@ -13260,9 +14800,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       _showAndroidOpenLocationResult(context, result);
     } catch (error) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('无法打开保存位置：$error')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法打开保存位置：$error')));
     }
   }
 
@@ -13274,9 +14813,8 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     final uri = message.attachmentUri?.trim();
     final path = _androidSavedFilePathForMessage(message);
     if ((uri == null || uri.isEmpty) && (path == null || path.isEmpty)) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('这条记录没有可打开的文件')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('这条记录没有可打开的文件')));
       return;
     }
     try {
@@ -13417,6 +14955,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     } finally {
       if (mounted) {
         setState(() => _busy = false);
+        _androidMailboxWakeup.flush();
       }
     }
   }
@@ -13451,15 +14990,13 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
     try {
       final opened = await _secureStore.openExternalUrl(_sourceRepositoryUrl);
       if (!opened && context.mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('无法打开源代码仓库')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('无法打开源代码仓库')));
       }
     } catch (error) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('无法打开源代码仓库：$error')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法打开源代码仓库：$error')));
     }
   }
 
@@ -13472,6 +15009,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
         !_busy;
     final canSendFile =
         canSend &&
+        _multiDeviceState?.isBound != true &&
         (_selectedAndroidContact != null || _selectedAndroidGroup != null);
     return Container(
       padding: EdgeInsets.fromLTRB(
@@ -13515,6 +15053,10 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
   }
 
   Future<void> _openAndroidSealPage(BuildContext context) async {
+    if (_multiDeviceState?.isBound == true) {
+      _showRunErrorSnackBar('多设备离线密封尚未接入。');
+      return;
+    }
     if (_selectedAndroidContact == null && _selectedAndroidGroup == null) {
       _showRunErrorSnackBar('请先选择联系人或群组再使用密封。');
       return;
@@ -13589,6 +15131,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       } finally {
         if (mounted) {
           setState(() => _busy = false);
+          _androidMailboxWakeup.flush();
         }
         if (context.mounted) {
           setPageState(() => pageBusy = false);
@@ -13600,6 +15143,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
       builder: (pageContext, setPageState) {
         final contact = _selectedAndroidContact;
         final group = _selectedAndroidGroup;
+        final selection = group == null ? null : _captureGroupSelection(group);
         final canSeal =
             _secureIdentityReady &&
             _native != null &&
@@ -13671,7 +15215,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                                   textController.text,
                                 )
                               : _createAndroidGroupTextSealResult(
-                                  group,
+                                  selection!(),
                                   textController.text,
                                 ),
                           setPageState,
@@ -13693,7 +15237,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                           group == null ? '密封文件' : '密封群组文件',
                           () => group == null
                               ? _createAndroidFileSealResult(contact!)
-                              : _createAndroidGroupFileSealResult(group),
+                              : _createAndroidGroupFileSealResult(selection!()),
                           setPageState,
                         ),
                       ),
@@ -14006,6 +15550,18 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                     _CommandGroup(
                       title: l10n.identitySection,
                       children: [
+                        _ActionButton(
+                          icon: Icons.devices_outlined,
+                          label: '账户与设备 / 绑定 Windows',
+                          enabled:
+                              _secureStore.isSupported &&
+                              _native != null &&
+                              !_busy,
+                          onPressed: _settingsAction(
+                            _showMultiDeviceManagement,
+                            setSheetState,
+                          ),
+                        ),
                         _StatusLine(
                           status: _secureIdentityLabel ?? l10n.identityMissing,
                           ready: _secureIdentityReady,
@@ -14053,6 +15609,23 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                               labelText: l10n.recoveryPhraseLabel,
                               hintText: l10n.recoveryPhraseHint,
                             ),
+                          ),
+                        ),
+                        AccountRecoveryActions(
+                          enabled:
+                              _secureStore.isSupported &&
+                              _native != null &&
+                              !_busy,
+                          hasPhrase: _recoveryPhraseController.text
+                              .trim()
+                              .isNotEmpty,
+                          onRestore: _settingsAction(
+                            () => _saveRecoveredAndroidIdentity(),
+                            setSheetState,
+                          ),
+                          onResume: _settingsAction(
+                            () => _saveRecoveredAndroidIdentity(resume: true),
+                            setSheetState,
                           ),
                         ),
                         restoreLocalBackupButton,
@@ -14124,15 +15697,14 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                               ? (enabled) {
                                   setSheetState(() {});
                                   unawaited(
-                                    _setAndroidLocalLockEnabled(
-                                      enabled,
-                                    ).whenComplete(() {
-                                      if (mounted) {
-                                        try {
-                                          setSheetState(() {});
-                                        } catch (_) {}
-                                      }
-                                    }),
+                                    _setAndroidLocalLockEnabled(enabled)
+                                        .whenComplete(() {
+                                          if (mounted) {
+                                            try {
+                                              setSheetState(() {});
+                                            } catch (_) {}
+                                          }
+                                        }),
                                   );
                                 }
                               : null,
@@ -14212,8 +15784,7 @@ class _EnvelopeHomePageState extends State<EnvelopeHomePage>
                         _SettingsInfoRow(
                           icon: Icons.folder_delete_outlined,
                           title: '文件缓存',
-                          value:
-                              '清空 Download/Envelope/received 和 Download/Envelope/sealed。',
+                          value: '清空 Download/Envelope/received 和 Download/Envelope/sealed。',
                         ),
                         _ActionButton(
                           icon: Icons.cleaning_services_outlined,
@@ -15808,9 +17379,9 @@ class _SideBar extends StatelessWidget {
                             style: TextStyle(
                               color: secureIdentityReady
                                   ? Theme.of(context).colorScheme.primary
-                                  : Theme.of(
-                                      context,
-                                    ).colorScheme.onSurfaceVariant,
+                                  : Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant,
                               fontSize: 12,
                             ),
                           ),
@@ -16128,9 +17699,8 @@ String _androidMessageBodyText(String displayText) {
 
 String? _androidConvertEngineeringProgressLine(String line) {
   final trimmed = line.trim();
-  final chunkMatch = RegExp(
-    r'^文件分片已接收：\s*(\d+)\s*/\s*(\d+)$',
-  ).firstMatch(trimmed);
+  final chunkMatch = RegExp(r'^文件分片已接收：\s*(\d+)\s*/\s*(\d+)$')
+      .firstMatch(trimmed);
   if (chunkMatch != null) {
     return _androidReceivingProgressLabel(
       int.tryParse(chunkMatch.group(1) ?? '') ?? 0,
@@ -16443,6 +18013,7 @@ class _AndroidMessageTile extends StatelessWidget {
   const _AndroidMessageTile({
     required this.message,
     required this.peerLabel,
+    this.onBuildTile,
     this.showIncomingPeerLabel = false,
     this.showEnvelopeAction = false,
     this.selectionMode = false,
@@ -16458,6 +18029,7 @@ class _AndroidMessageTile extends StatelessWidget {
 
   final AndroidMessageRecord message;
   final String peerLabel;
+  final void Function(BuildContext, AndroidMessageRecord)? onBuildTile;
   final bool showIncomingPeerLabel;
   final bool showEnvelopeAction;
   final bool selectionMode;
@@ -16513,6 +18085,7 @@ class _AndroidMessageTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    onBuildTile?.call(context, message);
     final colorScheme = Theme.of(context).colorScheme;
     final displayText = _androidUserFacingMessageText(message.text);
     final bodyText = _androidMessageBodyText(displayText);

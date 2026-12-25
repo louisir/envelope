@@ -17,11 +17,44 @@ class AndroidSecureIdentityStore {
   Future<SecureIdentityRecord?> readIdentity() async {
     if (!isSupported) return null;
     final value = await _channel.invokeMethod<Object?>('readIdentity');
+    return _decodeIdentity(value);
+  }
+
+  static SecureIdentityRecord? _decodeIdentity(Object? value) {
     if (value == null) return null;
     if (value is Map) {
       return SecureIdentityRecord.fromMap(value.cast<Object?, Object?>());
     }
     throw const SecureStoreException('secure store returned invalid identity');
+  }
+
+  /// The Android host and Dart code ship together. A missing handler or
+  /// failed slot read must not trigger a fallback to separate, later reads.
+  Future<({SecureIdentityRecord? identity, String? multiDeviceState})>
+  readIdentitySnapshot({void Function(String, int)? onTiming}) async {
+    if (!isSupported) return (identity: null, multiDeviceState: null);
+    final value = await _channel.invokeMethod<Object?>(
+      'readIdentitySnapshot',
+      onTiming == null ? null : {'measure': true},
+    );
+    if (value is! Map ||
+        !value.containsKey('identity') ||
+        !value.containsKey('multiDeviceState')) {
+      throw const SecureStoreException('secure store returned invalid snapshot');
+    }
+    final identity = _decodeIdentity(value['identity']);
+    final state = value['multiDeviceState'] as String?;
+    if (onTiming != null) {
+      for (final name in const [
+        'identity_slot_us',
+        'identity_state_slot_us',
+        'identity_key_lookup_us',
+      ]) {
+        final duration = value[name];
+        if (duration is int && duration >= 0) onTiming(name, duration);
+      }
+    }
+    return (identity: identity, multiDeviceState: state);
   }
 
   Future<SecureIdentityRecord> writeIdentity(String identityJson) async {
@@ -37,9 +70,44 @@ class AndroidSecureIdentityStore {
     throw const SecureStoreException('secure store did not return identity');
   }
 
-  Future<void> clearIdentity() async {
+  Future<void> clearIdentity({bool preserveRecovery = false}) async {
     if (!isSupported) return;
-    await _channel.invokeMethod<void>('clearIdentity');
+    await _channel.invokeMethod<void>('clearIdentity', {
+      'preserveRecovery': preserveRecovery,
+    });
+  }
+
+  Future<String?> readMultiDeviceState() async {
+    if (!isSupported) return null;
+    return _channel.invokeMethod<String>('readMultiDeviceState');
+  }
+
+  Future<void> writeMultiDeviceState(String stateJson) async {
+    if (!isSupported) {
+      throw const SecureStoreException('Android secure store is unavailable');
+    }
+    await _channel.invokeMethod<void>('writeMultiDeviceState', {
+      'stateJson': stateJson,
+    });
+  }
+
+  Future<String?> readAccountRecovery() async {
+    if (!isSupported) return null;
+    return _channel.invokeMethod<String>('readAccountRecovery');
+  }
+
+  Future<void> writeAccountRecovery(String journalJson) async {
+    if (!isSupported) {
+      throw const SecureStoreException('Android secure store is unavailable');
+    }
+    await _channel.invokeMethod<void>('writeAccountRecovery', {
+      'journalJson': journalJson,
+    });
+  }
+
+  Future<void> clearAccountRecovery() async {
+    if (!isSupported) return;
+    await _channel.invokeMethod<void>('clearAccountRecovery');
   }
 
   Future<String?> readChatStore() async {

@@ -20,6 +20,7 @@ internal static class GroupEngineVerification
 
     public static async Task RunAsync()
     {
+        await VerifyOutboundControlGuardsAsync();
         await VerifyOwnerCanInviteAdditionalMembersAsync();
         await VerifyPendingControlRecipientsAsync();
         await VerifyRecipientlessControlPersistsAsync();
@@ -33,6 +34,86 @@ internal static class GroupEngineVerification
         await VerifyConsensusDeduplicationAndAdmissionAsync();
         await VerifyInboundEndorsementSignatureAsync();
         Console.WriteLine("[PASS] Group invitation and consensus verification");
+    }
+
+    private static async Task VerifyOutboundControlGuardsAsync()
+    {
+        var failures = new List<string>();
+        foreach (var policy in new[] { GroupPolicy.Normal, GroupPolicy.Verified, GroupPolicy.Consensus })
+        {
+            foreach (var scenario in new[] { "stale", "during-encryption", "unknown-status", "duplicate", "wrong-contact", "retired", "left", "closed", "wrong-role", "missing-owner", "stale-history" })
+            {
+                await using var fixture = await GroupFixture.CreateAsync("owner");
+                var engine = fixture.Engine;
+                var state = engine.State;
+                var group = fixture.AddGroup(policy, 1,
+                    Member("owner", GroupRole.Owner, GroupMemberStatus.Active, GroupTrustState.Verified),
+                    Member("bob", GroupRole.Member, GroupMemberStatus.Active, GroupTrustState.Verified),
+                    Member("carol", GroupRole.Member, GroupMemberStatus.Active, GroupTrustState.Verified),
+                    Member("dave", GroupRole.Member, GroupMemberStatus.Active, GroupTrustState.Verified));
+                void RemoveBob(WindowsClientState current)
+                {
+                    current.Groups[0] = group with { Epoch = 2 };
+                    current.GroupMembers[1] = current.GroupMembers[1] with { Status = GroupMemberStatus.Removed };
+                    current.GroupEvents.Add(new GroupEventRecord("earlier", group.GroupId, "member_removed",
+                        "owner", 2, 1002, "{}"));
+                }
+                var removing = false;
+                switch (scenario)
+                {
+                    case "stale": fixture.Store.OnNextSave = RemoveBob; break;
+                    case "during-encryption": fixture.Native.OnFirstEncrypt = () => RemoveBob(state); break;
+                    case "unknown-status": state.GroupMembers[1] = state.GroupMembers[1] with { Status = (GroupMemberStatus)99 }; break;
+                    case "duplicate": state.GroupMembers.Add(state.GroupMembers[1]); break;
+                    case "wrong-contact": state.GroupMembers[1] = state.GroupMembers[1] with { ContactJson = "contact:carol" }; break;
+                    case "retired": state.GroupMembers[1] = state.GroupMembers[1] with { Status = GroupMemberStatus.Removed }; removing = true; break;
+                    case "left": state.GroupMembers[1] = state.GroupMembers[1] with { Status = GroupMemberStatus.Left }; removing = true; break;
+                    case "closed": state.Groups[0] = group with { IsActive = false }; removing = true; break;
+                    case "wrong-role": state.GroupMembers[0] = state.GroupMembers[0] with { Role = GroupRole.Member }; break;
+                    case "missing-owner": state.GroupMembers.RemoveAt(0); break;
+                    case "stale-history": RemoveBob(state); state.Groups[0] = group; break;
+                }
+                var rejected = false;
+                try
+                {
+                    if (removing) await engine.RemoveGroupMemberAsync(group.GroupId, "bob");
+                    else await engine.RenameGroupAsync(group.GroupId, "stale rename");
+                }
+                catch (Exception error) when (error is InvalidOperationException or InvalidDataException)
+                {
+                    rejected = true;
+                }
+                var unchanged = state.PendingEnvelopes.Count == 0 &&
+                    state.GroupEvents.All(e => e.EventId == "earlier") && state.Groups[0].Name == group.Name &&
+                    (scenario is not ("stale" or "during-encryption") || state.GroupMembers[1].Status == GroupMemberStatus.Removed &&
+                     state.Groups[0].Epoch == 2 && state.GroupEvents.Count == 1);
+                if (!rejected || !unchanged) failures.Add($"{policy}/{scenario}");
+                Console.WriteLine($"[group-control] {policy}/{scenario} rejected={rejected} " +
+                    $"events={state.GroupEvents.Count} children={state.PendingEnvelopes.Count} " +
+                    $"bob={state.GroupMembers.First(m => m.KeyId == "bob").Status}");
+            }
+            await using var valid = await GroupFixture.CreateAsync("owner");
+            var fresh = valid.AddGroup(policy, 1,
+                Member("owner", GroupRole.Owner, GroupMemberStatus.Active, GroupTrustState.Verified),
+                Member("bob", GroupRole.Member, GroupMemberStatus.Active, GroupTrustState.Verified),
+                Member("carol", GroupRole.Member, GroupMemberStatus.Active, GroupTrustState.Verified),
+                Member("dave", GroupRole.Member, GroupMemberStatus.Pending, GroupTrustState.Inviter, invitedBy: "owner"));
+            await valid.Engine.RemoveGroupMemberAsync(fresh.GroupId, "bob");
+            await valid.Engine.RenameGroupAsync(fresh.GroupId, "After removal");
+            var saved = await valid.Store.LoadAsync();
+            Require(saved.GroupMembers.Single(m => m.KeyId == "bob").Status == GroupMemberStatus.Removed,
+                "removed member stays removed");
+            foreach (var ev in saved.GroupEvents)
+            {
+                var audience = saved.PendingEnvelopes.Where(p => p.LogicalMessageId == $"group-event:{ev.EventId}")
+                    .Select(p => p.RecipientKeyId).Order().ToArray();
+                string[] expected = ev.Type == "member_removed" ? ["bob", "carol", "dave"] : ["carol", "dave"];
+                Require(audience.SequenceEqual(expected), "control audience by event");
+            }
+            Require(saved.GroupEvents.Count == 2 && saved.Groups.Single().Epoch == 3, "valid controls advance twice");
+            Console.WriteLine($"[group-control] {policy}/valid members removed=1 events=2 children=5");
+        }
+        Require(failures.Count == 0, "outgoing controls accepted: " + string.Join(", ", failures));
     }
 
     private static async Task VerifyRecipientlessControlPersistsAsync()
@@ -1635,7 +1716,7 @@ internal static class GroupEngineVerification
                 native,
                 store,
                 paths,
-                new DiagnosticLogService(paths.Logs));
+                new DiagnosticLogService(paths.Logs), null, null, null);
             await engine.InitializeAsync();
             var fixture = new GroupFixture(root, engine, native, store);
             fixture.SetIdentity(identityKeyId);
@@ -1678,6 +1759,7 @@ internal static class GroupEngineVerification
         private WindowsClientState _state = new();
 
         public List<StateSaveObservation> Observations { get; } = [];
+        public Action<WindowsClientState>? OnNextSave { get; set; }
         public int SuccessfulSavesBeforeFailure { get; set; } = -1;
 
         public Task<WindowsClientState> LoadAsync(CancellationToken cancellationToken = default) =>
@@ -1691,6 +1773,9 @@ internal static class GroupEngineVerification
                 throw new IOException("injected group batch persistence failure");
             }
             if (SuccessfulSavesBeforeFailure > 0) SuccessfulSavesBeforeFailure--;
+            var hook = OnNextSave;
+            OnNextSave = null;
+            hook?.Invoke(state);
             _state = state;
             Observations.Add(new StateSaveObservation(
                 state.PendingEnvelopes.Count,
@@ -1715,6 +1800,7 @@ internal static class GroupEngineVerification
         public HashSet<string> SignedContexts { get; } = new(StringComparer.Ordinal);
         public List<(string Context, string Payload)> SignedPayloads { get; } = [];
         public List<string> VerifiedPayloads { get; } = [];
+        public Action? OnFirstEncrypt { get; set; }
         public List<ulong> EncryptedCounters { get; } = [];
 
         public void RegisterInbound(string encoded, InboundOpaquePayloadSummary payload) =>
@@ -1760,6 +1846,7 @@ internal static class GroupEngineVerification
         {
             var sender = IdentityKey(identityJson);
             var recipient = ContactKey(recipientContactJson);
+            if (EncryptedCounters.Count == 0) OnFirstEncrypt?.Invoke();
             EncryptedCounters.Add(messageCounter);
             return new OutboundOpaquePayloadSummary(
                 $"out-{sender}-{recipient}-{messageCounter}",

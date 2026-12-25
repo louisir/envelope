@@ -1,0 +1,84 @@
+{
+  "build": "cargo-contact-v1",
+  "profile": "release",
+  "opt_level": 2,
+  "command": "cargo test --release --offline --locked -j 2 -p envelope-server --test ha_runtime --no-run",
+  "artifact": "release/deps/ha_runtime-ef8de32e35f00a40.exe",
+  "bytes": 17159168,
+  "sha256": "201D41B0AB8FDCB0B49ECD846AA2569DF320572D057D463658F25D5E92518527",
+  "list_total": 7,
+  "fixture_listed": "acceptance_fixture::serve",
+  "fixture_executed": false,
+  "test": "multi_device::first_sender_contact_concurrent_store",
+  "runs": [
+    {
+      "run": 1,
+      "start": "2026-12-19T15:56:15.8794000+08:00",
+      "end": "2026-12-19T15:56:18.7761270+08:00",
+      "test_seconds": 2.8,
+      "exit_code": 0,
+      "isolated_cluster": {
+        "work_subdir": "ha-runtime-test/1797666975958177700",
+        "observed_etcd": 3,
+        "parent_matches_candidate": 3,
+        "without_main_window": 3,
+        "loopback_only": 3,
+        "remaining_after_test": 0
+      },
+      "output": [
+        "running 1 test",
+        "test multi_device::first_sender_contact_concurrent_store ... Cold proposals: 3 distinct mailbox keys, 3 creations of one sender contact at expected_version=0",
+        "First three device stores (status, error code): [(200, \"\"), (200, \"\"), (200, \"\")]",
+        "Verified head 2->5, 3 double-signed receipts, one contact creation per replica, exact replay and 409 ID_CONFLICT",
+        "ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 2.80s"
+      ]
+    },
+    {
+      "run": 2,
+      "start": "2026-12-19T15:56:21.1732000+08:00",
+      "end": "2026-12-19T15:56:23.8575878+08:00",
+      "test_seconds": 2.6,
+      "exit_code": 0,
+      "isolated_cluster": {
+        "work_subdir": "ha-runtime-test/1797666981254553900",
+        "observed_etcd": 3,
+        "parent_matches_candidate": 3,
+        "without_main_window": 3,
+        "loopback_only": 3,
+        "remaining_after_test": 0
+      },
+      "output": [
+        "running 1 test",
+        "test multi_device::first_sender_contact_concurrent_store ... Cold proposals: 3 distinct mailbox keys, 3 creations of one sender contact at expected_version=0",
+        "First three device stores (status, error code): [(200, \"\"), (200, \"\"), (200, \"\")]",
+        "Verified head 2->5, 3 double-signed receipts, one contact creation per replica, exact replay and 409 ID_CONFLICT",
+        "ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 2.60s"
+      ]
+    },
+    {
+      "run": 3,
+      "start": "2026-12-19T15:56:26.3669497+08:00",
+      "end": "2026-12-19T15:56:27.2617804+08:00",
+      "test_seconds": 0.81,
+      "exit_code": 0,
+      "isolated_cluster": {
+        "work_subdir": "ha-runtime-test/1797666986444092800",
+        "observed_etcd": 3,
+        "parent_matches_candidate": 3,
+        "without_main_window": 3,
+        "loopback_only": 3,
+        "remaining_after_test": 0
+      },
+      "output": [
+        "running 1 test",
+        "test multi_device::first_sender_contact_concurrent_store ... Cold proposals: 3 distinct mailbox keys, 3 creations of one sender contact at expected_version=0",
+        "First three device stores (status, error code): [(200, \"\"), (200, \"\"), (200, \"\")]",
+        "Verified head 2->5, 3 double-signed receipts, one contact creation per replica, exact replay and 409 ID_CONFLICT",
+        "ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.81s"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,688 @@
+{
+  "schema_version": 1,
+  "run_id": "LOCAL-COLLECTOR-20261111",
+  "case_instance": "QUOTA-REPLAY",
+  "source_id": "S1",
+  "source_kind": "server_sqlite_snapshot",
+  "source_sha256": "4ec23b309484060f32929559932e3f9aaf715464bd7c3f3f762303ed5271866f",
+  "collected_at": "2026-11-11T07:26:08.344743+00:00",
+  "scope": {
+    "cluster_id": "quota-1794380795564147600",
+    "node_id": "S1",
+    "control_generation": "1",
+    "node_incarnation": "S1-disk-1",
+    "applied_index": "43"
+  },
+  "records": [
+    {
+      "binding": {
+        "operation_id": "store-117",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "f1073d83-0141-4680-a3cf-9335cc145b82",
+        "envelope_sha256": "15C1UXwkFuKu0FxMJdQN_-EQqw6KuMTjGTQs9xx0Sv8",
+        "not_after": "1794380867259"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "f1073d83-0141-4680-a3cf-9335cc145b82",
+        "envelope_sha256": "15C1UXwkFuKu0FxMJdQN_-EQqw6KuMTjGTQs9xx0Sv8",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380807476",
+        "result_id": "receipt-store-117-1",
+        "result_sequence": "1",
+        "signature": "po7WiMGpxHC-mF1syVQ5v0V4Mj_-rs6Rf3Nm2i9Fylf_MT6vHqiujm8jBV57_9eZ3mGEcOiuNTsD8mqvBALbDw"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-122",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "95f98738283437d2de8892e31258976b",
+        "envelope_id": "c76d8365-9003-4743-8570-b1209979bd4a",
+        "envelope_sha256": "Zl6vc31_5IxwObbcQTqFa92rtm1L19UfZ1587FKryFI",
+        "not_after": "1794380868383"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "95f98738283437d2de8892e31258976b",
+        "envelope_id": "c76d8365-9003-4743-8570-b1209979bd4a",
+        "envelope_sha256": "Zl6vc31_5IxwObbcQTqFa92rtm1L19UfZ1587FKryFI",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380808851",
+        "result_id": "receipt-store-122-1",
+        "result_sequence": "1",
+        "signature": "el48YNfzZNXZXhn3o0WStkfES8fHWkx05elFFI3QeWuLhp3jLJpCvR5Im-Hs_w4byZLT1rtBP-jKGbkIzRRiAQ"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Carol",
+        "signing_public": "5wBynoRBOZQZJG6OyxZpHTDcnf39C_3Pkp95Nv1OcvA",
+        "agreement_public": "5CLw5ZBM8hfg1U40eDYDSnE05kC-SiuUUJfBCvW73iw",
+        "key_id": "95f98738283437d2de8892e31258976b"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-111",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "1b14e1c7-de43-43cc-9b8c-9b2590457ae5",
+        "envelope_sha256": "P7PFGkjYc2gUPVoIweX_4UDYBxLFvmTUIJ4c3KEhti0",
+        "not_after": "1794380860280"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "1b14e1c7-de43-43cc-9b8c-9b2590457ae5",
+        "envelope_sha256": "P7PFGkjYc2gUPVoIweX_4UDYBxLFvmTUIJ4c3KEhti0",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380800330",
+        "result_id": "receipt-store-111-1",
+        "result_sequence": "1",
+        "signature": "DABTuMCFC7OJQcBCkdqEQlwkyMHBMGthT-a_CA-ltRaas4kjKiZmPero8o7AAZECd47uvxOzDte0fTq4v89mAQ"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 1,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-120",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "c34d9e08-d9cf-4418-96f2-c2239f57f4cb",
+        "envelope_sha256": "Zl6vc31_5IxwObbcQTqFa92rtm1L19UfZ1587FKryFI",
+        "not_after": "1794380868203"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "c34d9e08-d9cf-4418-96f2-c2239f57f4cb",
+        "envelope_sha256": "Zl6vc31_5IxwObbcQTqFa92rtm1L19UfZ1587FKryFI",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380808539",
+        "result_id": "receipt-store-120-1",
+        "result_sequence": "1",
+        "signature": "DHGG8_JDLZvpfkfzc2ulBX65MP6b9NC79awVPbeOoDwMKq5AusF7koRIwbN6j0AELZPVsSo8W22I8TjRlosXAQ"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-115",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "fa670cc5-f2ab-41b2-ba16-5069d1e70d59",
+        "envelope_sha256": "67N9P1tr3KKkVT-0wlwjmzmXyDkytXbQCT2gW3DYRPU",
+        "not_after": "1794380869222"
+      },
+      "logical_message_id": null,
+      "observed_state": "pending",
+      "result": null,
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 1,
+      "terminal": false
+    },
+    {
+      "binding": {
+        "operation_id": "store-119",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "ff5e3409-fb66-4c0d-9f48-0a023514d97a",
+        "envelope_sha256": "Z6p5iNNzkrSVD-MUVSfwMbSq-DDHFqSRR6PEaMVn6Nw",
+        "not_after": "1794380867262"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "ff5e3409-fb66-4c0d-9f48-0a023514d97a",
+        "envelope_sha256": "Z6p5iNNzkrSVD-MUVSfwMbSq-DDHFqSRR6PEaMVn6Nw",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380807688",
+        "result_id": "receipt-store-119-1",
+        "result_sequence": "1",
+        "signature": "CbnLLWZH9yV29hObdJGc94wInzIAcyoTOwhpQenBe_GOrIE8d7cYiWLcChI2ICUsw6bt_KwWoTwFtscYoFZrCQ"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-108",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "2b376844-de2a-4b70-8fba-1705db056994",
+        "envelope_sha256": "xPcNRYOJ2GQvoJzt_dXpjgYPC_0QiPjGSfMEd5SouEw",
+        "not_after": "1794380859328"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "2b376844-de2a-4b70-8fba-1705db056994",
+        "envelope_sha256": "xPcNRYOJ2GQvoJzt_dXpjgYPC_0QiPjGSfMEd5SouEw",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380799430",
+        "result_id": "receipt-store-108-1",
+        "result_sequence": "1",
+        "signature": "NHl_6jU_bACFTfWGJgJDcI6akKOVSfEMuguibjmf1tiwjrAMKl-FC8ZG-Uox07CMGsMQwqnJA5hQf0hXjKVtDQ"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-106",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "79f937df-3e72-49a9-9a85-2f0c4c91a6a2",
+        "envelope_sha256": "3IKf8T86HX1RXronBhl_nhtZaNN-YCVG2XLJDz0v6V8",
+        "not_after": "1794380858755"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "79f937df-3e72-49a9-9a85-2f0c4c91a6a2",
+        "envelope_sha256": "3IKf8T86HX1RXronBhl_nhtZaNN-YCVG2XLJDz0v6V8",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380798859",
+        "result_id": "receipt-store-106-1",
+        "result_sequence": "1",
+        "signature": "XdLov6hMlu-5xoui3b2hcl93LfdSJKoySZX4GXB-UrDsDKWPpJebT5M7FbY5At5V163psxkODXwYlzdHft2UCg"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-102",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "6021e379-685b-47e8-8b7b-3e26cfab9e3f",
+        "envelope_sha256": "iNwGtlOaLdf8IMD0_63bx3L1ZimOBHy2_diajmc-yKM",
+        "not_after": "1794380856466"
+      },
+      "logical_message_id": null,
+      "observed_state": "rejected",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "6021e379-685b-47e8-8b7b-3e26cfab9e3f",
+        "envelope_sha256": "iNwGtlOaLdf8IMD0_63bx3L1ZimOBHy2_diajmc-yKM",
+        "outcome": "rejected",
+        "reason_code": "TEST_REJECTION",
+        "received_at": "1794380797405",
+        "result_id": "receipt-store-102-1",
+        "result_sequence": "1",
+        "signature": "DV_BYYyn0YExTICu2AMYs0uPtudJwAvAls6CbnpTtozQqUlqp3ISsdfdoFOyAz8UM5MouA__VjsTC4E24rZtBA"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-113",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "d953a2db-8011-41d6-84c4-18888a643a30",
+        "envelope_sha256": "b-aYQ32NvpNq-G1k9aLZf-VAKywwPOgJIFmhDVH1CR8",
+        "not_after": "1794380806637"
+      },
+      "logical_message_id": null,
+      "observed_state": "expired",
+      "result": null,
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-109",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "77644b13-43ed-4d4c-a446-8d02fb73a6fc",
+        "envelope_sha256": "SGBH21AwVP-lXlsWXtSIzSFrTALCh8yGSEnNvnXZquE",
+        "not_after": "1794380859612"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "77644b13-43ed-4d4c-a446-8d02fb73a6fc",
+        "envelope_sha256": "SGBH21AwVP-lXlsWXtSIzSFrTALCh8yGSEnNvnXZquE",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380799726",
+        "result_id": "receipt-store-109-1",
+        "result_sequence": "1",
+        "signature": "7rz7a1EtrqCnwKQ9LXwqVQlC5hafcsRwwLl-RwzVmsFH2OWLo_kta_OgTsfTJLHanqtmQzsmv4EKUaVCLDyZBg"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-104",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "f122f46c-b00a-470c-a402-3fca92ec0906",
+        "envelope_sha256": "I_DyB_m9TLkQwot4HZXIgJ4P9II4Mt-JGfgFILBGXMw",
+        "not_after": "1794380857810"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "f122f46c-b00a-470c-a402-3fca92ec0906",
+        "envelope_sha256": "I_DyB_m9TLkQwot4HZXIgJ4P9II4Mt-JGfgFILBGXMw",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380797930",
+        "result_id": "receipt-store-104-1",
+        "result_sequence": "1",
+        "signature": "vymuETC_VdRmedbRcvZiFWTGcUAiR6o0wDzO0JQWNb0ipsLQ5hmtoDg5s3tgmbOyt31ACL0eeAlCGqYmkVOTBA"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-107",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "77a2a519-c58f-454c-95fe-e710a269f03a",
+        "envelope_sha256": "AXJfe7FvuAcilRO4RvXfjqQ2zbUPMXja6_SDxuez2Ew",
+        "not_after": "1794380859038"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "77a2a519-c58f-454c-95fe-e710a269f03a",
+        "envelope_sha256": "AXJfe7FvuAcilRO4RvXfjqQ2zbUPMXja6_SDxuez2Ew",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380799154",
+        "result_id": "receipt-store-107-1",
+        "result_sequence": "1",
+        "signature": "srwaoNPJokK2Plq29NedqD1mwt2CAUXa33jGb2tjewXuff7xsu38Ho8nvyYnJ0I3p9LSn8f9-v1UVDsQetCgDQ"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-123",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "8e7d5a05228e3308f7862b6cef32e881",
+        "envelope_id": "73ec0b01-4cda-4186-9528-064471ee96fd",
+        "envelope_sha256": "Zl6vc31_5IxwObbcQTqFa92rtm1L19UfZ1587FKryFI",
+        "not_after": "1794380868511"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "8e7d5a05228e3308f7862b6cef32e881",
+        "envelope_id": "73ec0b01-4cda-4186-9528-064471ee96fd",
+        "envelope_sha256": "Zl6vc31_5IxwObbcQTqFa92rtm1L19UfZ1587FKryFI",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380809035",
+        "result_id": "receipt-store-123-1",
+        "result_sequence": "1",
+        "signature": "f3LfCUnlKMxPUgsy7tLs7NUQIlnFx_cI9a3pbmqRhNngRnIuhxHqYZFJb0NCbYGm7Hgt1dAUyiupeMz2WsQsBA"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Dave",
+        "signing_public": "reb7pHzboBX53qo8DmhBiZPDwqDBHGdVblDsCrmJmQA",
+        "agreement_public": "FR1vggV3Vhfdcs5-9b0bEn9szEBuGXCKlRUtodtxjjs",
+        "key_id": "8e7d5a05228e3308f7862b6cef32e881"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-105",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "b7ec291e-81ea-4214-b773-b95f05fd0952",
+        "envelope_sha256": "UMWKmnrNa39unfuzbTJhmUzny76eghRi7i-U_li_oNE",
+        "not_after": "1794380858145"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "b7ec291e-81ea-4214-b773-b95f05fd0952",
+        "envelope_sha256": "UMWKmnrNa39unfuzbTJhmUzny76eghRi7i-U_li_oNE",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380798541",
+        "result_id": "receipt-store-105-1",
+        "result_sequence": "1",
+        "signature": "HN16RwFmqZnuKXq-94fs6LWbBi-wyjMqr2H9Z4mlAFfb_HuXVLdVFR9ETeRc9dgEcZuuJ_73FtdANwTkfpaSDw"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-110",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "da53368b-008b-4d4a-b2cb-b59d5dd0306a",
+        "envelope_sha256": "oRuoVUyC10O3cQzIssdEud-Eh3Od4zWiCGspsnayZ_I",
+        "not_after": "1794380859930"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "da53368b-008b-4d4a-b2cb-b59d5dd0306a",
+        "envelope_sha256": "oRuoVUyC10O3cQzIssdEud-Eh3Od4zWiCGspsnayZ_I",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380799931",
+        "result_id": "receipt-store-110-1",
+        "result_sequence": "1",
+        "signature": "utBtz2kP9isc2eiRPBLvi8DDZKorEpyMVA6UnaTKaNE1-EMYb5zW-ZXqbrWVcWoTLIXNrW07tP9xoj7ZY-SqCw"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 1,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-101",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "190289dd-1117-4cdd-ad4c-d08cf4a82f85",
+        "envelope_sha256": "RVmiUP127QrP-QS7wTTByC2UP1nE94UyZgg1yEO2Ms4",
+        "not_after": "1794380856464"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "190289dd-1117-4cdd-ad4c-d08cf4a82f85",
+        "envelope_sha256": "RVmiUP127QrP-QS7wTTByC2UP1nE94UyZgg1yEO2Ms4",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380796948",
+        "result_id": "receipt-store-101-2",
+        "result_sequence": "2",
+        "signature": "dOiBK5pz-XZya5QOW-Ho1w2hy__5krNTKXhkXpoVDUam9sBBKg68G5cDfU32cydu7C0NJJ7ix9skn_xOjgQ9DQ"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 3,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-112",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "6029ab1b-0d5d-40b4-a625-9ebeadf8895a",
+        "envelope_sha256": "7jTEQKE6L-D0Rl1hI37q3pe-iRAKLVcHLvW9O7_4Z5Y",
+        "not_after": "1794380803958"
+      },
+      "logical_message_id": null,
+      "observed_state": "expired",
+      "result": null,
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 1,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-114",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "551b44c7-9fd0-4b2b-891c-5024a8fc66fc",
+        "envelope_sha256": "aHM6u6wakuwMxk6i8jGgqh8QL_eTDMemGPZRapse9aE",
+        "not_after": "1794380866932"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "551b44c7-9fd0-4b2b-891c-5024a8fc66fc",
+        "envelope_sha256": "aHM6u6wakuwMxk6i8jGgqh8QL_eTDMemGPZRapse9aE",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380807084",
+        "result_id": "receipt-store-114-1",
+        "result_sequence": "1",
+        "signature": "FaVDUDoAJQyxqNR8KD1pCm03AREycmPblUzMZELwQDXi-GpbiQEOYOx_9YmRGVGj9AFYexQiOjTC6iz28PcnAw"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    },
+    {
+      "binding": {
+        "operation_id": "store-103",
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "a02a249e-6bfb-41c9-8872-70a7f3c38361",
+        "envelope_sha256": "qwQdf35rQzzIS8pG8s0zOtS7dHGEH7j8bQR4NX07Us4",
+        "not_after": "1794380856702"
+      },
+      "logical_message_id": null,
+      "observed_state": "delivered",
+      "result": {
+        "version": 2,
+        "sender_key_id": "6d5a5601c3ae1b762dd49784313b1b8e",
+        "recipient_key_id": "ffe863db158966b4b67a45c1a0489a3f",
+        "envelope_id": "a02a249e-6bfb-41c9-8872-70a7f3c38361",
+        "envelope_sha256": "qwQdf35rQzzIS8pG8s0zOtS7dHGEH7j8bQR4NX07Us4",
+        "outcome": "delivered",
+        "reason_code": "",
+        "received_at": "1794380797616",
+        "result_id": "receipt-store-103-1",
+        "result_sequence": "1",
+        "signature": "K02r4XaTMw3rBS5Ipymy1eirXbNmDpLspv5FxSNFunz1YiItwPqie8yU5952IxCI2B56qNBUmdJUwpKr0yERCA"
+      },
+      "contact": {
+        "version": 1,
+        "display_name": "Bob",
+        "signing_public": "yZlNxrD3w01hl5AChoIJU_-NheMerKmHqZBwB-A9NLQ",
+        "agreement_public": "FJWnBPVJw63MchFVNfhGW4ljB2XMJkk94akmV4YiVnM",
+        "key_id": "ffe863db158966b4b67a45c1a0489a3f"
+      },
+      "receipt": null,
+      "object_version": 2,
+      "terminal": true
+    }
+  ],
+  "limitations": [
+    "offline snapshot; no current leadership/freshness assertion",
+    "local applied row alone does not prove replicated or Delivered",
+    "server cannot decode root account/logical ID from opaque body",
+    "no UI observation or device-storage certification"
+  ]
+}

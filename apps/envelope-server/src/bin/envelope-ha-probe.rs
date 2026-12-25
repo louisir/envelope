@@ -14,6 +14,7 @@ struct Args {
     #[arg(long,value_parser=["seed","stage","verify","deliver","deny"])] mode:String,
 }
 async fn denied_without_quorum(http:&reqwest::Client,bootstrap:&Bootstrap,saved:&ProbeState)->Result<()> {
+    ensure!(!bootstrap.bootstrap_urls.is_empty(),"deny probe requires a bootstrap origin");
     let mut checks=Vec::new();
     for origin in &bootstrap.bootstrap_urls {
         let origin=origin.trim_end_matches('/');
@@ -80,66 +81,6 @@ async fn leader(http:&reqwest::Client,bootstrap:&Bootstrap,watermark:&mut TrustW
     anyhow::bail!("no verified ready leader")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
-
-    struct Origin {url:String,hits:Arc<AtomicUsize>,task:tokio::task::JoinHandle<()>}
-    impl Drop for Origin {fn drop(&mut self){self.task.abort();}}
-    async fn origin(status:axum::http::StatusCode,body:String)->Origin {
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url=format!("http://{}",listener.local_addr().unwrap());
-        let hits=Arc::new(AtomicUsize::new(0));let count=hits.clone();
-        let app=axum::Router::new().route("/v2/cluster/config",axum::routing::get(move || {
-            count.fetch_add(1,Ordering::SeqCst);let body=body.clone();async move {(status,body)}
-        }));
-        let task=tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
-        Origin {url,hits,task}
-    }
-    fn config()->ClusterConfigV2 {
-        let fixture:Value=serde_json::from_slice(&std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ha-v2/vectors.json")).unwrap()).unwrap();
-        let mut config:ClusterConfigV2=serde_json::from_value(fixture["valid"][0]["document"].clone()).unwrap();
-        config.issued_at=(now_ms()-1000).into();config.not_after=(now_ms()+60_000).into();
-        config.sign(&encode_bytes(&[1;32])).unwrap();config
-    }
-    fn watermark()->TrustWatermark {
-        TrustWatermark {cluster_id:"test-cluster".into(),control_generation:0.into(),config_epoch:0.into(),leader_term:0.into()}
-    }
-    fn bootstrap(urls:Vec<String>)->Bootstrap {
-        Bootstrap {admin_public:envelope_core::signing_public_from_secret(&encode_bytes(&[1;32])).unwrap(),cluster_id:"test-cluster".into(),bootstrap_urls:urls}
-    }
-    #[tokio::test]
-    async fn unavailable_bootstrap_tries_next_but_valid_signature_wrong_cluster_still_fails() {
-        let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
-        for code in [axum::http::StatusCode::BAD_GATEWAY,axum::http::StatusCode::SERVICE_UNAVAILABLE] {
-            let first=origin(code,"temporarily unavailable".into()).await;
-            let mut other=config();other.cluster_id="different-cluster".into();other.sign(&encode_bytes(&[1;32])).unwrap();
-            let second=origin(axum::http::StatusCode::OK,serde_json::to_string(&other).unwrap()).await;
-            let third=origin(axum::http::StatusCode::OK,serde_json::to_string(&config()).unwrap()).await;
-            let bootstrap=bootstrap(vec![format!("{}/",first.url),second.url.clone(),third.url.clone()]);
-            let mut watermark=watermark();
-            let error=leader(&http,&bootstrap,&mut watermark).await.err().expect("cluster mismatch must fail closed");
-            assert!(error.to_string().contains("bootstrap cluster mismatch"));
-            assert_eq!(first.hits.load(Ordering::SeqCst),1);
-            assert_eq!(second.hits.load(Ordering::SeqCst),1,"HTTP error must not stop discovery");
-            assert_eq!(third.hits.load(Ordering::SeqCst),0,"trust failure must not be masked by another origin");
-            assert_eq!(watermark.config_epoch,0.into());
-        }
-    }
-    #[tokio::test]
-    async fn invalid_administrator_signature_does_not_fall_through() {
-        let mut invalid=config();invalid.sign(&encode_bytes(&[2;32])).unwrap();
-        let first=origin(axum::http::StatusCode::OK,serde_json::to_string(&invalid).unwrap()).await;
-        let second=origin(axum::http::StatusCode::OK,serde_json::to_string(&config()).unwrap()).await;
-        let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
-        let mut watermark=watermark();
-        let error=leader(&http,&bootstrap(vec![first.url.clone(),second.url.clone()]),&mut watermark).await.err().expect("invalid signature must fail closed");
-        assert_eq!(error.downcast_ref::<HaError>(),Some(&HaError::InvalidSignature));
-        assert_eq!(second.hits.load(Ordering::SeqCst),0);
-        assert_eq!(watermark.config_epoch,0.into());
-    }
-}
 #[tokio::main]
 async fn main()->Result<()> {
     let args=Args::parse();let bootstrap:Bootstrap=serde_json::from_slice(&std::fs::read(&args.bootstrap)?)?;
@@ -200,7 +141,12 @@ async fn main()->Result<()> {
             post(&http,&url,&format!("mailbox/{}/results",saved.bob.public.key_id),&request).await?;
             let request=signed(&config,&saved.alice,RequestKind::DeliveryStatus,&random_token(),json!({"bindings":[saved.binding]}))?;
             let response:DeliveryStatusResponseV2=serde_json::from_value(post(&http,&url,&format!("delivery/{}/status",saved.alice.public.key_id),&request).await?)?;
-            response.items[0].result.as_ref().context("recipient proof missing")?.verify(&saved.bob.public,&saved.binding)?;delivered=true;
+            let [item]=response.items.as_slice() else {anyhow::bail!("expected a single delivery status")};
+            ensure!(item.binding==saved.binding,"delivery status changed binding");
+            let proof=item.result.as_ref().context("recipient proof missing")?;
+            proof.verify(&saved.bob.public,&saved.binding)?;
+            ensure!(proof==&result,"server did not retain the submitted Delivered proof");
+            delivered=true;
         }
     }
     saved.watermark=watermark;
@@ -210,4 +156,65 @@ async fn main()->Result<()> {
         "commit_index":saved.original_receipt.commit_index,"current_commit_index":current_receipt.commit_index,"current_storage_state":current_receipt.storage_state,
         "envelope_id":saved.binding.envelope_id,"decrypted":decrypted,"signed_delivery_verified":delivered}))?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+
+    struct Origin {url:String,hits:Arc<AtomicUsize>,task:tokio::task::JoinHandle<()>}
+    impl Drop for Origin {fn drop(&mut self){self.task.abort();}}
+    async fn origin(status:axum::http::StatusCode,body:String)->Origin {
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        let hits=Arc::new(AtomicUsize::new(0));let count=hits.clone();
+        let app=axum::Router::new().route("/v2/cluster/config",axum::routing::get(move || {
+            count.fetch_add(1,Ordering::SeqCst);let body=body.clone();async move {(status,body)}
+        }));
+        let task=tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
+        Origin {url,hits,task}
+    }
+    fn config()->ClusterConfigV2 {
+        let fixture:Value=serde_json::from_slice(&std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ha-v2/vectors.json")).unwrap()).unwrap();
+        let mut config:ClusterConfigV2=serde_json::from_value(fixture["valid"][0]["document"].clone()).unwrap();
+        config.issued_at=(now_ms()-1000).into();config.not_after=(now_ms()+60_000).into();
+        config.sign(&encode_bytes(&[1;32])).unwrap();config
+    }
+    fn watermark()->TrustWatermark {
+        TrustWatermark {cluster_id:"test-cluster".into(),control_generation:0.into(),config_epoch:0.into(),leader_term:0.into()}
+    }
+    fn bootstrap(urls:Vec<String>)->Bootstrap {
+        Bootstrap {admin_public:envelope_core::signing_public_from_secret(&encode_bytes(&[1;32])).unwrap(),cluster_id:"test-cluster".into(),bootstrap_urls:urls}
+    }
+    #[tokio::test]
+    async fn unavailable_bootstrap_tries_next_but_valid_signature_wrong_cluster_still_fails() {
+        let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        for code in [axum::http::StatusCode::BAD_GATEWAY,axum::http::StatusCode::SERVICE_UNAVAILABLE] {
+            let first=origin(code,"temporarily unavailable".into()).await;
+            let mut other=config();other.cluster_id="different-cluster".into();other.sign(&encode_bytes(&[1;32])).unwrap();
+            let second=origin(axum::http::StatusCode::OK,serde_json::to_string(&other).unwrap()).await;
+            let third=origin(axum::http::StatusCode::OK,serde_json::to_string(&config()).unwrap()).await;
+            let bootstrap=bootstrap(vec![format!("{}/",first.url),second.url.clone(),third.url.clone()]);
+            let mut watermark=watermark();
+            let error=leader(&http,&bootstrap,&mut watermark).await.expect_err("cluster mismatch must fail closed");
+            assert!(error.to_string().contains("bootstrap cluster mismatch"));
+            assert_eq!(first.hits.load(Ordering::SeqCst),1);
+            assert_eq!(second.hits.load(Ordering::SeqCst),1,"HTTP error must not stop discovery");
+            assert_eq!(third.hits.load(Ordering::SeqCst),0,"trust failure must not be masked by another origin");
+            assert_eq!(watermark.config_epoch,0.into());
+        }
+    }
+    #[tokio::test]
+    async fn invalid_administrator_signature_does_not_fall_through() {
+        let mut invalid=config();invalid.sign(&encode_bytes(&[2;32])).unwrap();
+        let first=origin(axum::http::StatusCode::OK,serde_json::to_string(&invalid).unwrap()).await;
+        let second=origin(axum::http::StatusCode::OK,serde_json::to_string(&config()).unwrap()).await;
+        let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        let mut watermark=watermark();
+        let error=leader(&http,&bootstrap(vec![first.url.clone(),second.url.clone()]),&mut watermark).await.expect_err("invalid signature must fail closed");
+        assert_eq!(error.downcast_ref::<HaError>(),Some(&HaError::InvalidSignature));
+        assert_eq!(second.hits.load(Ordering::SeqCst),0);
+        assert_eq!(watermark.config_epoch,0.into());
+    }
 }

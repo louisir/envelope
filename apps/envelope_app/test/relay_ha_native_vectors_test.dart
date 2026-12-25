@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:envelope_app/android_relay_ha_adapter.dart';
+import 'package:envelope_app/envelope_native.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -12,6 +14,39 @@ typedef _DartFree = void Function(Pointer<Utf8>);
 
 void main() {
   final path = Platform.environment['ENVELOPE_HA_FFI_LIBRARY'];
+  test(
+    'parallel receipt verification rejects tampering in any slice',
+    () async {
+      final fixture = jsonDecode(
+        File('../../tests/fixtures/ha-v2/vectors.json').readAsStringSync(),
+      ) as Map;
+      Map<String, Object?> document(String name) => ((fixture['valid'] as List)
+          .singleWhere((e) => e['name'] == name)['document'] as Map)
+          .cast<String, Object?>();
+      final valid = (
+        binding: (fixture['binding'] as Map).cast<String, Object?>(),
+        receipt: document('commit_receipt'),
+      );
+      final page = List<AndroidMailboxProof>.filled(50, valid);
+      Future<void> verify() => verifyAndroidReceiptBatch(
+        libraryRoot: Directory('../..').absolute.path,
+        adminPublic: fixture['administrator_public'] as String,
+        config: Map.unmodifiable(document('cluster_config')),
+        proofs: page,
+      );
+      await verify();
+      for (final index in [0, 20, 49]) {
+        page[index] = (
+          binding: {...valid.binding, 'envelope_id': 'tampered'},
+          receipt: valid.receipt,
+        );
+        await expectLater(verify(), throwsA(isA<EnvelopeNativeException>()));
+        page[index] = valid;
+      }
+    },
+    skip: path == null,
+  );
+
   test(
     'shared signed vectors verify through the same C ABI used by Android',
     () {
@@ -96,6 +131,28 @@ void main() {
         true,
       );
       final expired = document('expired_commit_receipt');
+      final stagedExpired = document('expired_staged_commit_receipt');
+      expect(
+        dispatch({
+          'op': 'verify_receipt',
+          'config': config,
+          'receipt': stagedExpired,
+          'binding': fixture['binding'],
+          'admin_public': fixture['administrator_public'],
+        })['ok'],
+        true,
+      );
+      expect(stagedExpired['storage_state'], 'staged_single');
+      expect(
+        dispatch({
+          'op': 'verify_receipt',
+          'config': config,
+          'receipt': {...stagedExpired, 'expiry_evidence': null},
+          'binding': fixture['binding'],
+          'admin_public': fixture['administrator_public'],
+        })['ok'],
+        false,
+      );
       expect(
         dispatch({
           'op': 'verify_receipt',

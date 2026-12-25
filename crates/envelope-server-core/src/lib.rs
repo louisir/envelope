@@ -501,11 +501,22 @@ impl EnvelopeSubmitRequest {
         now_unix_ms: u128,
         limits: &AntiAbuseLimits,
     ) -> CoreResult<u128> {
+        if limits.default_envelope_ttl_seconds == 0 {
+            return Err(ServerCoreError::InvalidField {
+                field: "default_envelope_ttl_seconds",
+                detail: "must be positive".to_string(),
+            });
+        }
         let ttl_seconds = self
             .ttl_seconds
             .unwrap_or(limits.default_envelope_ttl_seconds)
             .clamp(1, limits.default_envelope_ttl_seconds);
-        Ok(now_unix_ms + u128::from(ttl_seconds).saturating_mul(1000))
+        now_unix_ms
+            .checked_add(u128::from(ttl_seconds) * 1000)
+            .ok_or_else(|| ServerCoreError::InvalidField {
+                field: "ttl_seconds",
+                detail: "expiry timestamp overflow".to_string(),
+            })
     }
 
     pub fn stored_response(&self, stored_until_unix_ms: u128) -> EnvelopeSubmitResponse {
@@ -780,16 +791,19 @@ impl NodeSetManifest {
     }
 
     pub fn node(&self, node_id: &str) -> Option<&NodeDescriptor> {
+        if self.revoked_node_ids.iter().any(|id| id == node_id) {
+            return None;
+        }
         self.nodes.iter().find(|node| node.node_id == node_id)
     }
 
     fn validate_unsigned(&self, now_unix_ms: u128) -> CoreResult<()> {
         validate_version(self.version, "manifest version")?;
         validate_bounded_string("manifest_id", &self.manifest_id, 1, 128)?;
-        if self.valid_from_unix_ms > self.valid_until_unix_ms {
+        if self.valid_from_unix_ms >= self.valid_until_unix_ms {
             return Err(ServerCoreError::InvalidField {
                 field: "valid_until_unix_ms",
-                detail: "must be greater than or equal to valid_from_unix_ms".to_string(),
+                detail: "must be greater than valid_from_unix_ms".to_string(),
             });
         }
         if self.valid_from_unix_ms > now_unix_ms {
@@ -798,7 +812,7 @@ impl NodeSetManifest {
                 detail: "manifest is not valid yet".to_string(),
             });
         }
-        if self.valid_until_unix_ms < now_unix_ms {
+        if self.valid_until_unix_ms <= now_unix_ms {
             return Err(ServerCoreError::InvalidField {
                 field: "valid_until_unix_ms",
                 detail: "manifest expired".to_string(),
@@ -813,8 +827,15 @@ impl NodeSetManifest {
                 detail: "must contain at least one node".to_string(),
             });
         }
+        let mut node_ids = std::collections::HashSet::new();
         for node in &self.nodes {
             node.validate(now_unix_ms)?;
+            if !node_ids.insert(&node.node_id) {
+                return Err(ServerCoreError::InvalidField {
+                    field: "nodes",
+                    detail: "duplicate node_id".to_string(),
+                });
+            }
         }
         for revoked_node_id in &self.revoked_node_ids {
             validate_node_id("revoked_node_ids", revoked_node_id)?;
@@ -846,7 +867,7 @@ impl NodeDescriptor {
         if let Some(region) = &self.region {
             validate_bounded_string("region", region, 1, 64)?;
         }
-        if self.valid_until_unix_ms < now_unix_ms {
+        if self.valid_until_unix_ms <= now_unix_ms {
             return Err(ServerCoreError::InvalidField {
                 field: "node.valid_until_unix_ms",
                 detail: format!("node {} expired", self.node_id),
@@ -918,6 +939,7 @@ impl NodeChallengeResponse {
         max_clock_skew_ms: u128,
     ) -> CoreResult<()> {
         validate_version(self.version, "challenge response version")?;
+        request.validate(now_unix_ms, max_clock_skew_ms)?;
         validate_node_id("node_id", &self.node_id)?;
         validate_base64_bytes("node public_key", signing_public, 32)?;
         validate_bounded_string("signature", &self.signature, 1, 256)?;
@@ -975,7 +997,10 @@ pub fn validate_mailbox_capacity(
             limits.max_mailbox_envelopes
         )));
     }
-    if current_mailbox_bytes.saturating_add(incoming_bytes) > limits.max_mailbox_bytes {
+    if current_mailbox_bytes
+        .checked_add(incoming_bytes)
+        .is_none_or(|bytes| bytes > limits.max_mailbox_bytes)
+    {
         return Err(ServerCoreError::MailboxLimitExceeded(format!(
             "mailbox bytes would exceed {}",
             limits.max_mailbox_bytes
@@ -1113,29 +1138,25 @@ fn validate_intro_bundle(
             ),
         });
     }
-    if bundle
-        .expires_at_unix_ms
-        .saturating_add(limits.max_control_clock_skew_ms)
-        < now_unix_ms
-    {
+    if bundle.expires_at_unix_ms <= now_unix_ms {
         return Err(ServerCoreError::InvalidField {
             field,
             detail: "intro bundle expired".to_string(),
         });
     }
-    let max_expires_at_unix_ms = now_unix_ms
-        .saturating_add(u128::from(limits.max_intro_session_ttl_seconds).saturating_mul(1000))
-        .saturating_add(limits.max_control_clock_skew_ms);
-    if bundle.expires_at_unix_ms > max_expires_at_unix_ms {
+    if bundle.created_at_unix_ms > now_unix_ms.saturating_add(limits.max_control_clock_skew_ms)
+        || bundle.expires_at_unix_ms.saturating_sub(bundle.created_at_unix_ms)
+            > u128::from(limits.max_intro_session_ttl_seconds) * 1000
+    {
         return Err(ServerCoreError::InvalidField {
             field,
             detail: format!(
-                "intro bundle TTL exceeds {} seconds",
+                "intro bundle created too far in the future or TTL exceeds {} seconds",
                 limits.max_intro_session_ttl_seconds
             ),
         });
     }
-    envelope_core::verify_intro_bundle(bundle)
+    envelope_core::verify_intro_bundle_at(bundle, now_unix_ms)
         .map_err(|error| ServerCoreError::InvalidSignature(error.to_string()))
 }
 
@@ -1253,15 +1274,22 @@ fn validate_endpoint_ttl(
     now_unix_ms: u128,
     limits: &AntiAbuseLimits,
 ) -> CoreResult<()> {
-    if endpoint.created_at_unix_ms > endpoint.expires_at_unix_ms {
+    if endpoint.created_at_unix_ms > now_unix_ms.saturating_add(limits.max_control_clock_skew_ms) {
+        return Err(ServerCoreError::InvalidField {
+            field: "endpoint.created_at_unix_ms",
+            detail: "outside allowed future clock skew".to_string(),
+        });
+    }
+    if endpoint.created_at_unix_ms >= endpoint.expires_at_unix_ms {
         return Err(ServerCoreError::InvalidField {
             field: "endpoint.expires_at_unix_ms",
             detail: "must be after created_at_unix_ms".to_string(),
         });
     }
-    let max_expires_at =
-        now_unix_ms + u128::from(limits.max_endpoint_ttl_seconds).saturating_mul(1000);
-    if endpoint.expires_at_unix_ms > max_expires_at {
+    let max_ttl = u128::from(limits.max_endpoint_ttl_seconds) * 1000;
+    if endpoint.expires_at_unix_ms > now_unix_ms.saturating_add(max_ttl)
+        || endpoint.expires_at_unix_ms - endpoint.created_at_unix_ms > max_ttl
+    {
         return Err(ServerCoreError::InvalidField {
             field: "endpoint.expires_at_unix_ms",
             detail: format!(
@@ -1319,6 +1347,13 @@ mod tests {
         };
 
         request.validate(now, &AntiAbuseLimits::default()).unwrap();
+        let limits = AntiAbuseLimits::default();
+        let mut future = request;
+        future.endpoint.created_at_unix_ms = now + limits.max_control_clock_skew_ms + 1;
+        future.endpoint.expires_at_unix_ms = future.endpoint.created_at_unix_ms + 1000;
+        envelope_core::sign_device_endpoint_update(&alice, &mut future.endpoint).unwrap();
+        assert!(future.validate(now, &limits).is_err());
+        assert!(future.validate(now + 1, &limits).is_ok());
     }
 
     #[test]
@@ -1328,7 +1363,7 @@ mod tests {
             &alice,
             "b".repeat(32),
             Uuid::new_v4().to_string(),
-            envelope_core::encode_bytes(&vec![7u8; 65]),
+            envelope_core::encode_bytes(&[7u8; 65]),
             None,
             1_700_000_000_000,
         )
@@ -1352,6 +1387,8 @@ mod tests {
         validate_mailbox_capacity(1, 7, 3, &limits).unwrap();
         assert!(validate_mailbox_capacity(2, 0, 1, &limits).is_err());
         assert!(validate_mailbox_capacity(1, 8, 3, &limits).is_err());
+        let limits = AntiAbuseLimits { max_mailbox_bytes: usize::MAX, ..limits };
+        assert!(validate_mailbox_capacity(0, usize::MAX, 1, &limits).is_err());
     }
 
     #[test]
@@ -1363,7 +1400,7 @@ mod tests {
             &alice,
             bob.public.key_id.clone(),
             Uuid::new_v4().to_string(),
-            envelope_core::encode_bytes(&vec![7u8; 65]),
+            envelope_core::encode_bytes(&[7u8; 65]),
             Some(60),
             now,
         )
@@ -1375,6 +1412,11 @@ mod tests {
 
         let mut tampered = request.clone();
         tampered.recipient_key_id = alice.public.key_id.clone();
+        let limits = AntiAbuseLimits::default();
+        assert_eq!(request.stored_until_unix_ms(now, &limits).unwrap(), now + 60_000);
+        assert!(request.stored_until_unix_ms(u128::MAX, &limits).is_err());
+        let disabled = AntiAbuseLimits { default_envelope_ttl_seconds: 0, ..limits };
+        assert!(request.stored_until_unix_ms(now, &disabled).is_err());
         assert!(
             tampered
                 .verify(&alice.contact(), now, &AntiAbuseLimits::default())
@@ -1412,6 +1454,19 @@ mod tests {
                 &AntiAbuseLimits::default(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn intro_expiry_uses_supplied_time_and_limits_signed_lifetime() {
+        let alice = Identity::generate("Alice");
+        let bundle = envelope_core::create_intro_bundle(&alice, "phone", None, vec![], 300).unwrap();
+        let expires = bundle.expires_at_unix_ms;
+        let limits = AntiAbuseLimits::default();
+        let request = IntroSessionPublishRequest { version: SERVER_PROTOCOL_VERSION, owner_bundle: bundle };
+        assert!(request.validate("session-1", expires - 1, &limits).is_ok());
+        assert!(request.validate("session-1", expires, &limits).is_err());
+        let too_short = AntiAbuseLimits { max_intro_session_ttl_seconds: 299, ..limits };
+        assert!(request.validate("session-1", expires - 1, &too_short).is_err());
     }
 
     #[test]
@@ -1500,6 +1555,12 @@ mod tests {
             .unwrap();
 
         let mut tampered = manifest.clone();
+        assert!(manifest.validate_unsigned(manifest.valid_until_unix_ms).is_err());
+        let mut duplicate = manifest.clone();
+        duplicate.nodes.push(manifest.nodes[0].clone());
+        assert!(duplicate.validate_unsigned(now).is_err());
+        manifest.revoked_node_ids.push("node-a".to_string());
+        assert!(manifest.node("node-a").is_none());
         tampered.nodes[0].base_url = "https://evil.example.test".to_string();
         assert!(
             tampered
@@ -1529,6 +1590,8 @@ mod tests {
             now.saturating_add(1),
         )
         .unwrap();
+        // A newly signed response cannot refresh a stale challenge.
+        assert!(response.verify(&request, &node.public.signing_public, now + 1, 0).is_err());
         response
             .verify(
                 &request,

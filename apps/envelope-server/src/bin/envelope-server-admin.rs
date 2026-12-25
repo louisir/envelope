@@ -60,6 +60,8 @@ fn main() -> Result<()> {
             let mut config: ClusterConfigV2 = serde_json::from_slice(&std::fs::read(config)?)?;
             config.validate()?;
             config.sign(&read_secret_file(&signing_secret_file)?)?;
+            // Include the final signature in the control record size check.
+            config.validate()?;
             std::fs::write(out, serde_json::to_vec_pretty(&config)?)?;
             Ok(())
         },

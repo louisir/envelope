@@ -28,6 +28,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("群组离线密封");
             var identity = RequireIdentity();
             var (group, members, recipients) = RequireOfflineGroupRecipientsCore(groupId, identity.KeyId);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -108,6 +109,7 @@ public sealed partial class EnvelopeClientEngine
         string mime = "application/octet-stream",
         CancellationToken cancellationToken = default)
     {
+        EnsureMultiDeviceFeatureAvailable("群组离线密封");
         var source = new FileInfo(sourcePath);
         if (!source.Exists) throw new FileNotFoundException("待密封文件不存在。", sourcePath);
         var estimatedChunkCount = source.Length == 0
@@ -121,6 +123,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("群组离线密封");
             var identity = RequireIdentity();
             var (group, _, recipients) = RequireOfflineGroupRecipientsCore(groupId, identity.KeyId);
             var envelopesPerRecipient = checked(scan.Chunks.Count + 1);
@@ -284,10 +287,8 @@ public sealed partial class EnvelopeClientEngine
         var group = _state.RequireGroup(groupId);
         if (!group.IsActive) throw new InvalidOperationException("群组已解散。");
         var members = _state.GroupMembers.Where(item => item.GroupId == groupId).ToArray();
-        var recipients = GroupRules.MessageRecipients(group, members, selfKeyId)
+        var recipients = CheckedGroupRecipients(group, members, selfKeyId)
             .Select(member => new StoredContact(member.KeyId, member.DisplayName, member.ContactJson))
-            .GroupBy(contact => contact.KeyId, StringComparer.Ordinal)
-            .Select(items => items.First())
             .ToArray();
         if (recipients.Length == 0)
             throw new InvalidOperationException("该群没有可离线密封的活跃成员。");
@@ -304,6 +305,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            EnsureMultiDeviceFeatureAvailable("群组离线信封");
             input.Position = 0;
             using var reader = new BoundedOfflineLineReader(
                 input,
@@ -321,6 +323,7 @@ public sealed partial class EnvelopeClientEngine
             IncrementalHash? wholeHash = null;
             string[]? chunkHashes = null;
             int chunkCount = 0;
+            int chunkSize = 0;
             int chunkIndex = 0;
             long expectedSize = 0;
             long total = 0;
@@ -382,22 +385,13 @@ public sealed partial class EnvelopeClientEngine
                         if (string.IsNullOrWhiteSpace(fileMime))
                             throw new InvalidDataException("群组离线 manifest MIME 为空。");
                         chunkCount = GetInt32(map, "chunk_count");
-                        var chunkSize = GetInt32(map, "chunk_size");
+                        chunkSize = GetInt32(map, "chunk_size");
                         expectedSize = GetInt64(map, "total_size");
                         expectedHash = GetString(map, "file_sha256");
                         chunkHashes = map["chunk_sha256"].EnumerateArray()
                             .Select(item => item.GetString() ?? string.Empty)
                             .ToArray();
-                        if (expectedSize < 0 || chunkSize <= 0 ||
-                            chunkSize > FileTransferService.DefaultChunkBytes ||
-                            chunkCount <= 0 || chunkCount > MaximumOfflineGroupChunks ||
-                            chunkCount != chunkHashes.Length)
-                            throw new InvalidDataException("群组离线 manifest 分片数量无效。");
-                        var expectedChunkCount = expectedSize == 0
-                            ? 1
-                            : checked((int)((expectedSize + chunkSize - 1) / chunkSize));
-                        if (chunkCount != expectedChunkCount)
-                            throw new InvalidDataException("群组离线 manifest 大小与分片数量不一致。");
+                        ValidateOfflineChunkLayout(expectedSize, chunkSize, chunkCount, chunkHashes.Length);
                         ValidateSha256(expectedHash, "群组离线文件整体");
                         foreach (var hash in chunkHashes) ValidateSha256(hash, "群组离线文件分片");
 
@@ -438,6 +432,8 @@ public sealed partial class EnvelopeClientEngine
                     EnsureFreshCounter(manifestSender.KeyId, chunk.MessageCounter);
                     if (!receivedCounters!.Add(chunk.MessageCounter))
                         throw new CryptographicException($"群组离线流中出现重复消息计数器：{chunk.MessageCounter}。");
+                    if (chunk.PayloadBytes.Length != Math.Min(chunkSize, expectedSize - total))
+                        throw new InvalidDataException($"群组离线分片 {chunkIndex} 大小不符合 manifest。");
                     VerifyHash(chunk.PayloadBytes, chunkHashes![chunkIndex], $"群组离线分片 {chunkIndex}");
                     total += chunk.PayloadBytes.Length;
                     wholeHash!.AppendData(chunk.PayloadBytes);

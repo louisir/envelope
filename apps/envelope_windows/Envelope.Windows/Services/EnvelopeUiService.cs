@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Windows;
 using Envelope.Windows.Core.Application;
 using Envelope.Windows.Core.Diagnostics;
@@ -23,7 +24,8 @@ public sealed class EnvelopeUiService(
     EnvelopePaths paths,
     DiagnosticLogService diagnostics,
     ILocalUnlockGuard unlockGuard,
-    AppPasscodeGuard passcodeGuard) : IEnvelopeUiService, IAsyncDisposable
+    AppPasscodeGuard passcodeGuard,
+    Action<Exception>? operationFailed = null) : IEnvelopeUiService, IAsyncDisposable
 {
     private const string RepositoryUrl = "https://github.com/louisir/envelope";
     private const string LicenseUrl = "https://www.gnu.org/licenses/agpl-3.0.html";
@@ -35,6 +37,7 @@ public sealed class EnvelopeUiService(
     private Task? _automationTask;
     private int _automationStarted;
     private int _engineSubscribed;
+    private long _projectionVersion;
     private readonly ConcurrentDictionary<string, int> _messageWindowByConversation = new(StringComparer.Ordinal);
 
     public event EventHandler<UiServiceStatusChangedEventArgs>? StatusChanged;
@@ -42,7 +45,10 @@ public sealed class EnvelopeUiService(
     public async Task<UiWorkspaceSnapshot> LoadAsync(CancellationToken cancellationToken = default)
     {
         if (Interlocked.Exchange(ref _engineSubscribed, 1) == 0)
+        {
             engine.StateChanged += OnEngineStateChanged;
+            engine.InboxCommitted += OnInboxCommitted;
+        }
         await engine.InitializeAsync(cancellationToken).ConfigureAwait(false);
         EnsureAutomationStarted();
         return await engine.ReadStateAsync(Snapshot, cancellationToken).ConfigureAwait(false);
@@ -70,6 +76,12 @@ public sealed class EnvelopeUiService(
                     if (!await passcodeGuard.ChangeCodeAsync().ConfigureAwait(false)) return Cancelled();
                     break;
                 case UiAction.ShowContactQr:
+                    if (engine.HasMultiDeviceAccount)
+                    {
+                        var rootContact = engine.ExportOwnContactJson();
+                        Application.Current.Dispatcher.Invoke(() => DialogService.ShowPublicPayload("账户联系人", "请通过可信通道核对账户 fingerprint。", rootContact, showQr: true));
+                        break;
+                    }
                     OwnedIntroSession? ownedIntroSession = null;
                     IntroBundleSummary intro;
                     string introPayload;
@@ -86,6 +98,7 @@ public sealed class EnvelopeUiService(
                     }
                     catch (Exception error) when (error is not OperationCanceledException)
                     {
+                        await WriteAutomationWarningAsync("windows_intro_publish_failed", error, cancellationToken).ConfigureAwait(false);
                         await engine.EnsureP2pListeningAsync(cancellationToken).ConfigureAwait(false);
                         intro = engine.CreateIntroBundle();
                         introPayload = IntroPayloadCodec.Encode(intro.BundleJson);
@@ -132,12 +145,14 @@ public sealed class EnvelopeUiService(
                             throw new InvalidOperationException("剪贴板没有 Contact 或 IntroBundle 载荷。");
                     }
                     var decodedIntro = IntroPayloadCodec.Decode(contactText);
+                    if (engine.HasMultiDeviceAccount && decodedIntro.SessionId is { Length: > 0 })
+                        throw new NotSupportedException("请使用对方的账户联系人二维码或根 Contact，当前多设备版本不支持旧版互加会话。");
                     var preview = engine.PreviewContactImport(decodedIntro.BundleJson);
                     var mutualSessionNotice = decodedIntro.SessionId is { Length: > 0 }
                         ? $"\n互加服务：{decodedIntro.ServerUrl ?? "载荷未提供服务地址"}\n确认后将向该服务发送你的短期公开 IntroBundle。"
                         : string.Empty;
                     var fingerprintConfirmed = Application.Current.Dispatcher.Invoke(() => MessageBox.Show(
-                        $"载荷签名有效，但签名不能证明现实身份。\n\n联系人：{preview.DisplayName}\nFingerprint：{FormatFingerprint(preview.KeyId)}" +
+                        $"请通过可信通道核对联系人身份。\n\n联系人：{preview.DisplayName}\nFingerprint：{FormatFingerprint(preview.KeyId)}" +
                         mutualSessionNotice +
                         "\n\n你是否已经通过可信通道核对该 fingerprint，并确认保存？",
                         "核对 fingerprint 后保存",
@@ -204,7 +219,9 @@ public sealed class EnvelopeUiService(
                     await engine.DeleteContactAsync(request.ContextId ?? string.Empty, cancellationToken).ConfigureAwait(false);
                     break;
                 case UiAction.SendMessage:
-                    var sendToGroup = await engine.ReadStateAsync(
+                    // Multi-device accounts support private chat only. Queue
+                    // SendText directly so a background sync sees it waiting.
+                    var sendToGroup = !engine.HasMultiDeviceAccount && await engine.ReadStateAsync(
                         state => state.Groups.Any(item => item.GroupId == request.ContextId),
                         cancellationToken).ConfigureAwait(false);
                     if (sendToGroup)
@@ -298,10 +315,53 @@ public sealed class EnvelopeUiService(
                     data = await engine.ImportEnvelopeAsync(request.Text ?? string.Empty, cancellationToken: cancellationToken).ConfigureAwait(false);
                     break;
                 case UiAction.CreateIdentity:
-                    var created = await engine.CreateIdentityAsync(request.Text ?? "Envelope User", cancellationToken).ConfigureAwait(false);
+                    var created = await engine.CreateMultiDeviceAccountAsync(request.Text ?? "Envelope User", cancellationToken).ConfigureAwait(false);
                     Application.Current.Dispatcher.Invoke(() => DialogService.ShowProtectedText(
                         "24 词恢复词", "这是恢复身份的唯一凭据。请离线抄写；窗口会在 2 分钟后自动关闭，关闭时会清空仍由它写入的剪贴板内容。", created.RecoveryPhrase.Value));
                     data = created;
+                    break;
+                case UiAction.CreateDeviceLinkRequest:
+                    var pairingRequest = await engine.CreateDeviceLinkRequestAsync(cancellationToken).ConfigureAwait(false);
+                    Application.Current.Dispatcher.Invoke(() => DialogService.ShowPublicPayload("绑定此 Windows 设备", "在账户设备上扫描或粘贴此请求；核对设备名称、设备指纹与 challenge 后批准。请求有效期 10 分钟。", pairingRequest, showQr: true));
+                    data = pairingRequest;
+                    break;
+                case UiAction.ApproveDeviceLink:
+                    var requestInput = Application.Current.Dispatcher.Invoke(() => DialogService.Prompt("批准设备绑定", "粘贴待绑定设备的请求 JSON。", multiline: true));
+                    if (requestInput is null) return Cancelled();
+                    var pairing = JsonDocument.Parse(requestInput).RootElement;
+                    var challenge = pairing.GetProperty("challenge").GetString()!;
+                    var deviceContact = pairing.GetProperty("device_contact");
+                    if (!Confirm("核对设备绑定请求", $"设备：{deviceContact.GetProperty("display_name").GetString()}\n设备指纹：{deviceContact.GetProperty("key_id").GetString()}\nChallenge：{challenge}\n\n请与待绑定设备上的请求核对一致后批准。")) return Cancelled();
+                    var completion = await engine.ApproveDeviceLinkAsync(requestInput, challenge, cancellationToken).ConfigureAwait(false);
+                    Application.Current.Dispatcher.Invoke(() => DialogService.ShowPublicPayload("设备绑定完成包", "设备名单已获得服务端主备提交确认。把完成包复制或保存为文件，交给发起请求的设备。联系人快照已加密。", completion));
+                    data = completion;
+                    break;
+                case UiAction.CompleteDeviceLink:
+                    var completionInput = Application.Current.Dispatcher.Invoke(() => DialogService.Prompt("完成设备绑定", "粘贴账户设备返回的完成包 JSON；也可以取消后使用保存的 JSON 文件。", multiline: true));
+                    if (completionInput is null)
+                    {
+                        var completionPath = PickFile("Device link (*.json)|*.json|All files (*.*)|*.*");
+                        if (completionPath is null) return Cancelled();
+                        completionInput = await File.ReadAllTextAsync(completionPath, cancellationToken).ConfigureAwait(false);
+                    }
+                    await engine.CompleteDeviceLinkAsync(completionInput, cancellationToken).ConfigureAwait(false);
+                    Inform("设备已绑定", "Windows 已保存独立设备密钥和账户联系人，可独立收发私聊文本。联系人快照已导入。");
+                    break;
+                case UiAction.RevokeAccountDevice:
+                    var management = await engine.ReadStateAsync(state =>
+                    {
+                        var account = state.MultiDeviceAccount ?? throw new InvalidOperationException("本机没有多设备账户。");
+                        using var rosterDocument = JsonDocument.Parse(account.OwnRosterJson);
+                        var devices = rosterDocument.RootElement.GetProperty("devices").EnumerateArray().Select(certificate => new AccountDeviceDialogItem(
+                            certificate.GetProperty("device_id").GetString()!, certificate.GetProperty("device_contact").GetProperty("display_name").GetString()!,
+                            certificate.GetProperty("device_contact").GetProperty("key_id").GetString()!, certificate.GetProperty("device_id").GetString() == state.DeviceId)).ToArray();
+                        return (Devices: devices, CanManage: account.RootIdentityJson is not null);
+                    }, cancellationToken).ConfigureAwait(false);
+                    var revokeId = Application.Current.Dispatcher.Invoke(() => DialogService.ManageAccountDevices(management.Devices, management.CanManage));
+                    if (string.IsNullOrWhiteSpace(revokeId)) return Cancelled();
+                    if (!Confirm("撤销账户设备", $"撤销设备 {revokeId.Trim()} 后，它不能继续作为本账户设备收发消息。是否继续？")) return Cancelled();
+                    await engine.RevokeAccountDeviceAsync(revokeId.Trim(), cancellationToken).ConfigureAwait(false);
+                    Inform("设备已撤销", "新的账户设备名单已获得服务端主备提交确认。");
                     break;
                 case UiAction.RecoverIdentity:
                     if (!Confirm("恢复身份", "这会替换当前身份、联系人、群组、消息和缓存。是否继续？")) return Cancelled();
@@ -309,7 +369,7 @@ public sealed class EnvelopeUiService(
                         state => state.Identity?.DisplayName,
                         cancellationToken).ConfigureAwait(false);
                     var displayName = request.Options?.GetValueOrDefault("display_name") ?? currentDisplayName ?? "Envelope User";
-                    data = await engine.RestoreIdentityAsync(displayName, request.Text ?? string.Empty, true, cancellationToken).ConfigureAwait(false);
+                    data = await engine.RestoreMultiDeviceAccountAsync(displayName, request.Text ?? string.Empty, true, cancellationToken).ConfigureAwait(false);
                     break;
                 case UiAction.ClearIdentity:
                     if (!Confirm("清空本机身份", "该操作不可撤销。请确认已安全保存恢复词和备份。")) return Cancelled();
@@ -323,15 +383,7 @@ public sealed class EnvelopeUiService(
                     Inform("本地备份完成", $"身份自加密备份已写入：\n{data}");
                     break;
                 case UiAction.RestoreBackup:
-                    var backupFile = PickFile("Envelope backup (*.json)|*.json|All files (*.*)|*.*");
-                    if (backupFile is null) return Cancelled();
-                    if (!Confirm(
-                            "恢复本地备份",
-                            $"这会替换当前身份、联系人、群组、消息和受管文件缓存。\n\n备份：{backupFile}\n\n是否继续？"))
-                        return Cancelled();
-                    await engine.RestoreLocalBackupAsync(request.Text ?? string.Empty, backupFile, cancellationToken).ConfigureAwait(false);
-                    Inform("本地备份已恢复", "身份、联系人、群组和本机设置已恢复；聊天记录和文件缓存未从备份导入。");
-                    break;
+                    throw new NotSupportedException("当前多设备版本使用恢复词添加新设备或导入绑定完成包；旧身份格式备份尚未接入。");
                 case UiAction.SaveSyncEntry:
                     var currentSettings = await engine.ReadStateAsync(
                         state => state.Settings,
@@ -392,7 +444,8 @@ public sealed class EnvelopeUiService(
         }
         catch (Exception error)
         {
-            Application.Current.Dispatcher.Invoke(() => MessageBox.Show(error.Message, "Envelope", MessageBoxButton.OK, MessageBoxImage.Error));
+            if (operationFailed is not null) operationFailed(error);
+            else Application.Current.Dispatcher.Invoke(() => MessageBox.Show(error.Message, "Envelope", MessageBoxButton.OK, MessageBoxImage.Error));
             StatusChanged?.Invoke(this, new UiServiceStatusChangedEventArgs("Shell.ServiceReady"));
             return new UiOperationResult(false, "Shell.ServiceReady", error);
         }
@@ -401,7 +454,11 @@ public sealed class EnvelopeUiService(
     private UiWorkspaceSnapshot Snapshot(WindowsClientState state)
     {
         var identity = state.Identity is null ? null : new IdentityUiModel(
-            state.Identity.DisplayName, state.Identity.KeyId, FormatFingerprint(state.Identity.KeyId), true);
+            state.MultiDeviceAccount?.AccountDisplayName ?? state.Identity.DisplayName,
+            state.MultiDeviceAccount?.AccountKeyId ?? state.Identity.KeyId,
+            FormatFingerprint(state.MultiDeviceAccount?.AccountKeyId ?? state.Identity.KeyId), true,
+            state.MultiDeviceAccount is not null, state.MultiDeviceAccount?.RootIdentityJson is not null,
+            state.Identity.KeyId);
         var unreadByConversation = state.Messages
             .Where(message =>
                 message.Direction == CoreDirection.Incoming &&
@@ -464,8 +521,9 @@ public sealed class EnvelopeUiService(
                 settings.AutoSyncEnabled,
                 settings.AutoBackupIntervalHours > 0 ? $"{settings.AutoBackupIntervalHours}h" : "Off",
                 settings.AutoBackupRetentionCount.ToString(), settings.SyncServiceUrl,
-                _lastSyncAt, settings.AutoBackupLastAtUnixMs is > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(settings.AutoBackupLastAtUnixMs.Value) : null),
-            ExecutableFingerprint(), true);
+                _lastSyncAt, settings.AutoBackupLastAtUnixMs is > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(settings.AutoBackupLastAtUnixMs.Value) : null,
+                engine.UsesHaRelay),
+            ExecutableFingerprint(), true) { ProjectionVersion = ++_projectionVersion };
     }
 
     private static MessageUiModel ToUiMessage(ChatMessageRecord item) => new(
@@ -593,6 +651,9 @@ public sealed class EnvelopeUiService(
         _automationTask = Task.Run(() => AutomationLoopAsync(_lifetime.Token));
     }
 
+    private void OnInboxCommitted(object? sender, EventArgs e) =>
+        StatusChanged?.Invoke(this, new UiServiceStatusChangedEventArgs("Shell.ServiceReady", Snapshot(engine.State)));
+
     private void OnEngineStateChanged(object? sender, EventArgs e) =>
         StatusChanged?.Invoke(this, new UiServiceStatusChangedEventArgs("Shell.ServiceReady"));
 
@@ -600,20 +661,36 @@ public sealed class EnvelopeUiService(
     {
         try
         {
+            var allowSendYield = true;
+            long pendingRetryAfter = 0;
             while (!cancellationToken.IsCancellationRequested)
             {
+                var retryPending = Environment.TickCount64 >= pendingRetryAfter;
                 try
                 {
-                    await RunAutomationCycleAsync(cancellationToken).ConfigureAwait(false);
+                    var lastSync = await RunAutomationCycleAsync(allowSendYield, retryPending, cancellationToken).ConfigureAwait(false);
+                    // Force a full catch-up after a yield, even when users
+                    // keep sending. The next pass rechecks account/settings.
+                    allowSendYield = lastSync?.YieldedForSend != true;
+                    await engine.WaitForNextAutomaticSyncAsync(lastSync, cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception error) when (error is not OperationCanceledException)
+                catch (AutomaticSyncDisconnectedException offline)
                 {
+                    // Only advance read-only discovery. Do not accelerate the
+                    // existing retry schedule for outgoing business requests.
+                    if (retryPending) pendingRetryAfter = offline.PendingRetryAfter;
+                    await offline.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // An HTTP timeout can also throw OperationCanceledException.
+                    // Only the service lifetime token should terminate this loop.
                     await WriteAutomationWarningAsync(
                         "windows_automation_cycle_failed",
                         error,
                         cancellationToken).ConfigureAwait(false);
+                    await engine.WaitForNextAutomaticSyncAsync(null, cancellationToken).ConfigureAwait(false);
                 }
-                await Task.Delay(TimeSpan.FromSeconds(engine.UsesHaRelay ? 5 : 30), cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -621,25 +698,26 @@ public sealed class EnvelopeUiService(
         }
     }
 
-    private async Task RunAutomationCycleAsync(CancellationToken cancellationToken)
+    private async Task<MailboxSyncResult?> RunAutomationCycleAsync(bool allowSendYield, bool retryPending, CancellationToken cancellationToken)
     {
         var initial = await engine.ReadStateAsync(
-            state => (HasIdentity: state.Identity is not null, Settings: state.Settings),
+            state => (HasIdentity: state.Identity is not null, MultiDevice: state.MultiDeviceAccount is not null, Settings: state.Settings),
             cancellationToken).ConfigureAwait(false);
-        if (!initial.HasIdentity) return;
+        if (!initial.HasIdentity) return null;
         var settings = initial.Settings;
         var changed = false;
+        MailboxSyncResult? lastSync = null;
 
         var p2pStatus = engine.P2pStatus;
-        if (p2pStatus is null || p2pStatus.ShouldRefreshAt(
+        if (!initial.MultiDevice && (p2pStatus is null || p2pStatus.ShouldRefreshAt(
                 DateTimeOffset.UtcNow,
-                EnvelopeP2pTransport.DefaultTicketRefreshBefore))
+                EnvelopeP2pTransport.DefaultTicketRefreshBefore)))
         {
             await engine.EnsureP2pListeningAsync(cancellationToken).ConfigureAwait(false);
             changed = true;
         }
 
-        if (settings.AutoBackupIntervalHours > 0)
+        if (!initial.MultiDevice && settings.AutoBackupIntervalHours > 0)
         {
             var lastBackup = settings.AutoBackupLastAtUnixMs is > 0
                 ? DateTimeOffset.FromUnixTimeMilliseconds(settings.AutoBackupLastAtUnixMs.Value)
@@ -665,24 +743,31 @@ public sealed class EnvelopeUiService(
         settings = await engine.ReadStateAsync(
             state => state.Settings,
             cancellationToken).ConfigureAwait(false);
-        try
+        var pendingFailed = false;
+        if (retryPending || !initial.MultiDevice)
         {
-            var retried = await engine.RetryPendingAsync(cancellationToken).ConfigureAwait(false);
-            changed |= retried > 0;
-        }
-        catch (Exception error) when (error is not OperationCanceledException)
-        {
-            await WriteAutomationWarningAsync(
-                "windows_pending_retry_failed",
-                error,
-                cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var retried = await (allowSendYield ? engine.RetryPendingAutomaticallyAsync(cancellationToken) :
+                    engine.RetryPendingAsync(cancellationToken)).ConfigureAwait(false);
+                changed |= retried > 0;
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                pendingFailed = true;
+                await WriteAutomationWarningAsync(
+                    "windows_pending_retry_failed",
+                    error,
+                    cancellationToken).ConfigureAwait(false);
+            }
         }
         if (settings.AutoSyncEnabled && (engine.UsesHaRelay || !string.IsNullOrWhiteSpace(settings.SyncServiceUrl)))
         {
             try
             {
-                await engine.SynchronizeAsync(cancellationToken).ConfigureAwait(false);
-                _lastSyncAt = DateTimeOffset.Now;
+                lastSync = await (allowSendYield ? engine.SynchronizeAutomaticallyAsync(cancellationToken) :
+                    engine.SynchronizeAsync(cancellationToken)).ConfigureAwait(false);
+                if (!lastSync.YieldedForSend) _lastSyncAt = DateTimeOffset.Now;
                 changed = true;
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -691,11 +776,13 @@ public sealed class EnvelopeUiService(
                     "windows_auto_sync_failed",
                     error,
                     cancellationToken).ConfigureAwait(false);
+                if (!changed && !pendingFailed && error is AutomaticSyncDisconnectedException) throw;
             }
         }
 
         if (changed)
             StatusChanged?.Invoke(this, new UiServiceStatusChangedEventArgs("Shell.ServiceReady"));
+        return lastSync;
     }
 
     private async Task WriteAutomationWarningAsync(
@@ -708,7 +795,13 @@ public sealed class EnvelopeUiService(
             await diagnostics.WriteAsync(
                 "warn",
                 eventName,
-                new Dictionary<string, object?> { ["error"] = error.Message },
+                new Dictionary<string, object?>
+                {
+                    ["error"] = error.Message,
+                    ["error_type"] = error.GetType().Name,
+                    ["cause"] = error.GetBaseException().Message,
+                    ["cause_type"] = error.GetBaseException().GetType().Name,
+                },
                 cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -723,6 +816,9 @@ public sealed class EnvelopeUiService(
     }
 
     private static bool RequiresSensitiveUnlock(UiAction action) => action is
+        UiAction.ApproveDeviceLink or
+        UiAction.RevokeAccountDevice or
+        UiAction.CompleteDeviceLink or
         UiAction.RecoverIdentity or
         UiAction.ClearIdentity or
         UiAction.ExportBackup or
@@ -784,7 +880,10 @@ public sealed class EnvelopeUiService(
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _engineSubscribed, 0) != 0)
+        {
             engine.StateChanged -= OnEngineStateChanged;
+            engine.InboxCommitted -= OnInboxCommitted;
+        }
         _lifetime.Cancel();
         if (_automationTask is not null)
         {

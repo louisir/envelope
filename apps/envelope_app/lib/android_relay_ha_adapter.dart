@@ -1,10 +1,65 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 
 import 'android_db_store.dart';
 import 'android_relay_ha_client.dart';
 import 'android_relay_ha_store.dart';
 import 'android_server.dart';
 import 'envelope_native.dart';
+
+typedef AndroidMailboxProof = ({
+  Object? receipt,
+  Map<String, Object?> binding,
+});
+
+void _verifyReceipts(
+  EnvelopeNative native,
+  String adminPublic,
+  Map<String, Object?>? config,
+  List<AndroidMailboxProof> proofs,
+) {
+  for (final proof in proofs) {
+    native.haV2({
+      'op': 'verify_receipt',
+      'admin_public': adminPublic,
+      'config': config,
+      'receipt': proof.receipt,
+      'binding': proof.binding,
+    });
+  }
+}
+
+// Keep the worker closure separate from the adapter. Only public proofs and
+// the current trust configuration cross isolates, never the session or keys.
+Future<void> _verifyReceiptSlice(
+  String adminPublic,
+  Map<String, Object?>? config,
+  List<AndroidMailboxProof> proofs,
+  String? libraryRoot,
+) => Isolate.run(() {
+  final verifier = EnvelopeNative.load(Directory(libraryRoot ?? '.'));
+  _verifyReceipts(verifier, adminPublic, config, proofs);
+});
+
+Future<void> verifyAndroidReceiptBatch({
+  required String adminPublic,
+  required Map<String, Object?>? config,
+  required List<AndroidMailboxProof> proofs,
+  String? libraryRoot,
+}) async {
+  if (proofs.isEmpty) return;
+  final size = (proofs.length + 2) ~/ 3;
+  await Future.wait([
+    for (int i = 0; i < proofs.length; i += size)
+      _verifyReceiptSlice(
+        adminPublic,
+        config,
+        proofs.sublist(i, i + size < proofs.length ? i + size : proofs.length),
+        libraryRoot,
+      ),
+  ]);
+}
 
 /// Keeps the presentation DTOs used by the UI while replacing every network
 /// operation with authenticated v2. No v1 request is issued by this adapter.
@@ -17,6 +72,11 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
     required this.contactJson,
     required this.actorId,
     required this.native,
+    this.persistMultiDeviceInbox = false,
+    this.onBlockedResult,
+    this.onResultReplicated,
+    this.onPullPage,
+    this.onPullTiming,
   });
 
   final Future<AndroidRelayHaClient> Function() client;
@@ -25,6 +85,11 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
   final String contactJson;
   final String actorId;
   final EnvelopeNative native;
+  final bool persistMultiDeviceInbox;
+  final void Function(String envelopeId, String code)? onBlockedResult;
+  final void Function(String envelopeId)? onResultReplicated;
+  final void Function(int requestMs, int verifyMs, int persistMs)? onPullPage;
+  final RelayHaTiming? onPullTiming;
   Uri? _active;
   @override
   Uri get activeBaseUri => _active ?? baseUri;
@@ -47,6 +112,7 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
         identityJson: identityJson,
         body: body,
         method: method,
+        onTiming: kind == 'pull_mailbox' ? onPullTiming : null,
       );
     } finally {
       _active = relay.activeBaseUri;
@@ -208,6 +274,22 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
       envelopeId: input['envelope_id'] as String,
       envelopeBase64: input['envelope_b64'] as String,
     );
+    return submitStagedEnvelope(row);
+  }
+
+  /// Multi-device rows have already been atomically staged with the message.
+  /// Reuse the persisted operation ID and binding on first send and retry.
+  Future<EnvelopeSubmitResponse> submitStagedEnvelope(
+    Map<String, Object?> row,
+  ) async {
+    final db = await database();
+    final relay = await client();
+    if (row['sender_key_id'] != actorId ||
+        row['cluster_id'] != relay.clusterId) {
+      throw const FormatException(
+        'Staged envelope does not belong to this session',
+      );
+    }
     late final Map<String, Object?> response;
     try {
       response = await _call('v2/envelopes', 'store_envelope', {
@@ -246,26 +328,73 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
     );
   }
 
+  /// A recovery pass drains up to two 50-item pages without waiting for the
+  /// next foreground tick. Do not accumulate a second copy of the ciphertext.
+  Future<({int pages, int count, String? cursor, String? nextCursor})>
+  pullMultiDevicePages() async {
+    if (!persistMultiDeviceInbox) {
+      throw StateError('A durable multi-device inbox is required');
+    }
+    var count = 0;
+    var pages = 0;
+    String? firstCursor;
+    String? nextCursor;
+    do {
+      final pulled = await _pullMailboxPage(
+        recipientKeyId: actorId,
+        pullRequestJson: '{"limit":50}',
+        expectedCursor: nextCursor,
+      );
+      if (pages == 0) firstCursor = pulled.cursor;
+      nextCursor = pulled.nextCursor;
+      count += pulled.page.envelopes.length;
+      pages++;
+    } while (pages < 2 && nextCursor != null);
+    return (pages: pages, count: count, cursor: firstCursor, nextCursor: nextCursor);
+  }
+
   @override
   Future<MailboxPullResponse> pullMailbox({
     required String recipientKeyId,
     required String pullRequestJson,
+  }) async => (await _pullMailboxPage(
+    recipientKeyId: recipientKeyId,
+    pullRequestJson: pullRequestJson,
+  )).page;
+
+  Future<({MailboxPullResponse page, String? cursor, String? nextCursor})>
+  _pullMailboxPage({
+    required String recipientKeyId,
+    required String pullRequestJson,
+    String? expectedCursor,
   }) async {
     if (recipientKeyId != actorId) {
       throw const FormatException('Mailbox identity mismatch');
     }
     final input = _map(jsonDecode(pullRequestJson));
     final db = await database();
+    final cursor = await db.relayHa.mailboxCursor(actorId);
+    // Only the just-committed page can authorize a continuation. Always
+    // re-read the durable cursor here, never reuse one from before this
+    // database acquisition or restart at page one after a reset.
+    if (expectedCursor != null && cursor != expectedCursor) {
+      throw StateError('Mailbox cursor changed between pages');
+    }
+    final timing = onPullPage == null ? null : (Stopwatch()..start());
     final response = await _call(
       'v2/mailbox/${Uri.encodeComponent(actorId)}/pull',
       'pull_mailbox',
       {
         'limit': input['limit'] ?? 50,
-        'cursor': await db.relayHa.mailboxCursor(actorId),
+        'cursor': cursor,
       },
     );
+    final requestMs = timing?.elapsedMilliseconds ?? 0;
     final relay = await client();
     final items = <MailboxEnvelope>[];
+    final bindings = <Map<String, Object?>>[];
+    final proofs = <AndroidMailboxProof>[];
+    final config = relay.config;
     for (final raw in response['items'] as List) {
       final item = _map(raw);
       final envelope = _map(item['binding']);
@@ -281,14 +410,8 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
       if (hash['sha256'] != envelope['envelope_sha256']) {
         throw const FormatException('Pulled envelope hash mismatch');
       }
-      native.haV2({
-        'op': 'verify_receipt',
-        'admin_public': relay.adminPublic,
-        'config': relay.config,
-        'receipt': item['receipt'],
-        'binding': envelope,
-      });
-      await db.relayHa.markMailboxObserved(envelope);
+      proofs.add((receipt: item['receipt'], binding: envelope));
+      bindings.add(envelope);
       items.add(
         MailboxEnvelope(
           envelopeId: envelope['envelope_id'] as String,
@@ -300,11 +423,53 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
         ),
       );
     }
-    await db.relayHa.saveMailboxCursor(
-      actorId,
-      response['next_cursor'] as String?,
+    // A cursor and all its ciphertexts can only commit after every proof
+    // verifies. Keep small pulls synchronous to avoid isolate startup cost.
+    if (Platform.isAndroid && proofs.length >= 12) {
+      await verifyAndroidReceiptBatch(
+        adminPublic: relay.adminPublic,
+        config: config,
+        proofs: proofs,
+      );
+      if (jsonEncode(config) != jsonEncode(relay.config)) {
+        throw StateError('Cluster configuration changed during mailbox pull');
+      }
+    } else {
+      _verifyReceipts(native, relay.adminPublic, config, proofs);
+    }
+    final verifiedMs = timing?.elapsedMilliseconds ?? 0;
+    final nextCursor = response['next_cursor'] as String?;
+    if (items.isNotEmpty || cursor != nextCursor) {
+      await db.relayHa.saveMailboxPage(
+        recipientKeyId: actorId,
+        cursor: nextCursor,
+        bindings: bindings,
+        enqueue: (batch) async {
+          if (!persistMultiDeviceInbox) return;
+          for (final item in items) {
+            await db.queueMultiDeviceIncoming(
+              batch: batch,
+              envelopeId: item.envelopeId,
+              senderKeyId: item.senderKeyId,
+              envelopeBase64: item.envelopeBase64,
+              notAfter: item.expiresAtUnixMs,
+            );
+          }
+        },
+      );
+    }
+    if (timing != null) {
+      onPullPage!(
+        requestMs,
+        verifiedMs - requestMs,
+        timing.elapsedMilliseconds - verifiedMs,
+      );
+    }
+    return (
+      page: MailboxPullResponse(recipientKeyId: actorId, envelopes: items),
+      cursor: cursor,
+      nextCursor: nextCursor,
     );
-    return MailboxPullResponse(recipientKeyId: actorId, envelopes: items);
   }
 
   @override
@@ -317,19 +482,26 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
     }
     final db = await database();
     var acknowledged = 0;
-    final pending = (await db.relayHa.pendingResults(
-      onlyUnconfirmed: true,
-    )).where((row) => row['recipient_key_id'] == actorId).take(50);
+    final pending = await db.relayHa.nextResultBatch(actorId);
     for (final row in pending) {
       final result = await signPendingResult(row);
-      final response = await _call(
-        'v2/mailbox/${Uri.encodeComponent(actorId)}/results',
-        'record_result',
-        {'result': result, 'recipient_contact': jsonDecode(contactJson)},
-        operation: 'result-${result['result_id']}',
-      );
+      late final Map<String, Object?> response;
+      try {
+        response = await _call(
+          'v2/mailbox/${Uri.encodeComponent(actorId)}/results',
+          'record_result',
+          {'result': result, 'recipient_contact': jsonDecode(contactJson)},
+          operation: 'result-${result['result_id']}',
+        );
+      } on RelayHaException catch (error) {
+        if (error.code != 'ID_CONFLICT' && error.code != 'EXPIRED') rethrow;
+        await db.relayHa.blockConflictingResult(result, error.code);
+        onBlockedResult?.call(result['envelope_id'] as String, error.code);
+        continue;
+      }
       if (response['status'] == 'replicated') {
         await db.relayHa.markResultReplicated(result);
+        onResultReplicated?.call(result['envelope_id'] as String);
         acknowledged++;
       }
     }
@@ -414,15 +586,17 @@ class AndroidRelayHaAdapter extends EnvelopeServerClient {
           jsonEncode(binding(matching.single)) != jsonEncode(itemBinding)) {
         // Compare fields, not JSON object order, below.
         if (matching.length != 1 ||
-            binding(
-              matching.single,
-            ).entries.any((e) => itemBinding[e.key] != e.value)) {
+            binding(matching.single).entries
+                .any((e) => itemBinding[e.key] != e.value)) {
           throw const FormatException('Unexpected delivery status binding');
         }
       }
       if (item['receipt'] != null) {
         await db.relayHa.applyStorageEvidence(
           jsonEncode(item['receipt']),
+          pollingReplicated:
+              persistMultiDeviceInbox &&
+              matching.single['storage_state'] == 'replicated',
           verify: (json) async => native.haV2({
             'op': 'verify_receipt',
             'admin_public': relay.adminPublic,

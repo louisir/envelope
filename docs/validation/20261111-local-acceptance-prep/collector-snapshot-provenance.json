@@ -1,0 +1,10 @@
+{
+  "method": "SQLite backup API from mode=ro source",
+  "original_sha256": {
+    "D:\\workspace\\github\\envelope\\target\\ha-runtime-test\\1794380795564147600\\S1.sqlite3": "bb93f1e7fa1da5ded001d8e8f1923fd58dc2a3afd2885ec972445b14c6a7baa2",
+    "D:\\workspace\\github\\envelope\\target\\ha-runtime-test\\1794380795564147600\\S1.sqlite3-wal": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "source_main_and_wal_unchanged": true,
+  "snapshot_sha256": "4ec23b309484060f32929559932e3f9aaf715464bd7c3f3f762303ed5271866f",
+  "test_fixture_only": true
+}

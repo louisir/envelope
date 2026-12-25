@@ -27,6 +27,10 @@ public enum UiAction
     PasteEnvelope,
     UnsealEnvelopeText,
     CreateIdentity,
+    CreateDeviceLinkRequest,
+    ApproveDeviceLink,
+    CompleteDeviceLink,
+    RevokeAccountDevice,
     RecoverIdentity,
     ClearIdentity,
     CopyKeyId,
@@ -54,9 +58,10 @@ public sealed record UiOperationResult(
     string StatusResourceKey,
     object? Data = null);
 
-public sealed class UiServiceStatusChangedEventArgs(string statusResourceKey) : EventArgs
+public sealed class UiServiceStatusChangedEventArgs(string statusResourceKey, UiWorkspaceSnapshot? committed = null) : EventArgs
 {
     public string StatusResourceKey { get; } = statusResourceKey;
+    public UiWorkspaceSnapshot? Committed { get; } = committed;
 }
 
 /// <summary>

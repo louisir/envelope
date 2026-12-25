@@ -1,0 +1,5 @@
+[PASS] Android and Windows import the same 25 Rust FFI symbols.
+[PASS] Offline-stream magic, payload MIME values, deep link, file association, and file limits align.
+[PASS] Both clients persist fan-out outbox children and unread state.
+[PASS] Both clients quarantine mailbox poison, defer bounded causal items, and durably retry group control fan-out.
+[PASS] Both product clients expose About, Contacts, Chat, Unseal, and Settings pages.

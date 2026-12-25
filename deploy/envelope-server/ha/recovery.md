@@ -23,9 +23,11 @@ SNAPSHOT=/var/backups/envelope-ha/snapshot-20260920-S2
 
 ## 同一 control generation 内重建
 
+现网拓扑和服务名见 [部署说明](README.md)。下列命令中的旧日期和版本号是示例。第 3 版配置的备份必须包含第 1、2 版归档。维护窗口前确认所有节点已追平，控制面没有未完成的单份暂存，收件结果已持久化。以下流程只适用于保持成员集合的重建。
+
 1. 保留当前控制面快照、签名配置历史和至少一个已校验业务快照。先生成业务快照，再签署新配置。
-2. 停止 **S1 和 S2 的 `envelope-ha.service`**，保留三台 etcd 运行。排除旧进程自动重启，并确认 leader/ready 的租约键消失。不能只等待一个固定秒数就假定安全。
-3. 在离线管理机创建新的管理员签名 `ClusterConfigV2`：cluster ID、control generation、两个业务节点 ID 和三个投票者不变；config epoch 严格增加；被重建节点使用全新 `node_incarnation`。换签名密钥时同时更新其公钥。保存旧配置到两台 runtime 的 `archived_configs`。
+2. 在维护窗口内停止三个业务进程（S1 的 `envelope-ha.service`、NUC 的 `EnvelopeHA` 和 .31 的 `Envelope3HA`），保留仲裁、网关、隧道和时间服务。排除旧进程自动重启，并确认 leader/ready 的租约键消失。不能只等待一个固定秒数就假定安全。
+3. 在离线管理机创建新的管理员签名 `ClusterConfigV2`：cluster ID、control generation、三个业务节点 ID 和三个投票者不变；config epoch 严格增加；被重建节点使用全新 `node_incarnation`。换签名密钥时同时更新其公钥。保存旧配置到所有业务节点的 `archived_configs`。
 4. 将快照复制到目标机，使用固定管理员公钥执行 `verify`，然后恢复到**不存在的新数据库路径**：
 
 ```bash
@@ -88,7 +90,7 @@ print('Prepared config-only CAS transaction; head and decision records are uncha
 PY
 ```
 
-审核 `activation.txn` 中的 cluster ID、epoch、两个新旧身份和唯一 `put .../config` 后，用同一管理员环境提交：
+审核 `activation.txn` 中的 cluster ID、epoch、全部节点的新旧身份和唯一 `put .../config` 后，用同一管理员环境提交：
 
 ```bash
 etcdctl --write-out=json txn < activation.txn > activation-result.json
@@ -97,14 +99,14 @@ python3 -c 'import json; assert json.load(open("activation-result.json")).get("s
 
 该事务同时比较旧 config 修改 revision、head 修改 revision、leader/ready 不存在；任一变化会使事务失败而不写入。不会修改/归零 head、decision、object、attempt、lease 或 gc floor。CAS 原理及命令语法见 [etcd 事务 API](https://etcd.io/docs/v3.6/learning/api/) 和 [etcdctl txn](https://github.com/etcd-io/etcd/blob/v3.6.14/etcdctl/README.md#txn-options)。本地三节点测试验证了事务成功写入的确切 JSON 字节，以及 leader 存在和旧 revision 重放被拒绝。
 
-5. 两台业务 runtime 都指向相同的新签名配置，包含完整 `archived_configs`；重建节点的 `database` 指向刚生成的新路径。更新所需文件权限为服务账户可读写，并保留旧数据目录。
-6. 启动两台业务服务，核对返回的新 config epoch/incarnation；落后的节点必须从保留的 decision 和 payload 回补到线性一致 head，才允许 ready。再次执行存储→双副本 receipt→收取→收件人签名结果→发送者终态验收。
+5. 三台业务 runtime 都指向相同的新签名配置，包含完整 `archived_configs`；重建节点的 `database` 指向刚生成的新路径。更新所需文件权限为服务账户可读写，并保留旧数据目录。
+6. 启动三个业务进程，核对返回的新 config epoch/incarnation；落后的节点必须从保留的 decision 和 payload 回补到线性一致 head，才允许 ready。再次执行存储→双副本 receipt→收取→收件人签名结果→发送者终态验收。
 
 ## 代理配置回滚与备用入口限流
 
 `install-node.sh` 的 proxy 阶段会在写入前逐一记录目标 site、include 和 conf.d 文件；原有文件保留内容、权限和符号链接，新建文件记录为本阶段所有。任何失败或正常可捕获的中断都会恢复记录中的原文件，并只移除本阶段登记的新文件及仍为空的新目录。验证失败不会 reload，回滚也不会 reload；成功验证并 reload 后才解除回滚 trap。备份保留在该阶段的 `proxy-journal` 目录。SIGKILL、断电以及回滚过程中出现的磁盘故障仍需根据该目录人工恢复，不能当作自动恢复完成。
 
-S2 的公共 443 经现有 Nginx stream 转发到 `127.0.0.1:9443`，未传递 PROXY protocol，HTTP 层看到的是本地代理地址。因此当前 `/v2/` 的 30 请求/秒、突发 60、8 并发限制在 S2 上是共享额度，不是真实公网 IP 的独立额度。现有 YourTurn/Xray stream 协议保持原样，不能直接全局启用 PROXY protocol 来改变此行为。
+S2 的公共 443 经现有 Nginx stream 转发到 `127.0.0.1:9443`，未传递 PROXY protocol，HTTP 层看到的是本地代理地址。因此当前 `/v2/` 的 30 请求/秒、突发 60、32 并发限制在 S2 上是共享额度，不是真实公网 IP 的独立额度。现有 YourTurn/Xray stream 协议保持原样，不能直接全局启用 PROXY protocol 来改变此行为。
 
 ## 当前 GC 边界
 

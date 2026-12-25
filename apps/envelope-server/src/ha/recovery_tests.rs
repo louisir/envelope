@@ -14,20 +14,12 @@ fn fixture() -> (ClusterConfigV2, u64, PathBuf) {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ha-v2/vectors.json");
     let data: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     let now = data["now_ms"].as_str().unwrap().parse().unwrap();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let (stamp, directory) = crate::test_workspace::reserve("ha-recovery-tests");
     let mut config: ClusterConfigV2 =
         serde_json::from_value(data["valid"][0]["document"].clone()).unwrap();
     config.cluster_id = format!("recovery-test-{stamp}");
     config.sign(&secret(1)).unwrap();
-    (
-        config,
-        now,
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../target/ha-recovery-tests/{stamp}")),
-    )
+    (config, now, directory)
 }
 async fn store(path: &Path, config: &ClusterConfigV2, node: &str) -> Result<V2Store> {
     V2Store::open(

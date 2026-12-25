@@ -4,13 +4,13 @@
 //! authoritative control decision and its replica evidence, may call `apply`.
 //! This module deliberately has no timeout-based prepare cleanup or v1 fallback.
 use anyhow::{Context, Result, bail, ensure};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous}};
 use std::{fs::{File, OpenOptions}, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 pub const MAX_PREPARED_BYTES: usize = 12 * 1024 * 1024;
 const SCHEMA_VERSION: i64 = 2;
+const MAIL_RECIPIENT: &str = "CASE WHEN json_valid(CAST(value AS TEXT)) THEN json_extract(CAST(value AS TEXT),'$.binding.recipient_key_id') END";
 
 #[path = "v2_snapshot.rs"]
 mod snapshot;
@@ -67,7 +67,9 @@ impl PreparedOperation {
         let hash = envelope_core::decode_bytes(&self.logical_hash, "logical_hash")?;
         ensure!(hash.len() == 32 && envelope_core::encode_bytes(&hash) == self.logical_hash, "invalid logical hash");
         ensure!(!self.authorization.is_empty(), "missing authorization");
-        ensure!(!self.changes.is_empty() && self.changes.len() <= 8, "invalid object count");
+        // A device-roster update atomically changes the directory and the old
+        // and new device membership indexes (at most eight active devices).
+        ensure!(!self.changes.is_empty() && self.changes.len() <= 32, "invalid object count");
         let mut seen = std::collections::HashSet::new();
         for change in &self.changes {
             ensure!(!change.key.is_empty() && change.key.len() <= 256
@@ -113,33 +115,58 @@ pub struct V2Store {
 
 impl V2Store {
     pub async fn open(path: &Path, identity: DatabaseIdentity) -> Result<Self> {
+        Self::open_inner(path, identity, None).await
+    }
+
+    /// Only a new cluster may bootstrap a new disk. An existing empty file
+    /// does not demonstrate that this node is re-opening its original storage.
+    pub(crate) async fn open_at_head(path: &Path, identity: DatabaseIdentity, head: u64) -> Result<Self> {
+        Self::open_inner(path, identity, Some(head)).await
+    }
+
+    async fn open_inner(path: &Path, identity: DatabaseIdentity, head: Option<u64>) -> Result<Self> {
         ensure!(identity.control_generation > 0 && !identity.cluster_id.is_empty()
             && !identity.node_id.is_empty() && !identity.node_incarnation.is_empty(), "invalid database identity");
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(path.with_extension("v2.lock"))?;
-        lock.try_lock_exclusive().context("v2 database already owned by another process")?;
-        let options = SqliteConnectOptions::new().filename(path).create_if_missing(true)
+        let lock = super::lock_database(path)?;
+        let can_create = head.unwrap_or(0) == 0;
+        ensure!(can_create || path.is_file(), "empty business disk requires explicit recovery and a new node incarnation");
+        let options = SqliteConnectOptions::new().filename(path).create_if_missing(can_create)
             .journal_mode(SqliteJournalMode::Wal).synchronous(SqliteSynchronous::Full)
             .foreign_keys(true).busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
             .fetch_one(&pool).await?;
-        let has_meta: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ha_meta'")
-            .fetch_one(&pool).await?;
-        ensure!(existing == 0 || has_meta == 1, "refusing to open a non-v2 database");
         let mut tx = pool.begin().await?;
-        sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
-        let identity_json = serde_json::to_string(&identity)?;
-        sqlx::query("INSERT INTO ha_meta(singleton,schema_version,identity_json,applied_index) VALUES(1,?,?,0) ON CONFLICT(singleton) DO NOTHING")
-            .bind(SCHEMA_VERSION).bind(&identity_json).execute(&mut *tx).await?;
-        let meta = sqlx::query("SELECT schema_version,identity_json FROM ha_meta WHERE singleton=1")
+        if existing == 0 {
+            ensure!(can_create, "empty business disk requires explicit recovery and a new node incarnation");
+            sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO ha_meta(singleton,schema_version,identity_json,applied_index) VALUES(1,?,?,0)")
+                .bind(SCHEMA_VERSION).bind(serde_json::to_string(&identity)?).execute(&mut *tx).await?;
+        } else {
+            let required: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                AND name IN ('ha_meta','ha_payloads','ha_prepared','ha_applied','ha_objects')")
+                .fetch_one(&mut *tx).await?;
+            let legacy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                AND name IN ('device_routes','mailbox_envelopes','delivery_receipts','mailbox_ack_tombstones','intro_sessions','node_sync_peer_state'))")
+                .fetch_one(&mut *tx).await?;
+            ensure!(required == 5 && !legacy, "refusing to open a non-v2 or incomplete database");
+        }
+        sqlx::query("CREATE INDEX IF NOT EXISTS ha_pending_kind_key ON ha_objects(kind,object_key) WHERE terminal=0")
+            .execute(&mut *tx).await?;
+        // Old and new replicas both persist the same serialized MailRecord.
+        // An expression index also covers pending rows created before upgrade.
+        sqlx::query(&format!("CREATE INDEX IF NOT EXISTS ha_pending_recipient_key ON ha_objects({MAIL_RECIPIENT},object_key) WHERE kind='mailbox' AND terminal=0"))
+            .execute(&mut *tx).await?;
+        let meta = sqlx::query("SELECT schema_version,identity_json,applied_index FROM ha_meta WHERE singleton=1")
             .fetch_one(&mut *tx).await?;
         ensure!(meta.get::<i64,_>("schema_version") == SCHEMA_VERSION, "unsupported v2 database schema");
         let stored: DatabaseIdentity = serde_json::from_str(meta.get("identity_json"))?;
         ensure!(stored == identity, "database scope/incarnation mismatch; explicit recovery required");
+        let applied = u64::try_from(meta.get::<i64,_>("applied_index"))?;
+        let (count, last): (i64, i64) = sqlx::query_as("SELECT COUNT(*), COALESCE(MAX(commit_index),0) FROM ha_applied")
+            .fetch_one(&mut *tx).await?;
+        ensure!(count == last && u64::try_from(last)? == applied, "local applied history is incomplete");
+        ensure!(head.is_none_or(|h| applied <= h), "control head is behind local application; explicit recovery required");
         tx.commit().await?;
         let store = Self { pool, identity, _directory_lock: Arc::new(lock), path: path.to_path_buf() };
         store.verify_durability().await?;
@@ -197,12 +224,25 @@ impl V2Store {
     }
 
     pub async fn prepared_operation(&self, attempt_id: &str) -> Result<Option<PreparedOperation>> {
-        let hash: Option<String> = sqlx::query_scalar("SELECT payload_hash FROM ha_prepared WHERE attempt_id=?")
-            .bind(attempt_id).fetch_optional(&self.pool).await?;
-        match hash {
-            Some(hash) => self.prepared_bytes(&hash).await?.map(|bytes| Ok(serde_json::from_slice(&bytes)?)).transpose(),
-            None => Ok(None),
-        }
+        // A correct content digest alone cannot detect an index entry linked
+        // to another valid operation. Read both sides in one SQLite snapshot.
+        let row = sqlx::query(
+            "SELECT a.payload_hash,a.actor_id,a.operation_id,a.logical_hash,p.bytes
+             FROM ha_prepared a JOIN ha_payloads p ON p.payload_hash=a.payload_hash
+             WHERE a.attempt_id=?"
+        ).bind(attempt_id).fetch_optional(&self.pool).await?;
+        let Some(row) = row else { return Ok(None) };
+        let bytes: &[u8] = row.try_get("bytes")?;
+        ensure!(digest(bytes) == row.try_get::<&str,_>("payload_hash")?, "stored prepare hash mismatch");
+        let operation: PreparedOperation = serde_json::from_slice(bytes)?;
+        ensure!(operation.attempt_id == attempt_id
+            && operation.actor_id == row.try_get::<&str,_>("actor_id")?
+            && operation.operation_id == row.try_get::<&str,_>("operation_id")?
+            && operation.logical_hash == row.try_get::<&str,_>("logical_hash")?
+            && operation.cluster_id == self.identity.cluster_id
+            && operation.control_generation == self.identity.control_generation,
+            "PAYLOAD_UNAVAILABLE: prepared operation index mismatch");
+        Ok(Some(operation))
     }
 
     pub async fn objects_by_kind(&self, kind: &str, after: &str, limit: u32) -> Result<Vec<StoredObject>> {
@@ -211,6 +251,29 @@ impl V2Store {
             .bind(kind).bind(after).bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter().map(|r| Ok(StoredObject { key:r.get("object_key"),kind:r.get("kind"),
             version:u64::try_from(r.get::<i64,_>("version"))?,terminal:r.get::<i64,_>("terminal") != 0,value:r.get("value") })).collect()
+    }
+
+    pub async fn pending_objects_by_kind(&self, kind: &str, after: &str, limit: u32) -> Result<Vec<StoredObject>> {
+        ensure!(limit > 0 && limit <= 1000, "invalid local object page limit");
+        let rows = sqlx::query("SELECT object_key,kind,version,terminal,value FROM ha_objects WHERE kind=? AND terminal=0 AND object_key>? ORDER BY object_key LIMIT ?")
+            .bind(kind).bind(after).bind(limit).fetch_all(&self.pool).await?;
+        rows.into_iter().map(|r| Ok(StoredObject { key:r.get("object_key"),kind:r.get("kind"),
+            version:u64::try_from(r.get::<i64,_>("version"))?,terminal:false,value:r.get("value") })).collect()
+    }
+
+    /// Scan only this device's pending deliveries. Continue to fail closed for
+    /// corrupt records instead of silently hiding them behind an index.
+    pub async fn pending_mailbox(&self, actor: &str, after: &str, limit: u32) -> Result<Vec<StoredObject>> {
+        ensure!(!actor.is_empty() && limit > 0 && limit <= 1000, "invalid device mailbox page");
+        let query = format!("SELECT object_key,kind,version,value FROM ha_objects
+            WHERE kind='mailbox' AND terminal=0 AND {MAIL_RECIPIENT}=? AND object_key>?
+            ORDER BY object_key LIMIT ?");
+        let invalid = format!("SELECT EXISTS(SELECT 1 FROM ha_objects
+            WHERE kind='mailbox' AND terminal=0 AND {MAIL_RECIPIENT} IS NULL)");
+        ensure!(!sqlx::query_scalar::<_,bool>(&invalid).fetch_one(&self.pool).await?, "NOT_READY: invalid pending mailbox binding");
+        let rows = sqlx::query(&query).bind(actor).bind(after).bind(limit).fetch_all(&self.pool).await?;
+        rows.into_iter().map(|r| Ok(StoredObject { key:r.get("object_key"),kind:r.get("kind"),
+            version:u64::try_from(r.get::<i64,_>("version"))?,terminal:false,value:r.get("value") })).collect()
     }
 
     /// The caller must obtain this decision via a quorum read and validate both
@@ -304,8 +367,7 @@ CREATE TABLE IF NOT EXISTS ha_objects(object_key TEXT PRIMARY KEY,kind TEXT NOT 
 mod tests {
     use super::*;
     fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("envelope-ha-v2-{}-{}-{name}.sqlite3", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()))
+        crate::test_workspace::reserve("ha-storage-tests").1.join(format!("{name}.sqlite3"))
     }
     fn identity() -> DatabaseIdentity { DatabaseIdentity { cluster_id: "cluster".into(), control_generation: 1, node_id: "s1".into(), node_incarnation: "disk-1".into() } }
     fn op(id: &str, version: u64, terminal: bool) -> PreparedOperation {
@@ -317,6 +379,25 @@ mod tests {
     fn decision(op: &PreparedOperation, hash: String, index: u64) -> CommitDecision {
         CommitDecision { cluster_id: "cluster".into(), control_generation: 1, commit_index: index,
             attempt_id: op.attempt_id.clone(), payload_hash: hash, evidence: b"test-control-decision".to_vec() }
+    }
+    #[tokio::test]
+    async fn startup_rejects_empty_replacement_and_incomplete_history() -> Result<()> {
+        let path = path("startup");
+        ensure!(V2Store::open_at_head(&path, identity(), 1).await.is_err());
+        File::create(&path)?;
+        ensure!(V2Store::open_at_head(&path, identity(), 1).await.is_err());
+        let store = V2Store::open_at_head(&path, identity(), 0).await?;
+        let op = op("one", 0, false);
+        store.apply(&decision(&op, store.prepare(&op).await?, 1)).await?;
+        store.close().await;
+        drop(store);
+        ensure!(V2Store::open_at_head(&path, identity(), 0).await.is_err());
+        let store = V2Store::open_at_head(&path, identity(), 1).await?;
+        sqlx::query("DELETE FROM ha_applied").execute(&store.pool).await?;
+        store.close().await;
+        drop(store);
+        ensure!(V2Store::open_at_head(&path, identity(), 1).await.is_err());
+        Ok(())
     }
     #[tokio::test]
     async fn prepared_survives_reopen_but_is_invisible_until_decision() -> Result<()> {
@@ -337,6 +418,31 @@ mod tests {
         store.close().await; Ok(())
     }
     #[tokio::test]
+    async fn relay_replay_rejects_crossed_prepare_links_even_with_valid_payload_hashes() -> Result<()> {
+        let store = V2Store::open(&path("prepare-link"), identity()).await?;
+        let mut first = op("first", 0, false);
+        let mut other = op("other", 0, false);
+        first.request_body = br#"{"target":"A"}"#.to_vec();
+        other.request_body = br#"{"target":"B"}"#.to_vec();
+        let first_hash = store.prepare(&first).await?;
+        let other_hash = store.prepare(&other).await?;
+        store.apply(&decision(&first, first_hash.clone(), 1)).await?;
+        assert_eq!(store.prepared_operation("first").await?, Some(first));
+        assert!(store.prepared_operation("unknown").await?.is_none());
+        // A valid payload from another attempt must not be returned under
+        // the first attempt's ID, even when both exist on this same replica.
+        sqlx::query("UPDATE ha_prepared SET payload_hash=? WHERE attempt_id='first'")
+            .bind(other_hash).execute(&store.pool).await?;
+        assert!(store.prepared_operation("first").await.is_err(), "swapped request body accepted");
+        assert_eq!(store.prepared_operation("other").await?, Some(other));
+        sqlx::query("UPDATE ha_prepared SET payload_hash=?,actor_id='wrong' WHERE attempt_id='first'")
+            .bind(first_hash).execute(&store.pool).await?;
+        assert!(store.prepared_operation("first").await.is_err());
+        assert_eq!(store.applied_index().await?, 1);
+        store.close().await;
+        Ok(())
+    }
+    #[tokio::test]
     async fn missing_payload_gap_conflict_and_resurrection_never_advance() -> Result<()> {
         let store = V2Store::open(&path("guards"), identity()).await?;
         let operation = op("a", 0, false);
@@ -355,6 +461,32 @@ mod tests {
         ensure!(store.applied_index().await? == 2);
         ensure!(store.object("message").await?.unwrap().terminal);
         store.close().await; Ok(())
+    }
+    #[tokio::test]
+    async fn pending_mailbox_is_indexed_scoped_and_rebuilt_at_upgrade() -> Result<()> {
+        let path = path("recipient-index");
+        let store = V2Store::open(&path, identity()).await?;
+        sqlx::query("DROP INDEX ha_pending_recipient_key").execute(&store.pool).await?;
+        for (key, actor, terminal) in [("a","one",0),("b","two",0),("c","one",1),("d","one",0)] {
+            let bytes = serde_json::to_vec(&serde_json::json!({"binding":{"recipient_key_id":actor}}))?;
+            sqlx::query("INSERT INTO ha_objects VALUES (?,'mailbox',1,?,?)")
+                .bind(key).bind(terminal).bind(bytes).execute(&store.pool).await?;
+        }
+        store.close().await;
+        drop(store);
+        let store = V2Store::open(&path, identity()).await?;
+        let page = store.pending_mailbox("one","",1).await?;
+        ensure!(page.len()==1 && page[0].key=="a");
+        let next = store.pending_mailbox("one","a",50).await?;
+        ensure!(next.len()==1 && next[0].key=="d");
+        ensure!(store.pending_mailbox("absent","",50).await?.is_empty());
+        let explain = format!("EXPLAIN QUERY PLAN SELECT value FROM ha_objects WHERE kind='mailbox' AND terminal=0 AND {MAIL_RECIPIENT}='one' AND object_key>'' ORDER BY object_key LIMIT 50");
+        let details:String = sqlx::query(&explain).fetch_one(&store.pool).await?.get("detail");
+        ensure!(details.contains("ha_pending_recipient_key"), "unexpected query plan: {details}");
+        sqlx::query("UPDATE ha_objects SET value=x'ff' WHERE object_key='b'").execute(&store.pool).await?;
+        ensure!(store.pending_mailbox("two","",50).await.is_err());
+        store.close().await;
+        Ok(())
     }
     #[tokio::test]
     async fn all_object_changes_and_watermark_rollback_on_one_conflict() -> Result<()> {

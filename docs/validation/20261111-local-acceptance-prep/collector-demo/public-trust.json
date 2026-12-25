@@ -1,0 +1,33 @@
+{
+  "admin_public": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+  "config": {
+    "business_nodes": [
+      {
+        "node_id": "S1",
+        "node_incarnation": "S1-disk-1",
+        "public_url": "https://primary.example.test/",
+        "signing_public": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q"
+      },
+      {
+        "node_id": "S2",
+        "node_incarnation": "S2-disk-1",
+        "public_url": "https://backup.example.test/",
+        "signing_public": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E"
+      }
+    ],
+    "cluster_id": "test-cluster",
+    "config_epoch": "1",
+    "control_generation": "1",
+    "control_node_ids": [
+      "Q",
+      "S1",
+      "S2"
+    ],
+    "issued_at": "1789999999000",
+    "not_after": "1790604800000",
+    "protocol_version": 2,
+    "signature": "0cFz2WfTUGNfTUu29XV0trXLYZnGdn0ZyQ6tnRaUANRv0pM4ZyoHlZHJPnChQyJk4GvI9SIgPYM95VFUi6eKCw"
+  },
+  "verification_time_ms": "1790000000000",
+  "fixture_not_live_trust": true
+}

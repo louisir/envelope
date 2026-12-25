@@ -1,0 +1,17 @@
+    Blocking waiting for file lock on artifact directory
+   Compiling envelope-server v0.1.0 (D:\workspace\github\envelope\apps\envelope-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 15s
+     Running tests\ha_runtime.rs (target\debug\deps\ha_runtime-660ba6546fcf8996.exe)
+
+running 4 tests
+test automatic_runtime_election_after_session_shutdown_recovers_mailbox ... Automatic runtime evidence: D:\workspace\github\envelope\apps\envelope-server\../../target/ha-runtime-test/1794380762102905400
+ok
+test full_runtime_commit_results_switch_and_no_quorum ... Runtime evidence: D:\workspace\github\envelope\apps\envelope-server\../../target/ha-runtime-test/1794380767380049200
+ok
+test multi_device::independent_devices_offline_catchup_self_mirror_and_revocation ... Multi-device runtime evidence: D:\workspace\github\envelope\apps\envelope-server\../../target/ha-runtime-test/1794380787898590500
+ok
+test quota::quota_releases_once_survives_failover_and_migrates_legacy ... Quota runtime evidence: D:\workspace\github\envelope\apps\envelope-server\../../target/ha-runtime-test/1794380795564147600
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.43s
+

@@ -12,6 +12,9 @@ public sealed class SettingsViewModel : PageViewModel
     private readonly ILocalizationService _localization;
     private readonly IThemeService _theme;
     private bool _isIdentityReady;
+    private bool _isMultiDevice;
+    private bool _canApproveDevices;
+    private bool _usesHaRelay;
     private string _displayName = "Envelope User";
     private string _identityKeyId = string.Empty;
     private string _identityFingerprint = string.Empty;
@@ -26,6 +29,7 @@ public sealed class SettingsViewModel : PageViewModel
     private ThemePreference _selectedTheme;
     private readonly DispatcherTimer _recoveryPhraseClearTimer;
     private bool _hasSnapshot;
+    private string? _sessionKeyId;
     private bool _applyingSettingsSnapshot;
     private bool _settingsDirty;
     private long _settingsEditVersion;
@@ -52,6 +56,10 @@ public sealed class SettingsViewModel : PageViewModel
         CreateIdentityCommand = new AsyncRelayCommand(
             _ => ExecuteAsync(UiAction.CreateIdentity, text: DisplayName),
             _ => !IsIdentityReady && !string.IsNullOrWhiteSpace(DisplayName));
+        CreateDeviceLinkRequestCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.CreateDeviceLinkRequest), _ => !IsIdentityReady);
+        ApproveDeviceLinkCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.ApproveDeviceLink), _ => IsIdentityReady && _canApproveDevices);
+        RevokeAccountDeviceCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.RevokeAccountDevice), _ => IsIdentityReady && IsMultiDevice);
+        CompleteDeviceLinkCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.CompleteDeviceLink), _ => !IsIdentityReady);
         RecoverIdentityCommand = new AsyncRelayCommand(
             _ => ExecuteAsync(UiAction.RecoverIdentity, text: RecoveryPhrase),
             _ => HasCompleteRecoveryPhrase());
@@ -64,7 +72,7 @@ public sealed class SettingsViewModel : PageViewModel
             _ => !string.IsNullOrWhiteSpace(IdentityKeyId));
         ExportBackupCommand = new AsyncRelayCommand(
             _ => ExecuteAsync(UiAction.ExportBackup),
-            _ => IsIdentityReady);
+            _ => IsIdentityReady && !IsMultiDevice);
         RestoreBackupCommand = new AsyncRelayCommand(
             _ => ExecuteAsync(UiAction.RestoreBackup, text: RecoveryPhrase),
             _ => HasCompleteRecoveryPhrase());
@@ -72,7 +80,7 @@ public sealed class SettingsViewModel : PageViewModel
             _ => ExecuteAsync(UiAction.SaveSyncEntry, text: SyncEntry));
         SyncNowCommand = new AsyncRelayCommand(
             _ => ExecuteAsync(UiAction.SyncNow),
-            _ => IsIdentityReady && !string.IsNullOrWhiteSpace(SyncEntry));
+            _ => IsIdentityReady && (UsesHaRelay || !string.IsNullOrWhiteSpace(SyncEntry)));
         ClearFileCacheCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.ClearFileCache));
         ExportDiagnosticsCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.ExportDiagnostics));
         ClearDiagnosticsCommand = new AsyncRelayCommand(_ => ExecuteAsync(UiAction.ClearDiagnostics));
@@ -84,6 +92,9 @@ public sealed class SettingsViewModel : PageViewModel
 
     public ObservableCollection<string> BackupRetentions { get; }
 
+    public bool IsMultiDevice => _isMultiDevice;
+    public bool UsesHaRelay => _usesHaRelay;
+
     public bool IsIdentityReady
     {
         get => _isIdentityReady;
@@ -92,6 +103,10 @@ public sealed class SettingsViewModel : PageViewModel
             if (SetProperty(ref _isIdentityReady, value))
             {
                 CreateIdentityCommand.RaiseCanExecuteChanged();
+                CreateDeviceLinkRequestCommand.RaiseCanExecuteChanged();
+                ApproveDeviceLinkCommand.RaiseCanExecuteChanged();
+                RevokeAccountDeviceCommand.RaiseCanExecuteChanged();
+                CompleteDeviceLinkCommand.RaiseCanExecuteChanged();
                 ClearIdentityCommand.RaiseCanExecuteChanged();
                 ExportBackupCommand.RaiseCanExecuteChanged();
                 SyncNowCommand.RaiseCanExecuteChanged();
@@ -212,6 +227,10 @@ public sealed class SettingsViewModel : PageViewModel
     }
 
     public AsyncRelayCommand CreateIdentityCommand { get; }
+    public AsyncRelayCommand CreateDeviceLinkRequestCommand { get; }
+    public AsyncRelayCommand ApproveDeviceLinkCommand { get; }
+    public AsyncRelayCommand CompleteDeviceLinkCommand { get; }
+    public AsyncRelayCommand RevokeAccountDeviceCommand { get; }
 
     public AsyncRelayCommand RecoverIdentityCommand { get; }
 
@@ -237,15 +256,30 @@ public sealed class SettingsViewModel : PageViewModel
 
     public override void ApplySnapshot(UiWorkspaceSnapshot snapshot)
     {
-        if (_hasSnapshot && IdentityKeyId != (snapshot.Identity?.KeyId ?? string.Empty))
+        var changedIdentity = !_hasSnapshot || _sessionKeyId != snapshot.Identity?.SessionKeyId;
+        if (_hasSnapshot && changedIdentity)
         {
             // A deliberate identity switch must not carry the previous identity's draft.
+            ClearSensitiveInput();
             _settingsDirty = false;
             _settingsEditVersion++;
         }
+        _sessionKeyId = snapshot.Identity?.SessionKeyId;
         _hasSnapshot = true;
+        if (SetProperty(ref _usesHaRelay, snapshot.Settings.UsesHaRelay, nameof(UsesHaRelay)))
+            SyncNowCommand.RaiseCanExecuteChanged();
+        if (SetProperty(ref _isMultiDevice, snapshot.Identity?.IsMultiDevice == true, nameof(IsMultiDevice)))
+        {
+            RevokeAccountDeviceCommand.RaiseCanExecuteChanged();
+            ExportBackupCommand.RaiseCanExecuteChanged();
+        }
+        if (_canApproveDevices != (snapshot.Identity?.CanApproveDevices == true))
+        {
+            _canApproveDevices = snapshot.Identity?.CanApproveDevices == true;
+            ApproveDeviceLinkCommand.RaiseCanExecuteChanged();
+        }
         IsIdentityReady = snapshot.Identity?.IsReady == true;
-        DisplayName = snapshot.Identity?.DisplayName ?? "Envelope User";
+        if (changedIdentity || IsIdentityReady) DisplayName = snapshot.Identity?.DisplayName ?? "Envelope User";
         IdentityKeyId = snapshot.Identity?.KeyId ?? string.Empty;
         IdentityFingerprint = snapshot.Identity?.Fingerprint ?? string.Empty;
         // Network/status refreshes are not an instruction to discard the user's form.
