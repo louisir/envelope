@@ -567,11 +567,20 @@ pub fn open(
     )
 }
 
+mod groups;
+
 /// JSON commands intentionally never return root private material. The only
 /// private object returned is the freshly generated independent device identity.
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    GroupStep {
+        me: String,
+        actor: String,
+        log: Vec<Value>,
+        action: Option<Value>,
+        now_unix_ms: u64,
+    },
     GenerateDevice {
         display_name: String,
         device_id: String,
@@ -638,6 +647,12 @@ pub fn command(input: &str) -> Result<Value> {
         "multi-device command size limit exceeded"
     );
     match serde_json::from_str::<Command>(input).context("parse multi-device command")? {
+        Command::GroupStep {me,actor,log,action,now_unix_ms} => {
+            if let Some(ref a)=action {
+                ensure!(a["time"].as_u64().is_some_and(|t| t <= now_unix_ms.saturating_add(CLOCK_SKEW_MS)), "future group action");
+            }
+            groups::step(&me,&actor,log,action)
+        }
         Command::GenerateDevice {
             display_name,
             device_id,

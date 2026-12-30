@@ -611,8 +611,9 @@ internal static class HaProtocolVerification
             var nonce = Uri.UnescapeDataString(request.RequestUri!.Query[7..]);
             return Ok(EnvelopeHaProtocol.Serialize(new HaClusterStatus(2, config.ClusterId, "1", "1", "S1", "disk1",
                 nonce, "leader", "normal", "S1", "1", "1", "1", true, "OK", time.ToString(),
-                (time + 5000).ToString(), ["intro"], "test-status")));
+                (time + 5000).ToString(), ["account-devices","intro"], "test-status")));
         }
+        var lookups = 0;
         var calls = 0; var businessCalls = 0; var configCalls = 0; var persisted = 0;
         var signed = new List<JsonElement>();
         using var http = new HttpClient(new TestHandler(async (request, token) =>
@@ -620,6 +621,14 @@ internal static class HaProtocolVerification
             if (request.Method == HttpMethod.Post)
             {
                 signed.Add(EnvelopeHaProtocol.Element(await request.Content!.ReadAsStringAsync(token)));
+                if (request.RequestUri!.AbsolutePath.EndsWith("/devices/lookup"))
+                {
+                    lookups++;
+                    var unavailable = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                        { Content = new StringContent("<html>retry later</html>") };
+                    unavailable.Headers.RetryAfter = new(TimeSpan.FromSeconds(30));
+                    return unavailable;
+                }
                 return ++businessCalls == 1 ? Busy() : Ok("{\"status\":\"ok\"}");
             }
             if (request.RequestUri!.AbsolutePath.EndsWith("config")) { configCalls++; return Ok(EnvelopeHaProtocol.Serialize(config)); }
@@ -634,6 +643,59 @@ internal static class HaProtocolVerification
             signed[1].GetProperty("auth").GetProperty("operation_id").GetString() == "stable-operation" &&
             signed[0].GetProperty("body_b64").GetString() == signed[1].GetProperty("body_b64").GetString(),
             "busy retry preserves idempotent operation and exact body");
+
+        Task<string> Lookup() => client.SendAsync("v2/accounts/devices/lookup", "lookup_device_roster",
+            new { device_key_id = "peer" }, "{}", "actor", Guid.NewGuid().ToString("N"));
+        try { await Lookup(); throw new InvalidOperationException("503 accepted"); }
+        catch (EnvelopeHaServerException ex)
+        {
+            Require(ex.StatusCode == HttpStatusCode.ServiceUnavailable && ex.RetryAfter == TimeSpan.FromSeconds(30)
+                && !ex.CanRediscover, "503 Retry-After takes precedence over roster rediscovery");
+        }
+        try { await Lookup(); throw new InvalidOperationException("cooldown bypassed"); }
+        catch (IOException ex) when (ex is not EnvelopeHaServerException) { }
+        var allowed = await client.SendAsync("v2/intro-sessions/test", "intro_publish",
+            new { session_id = "next" }, "{}", "actor", "next-operation");
+        Require(lookups == 1 && allowed.Contains("ok") && businessCalls == 3 && configCalls == 1,
+            "cooldown spans roster requests only");
+
+        foreach (var seconds in new[] { 1, 30 })
+        {
+            var stores = new List<JsonElement>();
+            var elapsed = new System.Diagnostics.Stopwatch();
+            using var storeHttp = new HttpClient(new TestHandler(async (request, token) =>
+            {
+                if (request.Method == HttpMethod.Get)
+                    return request.RequestUri!.AbsolutePath.EndsWith("config")
+                        ? Ok(EnvelopeHaProtocol.Serialize(config)) : Leader(request);
+                stores.Add(EnvelopeHaProtocol.Element(await request.Content!.ReadAsStringAsync(token)));
+                if (stores.Count > 1)
+                {
+                    elapsed.Stop();
+                    return Ok("{}");
+                }
+                var unavailable = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                    { Content = new StringContent("{\"code\":\"REPLICA_UNAVAILABLE\"}") };
+                unavailable.Headers.RetryAfter = new(TimeSpan.FromSeconds(seconds));
+                elapsed.Start();
+                return unavailable;
+            }));
+            using var storeClient = new EnvelopeHaServerClient(native, new("admin", ["https://primary.test/"]),
+                null, null, (_, _, _) => Task.CompletedTask, storeHttp);
+            try
+            {
+                await storeClient.SendAsync("v2/envelopes", "store_envelope", new { sample = 1 },
+                    "{}", "actor", "store-retry");
+                Require(seconds == 1 && stores.Count == 2 && elapsed.ElapsedMilliseconds >= 990 &&
+                    stores[0].GetProperty("body_b64").GetString() == stores[1].GetProperty("body_b64").GetString() &&
+                    stores[1].GetProperty("auth").GetProperty("operation_id").GetString() == "store-retry", "replica retry deadline and body");
+            }
+            catch (EnvelopeHaServerException ex)
+            {
+                Require(seconds == 30 && ex.RetryAfter == TimeSpan.FromSeconds(30) && stores.Count == 1,
+                    "long replica backoff must not rediscover immediately");
+            }
+        }
 
         var rejected = 0;
         using var busyHttp = new HttpClient(new TestHandler((request, _) => Task.FromResult(
@@ -657,6 +719,41 @@ internal static class HaProtocolVerification
         try { await longClient.DiscoverAsync(); throw new InvalidOperationException("long backoff must return promptly"); }
         catch (IOException) { Require(longRetryCalls == 1, "do not retry before server Retry-After"); }
 
+        foreach (var scenario in new[] { "short skew", "bad status", "large skew" })
+        {
+            var verifier = DispatchProxy.Create<IEnvelopeNativeClient, HaNativeProxy>();
+            var attempts = new Dictionary<string, List<string>>();
+            ((HaNativeProxy)(object)verifier).Dispatch = input =>
+            {
+                var command = EnvelopeHaProtocol.Element(input);
+                if (command.GetProperty("op").GetString() == "verify_config") return command.GetProperty("config");
+                var status = command.GetProperty("status");
+                var nonce = command.GetProperty("nonce").GetString()!;
+                if (!attempts.TryGetValue(nonce, out var seen)) attempts[nonce] = seen = [];
+                seen.Add(status.GetRawText());
+                if (seen.Count == 1 || scenario != "short skew") throw new EnvelopeNativeException("unverified");
+                return status;
+            };
+            using var skewHttp = new HttpClient(new TestHandler(async (request, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("config")) return Ok(EnvelopeHaProtocol.Serialize(config));
+                using var response = Leader(request);
+                var status = EnvelopeHaProtocol.Deserialize<HaClusterStatus>(await response.Content.ReadAsStringAsync());
+                var issued = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (scenario == "large skew" ? 4500 : 1010);
+                return Ok(EnvelopeHaProtocol.Serialize(status with { IssuedAt = issued.ToString() }));
+            }));
+            using var skew = new EnvelopeHaServerClient(verifier, new("admin", ["https://primary.test/"]), null, null,
+                (_, _, _) => Task.CompletedTask, skewHttp);
+            try
+            {
+                var found = await skew.DiscoverAsync();
+                Require(scenario == "short skew" && found.Ready, "only reverified leader may be used");
+            }
+            catch (IOException) when (scenario != "short skew") { }
+            Require(attempts.Count > 0 && attempts.Values.All(v =>
+                v.Count == (scenario == "large skew" ? 1 : 2) && v.Distinct().Count() == 1), scenario);
+        }
+
         var readinessCalls = 0;
         using var readinessHttp = new HttpClient(new TestHandler(async (request, _) =>
         {
@@ -678,11 +775,14 @@ internal static class HaProtocolVerification
 
     private static async Task VerifyLagDiscoveryAsync()
     {
-        foreach (var scenario in new[] { "recover", "recover-three", "recovering-peer", "persistent", "cold", "large-gap", "no-lease",
+        var pending = new Queue<string>(new[] { "recover", "recover-three", "recovering-peer", "persistent", "cold", "large-gap", "no-lease",
                      "no-leader", "no-quorum", "one-node", "zero-term", "peer-disagrees", "peer-role", "peer-mode",
                      "peer-expires", "leader-expires", "changed-config", "invalid", "busy", "early-busy", "early-invalid",
-                     "early-timeout", "early-rollback", "early-degraded", "new-term", "persist-failure" })
+                     "early-timeout", "early-rollback", "early-degraded", "new-term", "persist-failure" });
+        var rescheduled = new HashSet<string>();
+        while (pending.TryDequeue(out var scenario))
         {
+            var probesSent = 0;
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var config = new HaClusterConfig(2, "lag-test", "1", "1",
                 [new("S1", "https://primary.test/", "key1", "disk1"), new("S2", "https://backup.test/", "key2", "disk2")],
@@ -730,6 +830,7 @@ internal static class HaProtocolVerification
                 var nonce = Uri.UnescapeDataString(uri.Query[7..]);
                 var initial = configs == (scenario == "cold" ? 1 : 2);
                 var probe = initial && primary && primaryReads != 0;
+                if (probe) probesSent++;
                 if ((scenario == "busy" && initial && primary && !busySent) || (scenario == "early-busy" && probe))
                 {
                     busySent = true;
@@ -793,13 +894,37 @@ internal static class HaProtocolVerification
             try
             {
                 var status = await work;
-                Require(!failure && status.Ready && client.ActiveBaseUri?.Host ==
-                    (scenario == "new-term" ? "backup.test" : "primary.test"), "unexpected endpoint in " + scenario);
+                var endpoint = scenario == "new-term" ? "backup.test" : "primary.test";
+                var detail = $"{scenario} sent={probesSent} busy={busySent} configs={configs} " +
+                    $"elapsedMs={timer.ElapsedMilliseconds} stages={string.Join(",", traces)}";
+                // The early response fixture is never reached if the scheduler
+                // consumed the probe budget. Verify the actual fallback first.
+                var expectsProbe = scenario is "recover" or "recover-three" or "recovering-peer" or
+                    "early-busy" or "early-invalid" or "early-timeout" or "early-rollback" or
+                    "early-degraded" or "new-term" or "persist-failure";
+                if (expectsProbe && probesSent == 0 && !busySent &&
+                    (traces.Contains("discover_early_skipped") || traces.Contains("discover_early_timeout")))
+                {
+                    Require(status.Ready && client.ActiveBaseUri?.Host == endpoint && configs == 3 &&
+                        traces.Count(x => x == "discover_initial") == 1 &&
+                        traces.Count(x => x == "discover_retry") == 1 && !traces.Contains("discover_early_ready") &&
+                        timer.ElapsedMilliseconds >= 450 && challengeChecks == nonces.Count && !wrongOperation &&
+                        watermarks[^1] == (scenario == "new-term" ? "11" : "10"), "failed fallback " + detail);
+                    Console.WriteLine("[RECOVERED] " + detail);
+                    // A fallback is not evidence of how a received probe response
+                    // was handled. Require a fresh fixture to exercise that path.
+                    Require(rescheduled.Add(scenario), "early fixture not exercised twice: " + detail);
+                    pending.Enqueue(scenario);
+                    continue;
+                }
+                Require(!failure && status.Ready && client.ActiveBaseUri?.Host == endpoint,
+                    "unexpected endpoint in " + detail);
             }
             catch (IOException error)
             {
                 Require(failure && client.ActiveBaseUri is null, "incorrect discovery failure in " + scenario);
-                if (scenario == "early-busy") Require(error.InnerException is EnvelopeHaServerException busy &&
+                if (scenario == "early-busy") Require(probesSent == 1 && busySent &&
+                    error.InnerException is EnvelopeHaServerException busy &&
                     busy.RetryAfter == TimeSpan.FromSeconds(30), "lost early Retry-After");
             }
             var fast = scenario is "recover" or "recover-three" or "recovering-peer";

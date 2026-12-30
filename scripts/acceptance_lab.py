@@ -5,7 +5,7 @@ Identifiers exist only in the local inventory. Reports use logical device IDs.
 """
 import argparse
 import base64
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -24,15 +24,42 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / '.local-secrets' / 'acceptance-lab.json'
 CHINA = timezone(timedelta(hours=8))
-# Include both ends of the *job*, not just its start. Also protect weekends
-# because the scheduler runs daily and workdays can move on holidays.
+# Include both ends of the job. LG uses the local attendance calendar.
 EXCLUSIONS = {'U-A': ((465, 555), (1065, 1215)),   # 07:45-09:15, 17:45-20:15
-              'V-A': ((1410, 600),)}               # 23:30-10:00 next day
+              'V-A': ()}  # Queue admission and live reservation checks still apply.
+MOTOROLA_QUEUE_SINCE = datetime(2026, 12, 28, 23, 0, tzinfo=CHINA)
 LABELS = ('U-A', 'V-A', 'U-W', 'V-W')
 
 
 class Blocked(Exception):
     pass
+
+
+# Snapshot of the attendance project's offline_workday calendar. No network,
+# external executable or ADB access during time checks. Keep historical
+# reservations unchanged before the workday policy took effect.
+_LG_HOLIDAYS_2027 = {
+    date(2027, month, day)
+    for month, first, last in ((1, 1, 3), (2, 5, 13), (4, 3, 5), (5, 1, 5),
+                               (6, 9, 9), (9, 15, 15), (10, 1, 7))
+    for day in range(first, last + 1)
+}
+_LG_MAKEUP_2027 = {date(2027, m, d) for m, d in ((1, 31), (2, 14), (5, 8), (9, 26), (10, 9))}
+
+
+def lg_workday(day):
+    if day < date(2026, 12, 26):
+        return True
+    if day.year == 2026:
+        return day.weekday() < 5
+    if day.year == 2027:
+        return day in _LG_MAKEUP_2027 or (day.weekday() < 5 and day not in _LG_HOLIDAYS_2027)
+    # Keep the time slot reserved if the next year's schedule is unavailable.
+    try:
+        from chinese_calendar import is_workday
+        return is_workday(day) is not False
+    except (ImportError, NotImplementedError):
+        return True
 
 
 def allowed(device, now, seconds):
@@ -46,13 +73,20 @@ def allowed(device, now, seconds):
     cutoff = midnight.replace(year=2026, month=12, day=20, hour=22)
     if start < cutoff + timedelta(hours=2) and end > cutoff:
         return False
-    for left, right in EXCLUSIONS[device]:
-        for day in (-1, 0, 1):
+    windows = EXCLUSIONS[device]
+    if device == 'V-A' and start < MOTOROLA_QUEUE_SINCE:
+        # Preserve results of schedule checks on historical evidence.
+        windows = ((1410, 600),)
+        end = min(end, MOTOROLA_QUEUE_SINCE)
+    for left, right in windows:
+        for day in range(-1, (end.date() - start.date()).days + 1):
             lo = midnight + timedelta(days=day, minutes=left)
             hi = midnight + timedelta(days=day + (right <= left), minutes=right)
             if device == 'U-A' and (left, right) == (1065, 1215) and lo.date() == cutoff.date():
                 continue
             if start < hi and end > lo:
+                if device == 'U-A' and not lg_workday(lo.date()):
+                    continue
                 return False
     return True
 

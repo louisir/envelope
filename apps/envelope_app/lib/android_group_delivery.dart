@@ -142,6 +142,44 @@ Future<void> verifyInboundGroupControl(
   }
 }
 
+// A new invitee receives an owner-signed snapshot, never a copy of the
+// owner's local trust decisions. Existing devices still enforce epoch + 1.
+bool validLaterGroupInvite(AndroidGroupRecord group,
+    Iterable<AndroidGroupMemberRecord> members, Map proposal, String recipient) {
+  final added = proposal['invited_key_ids'];
+  final owner = group.ownerKeyId;
+  if (proposal['type'] != 'group_invite' || proposal['actor_key_id'] != owner ||
+      group.epoch <= 1 || !group.isActive || group.name.trim().isEmpty ||
+      group.createdAtUnixMs <= 0 || group.createdAtUnixMs > group.updatedAtUnixMs ||
+      group.updatedAtUnixMs != proposal['created_at_unix_ms'] ||
+      added is! List || !added.contains(recipient)) {
+    return false;
+  }
+  final keys = added.toSet();
+  if (keys.length != added.length ||
+      androidGroupShouldAutoDissolveForMembers(members.where((m) => !keys.contains(m.keyId)))) {
+    return false;
+  }
+  final trust = group.policy == AndroidGroupPolicy.consensus
+      ? AndroidGroupTrustState.consensusPending : AndroidGroupTrustState.inviter;
+  for (final m in members) {
+    if (m.keyId == owner) {
+      if (!m.isOwner || !m.isActive || m.invitedByKeyId != null ||
+          m.joinedAtUnixMs != group.createdAtUnixMs) {
+        return false;
+      }
+    } else if (m.invitedByKeyId != owner) {
+      return false;
+    }
+    if (keys.remove(m.keyId) && (m.isOwner || !m.isPending ||
+        m.joinedAtUnixMs != null || m.updatedAtUnixMs != group.updatedAtUnixMs ||
+        m.trustState != trust)) {
+      return false;
+    }
+  }
+  return keys.isEmpty;
+}
+
 Future<void> _validateGroupTransition(
   Transaction txn,
   AndroidGroupRecord group,
@@ -224,6 +262,8 @@ Future<void> _validateGroupTransition(
       row['key_id'] as String: AndroidGroupMemberRecord.fromJson(row),
   };
   final creating = groups.isEmpty;
+  final laterInvite = creating && inbound &&
+      validLaterGroupInvite(group, proposed.values, proposal, recipient);
   final before = prior[actor];
   final after = proposed[actor];
   final removed = type == 'member_removed' ? proposal['target_key_id'] : null;
@@ -233,7 +273,7 @@ Future<void> _validateGroupTransition(
   if (creating) {
     if (prior.isNotEmpty ||
         type != 'group_invite' ||
-        group.epoch != 1 ||
+        (group.epoch != 1 && !laterInvite) ||
         actor != owner ||
         after?.isActive != true ||
         !group.isActive ||
@@ -338,7 +378,7 @@ Future<void> _validateGroupTransition(
     final old = prior[key];
     if (old == null) {
       if (type != 'group_invite' ||
-          (key != owner && (!next.isPending || next.invitedByKeyId != owner))) {
+          (!laterInvite && key != owner && (!next.isPending || next.invitedByKeyId != owner))) {
         reject();
       }
     } else {

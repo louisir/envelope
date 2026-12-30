@@ -28,7 +28,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            EnsureMultiDeviceFeatureAvailable("群组离线密封");
+            if (HasMultiDeviceAccount) return await SealDevicePackageAsync(groupId,text,null,cancellationToken).ConfigureAwait(false);
             var identity = RequireIdentity();
             var (group, members, recipients) = RequireOfflineGroupRecipientsCore(groupId, identity.KeyId);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -109,7 +109,13 @@ public sealed partial class EnvelopeClientEngine
         string mime = "application/octet-stream",
         CancellationToken cancellationToken = default)
     {
-        EnsureMultiDeviceFeatureAvailable("群组离线密封");
+        if (HasMultiDeviceAccount)
+        {
+            var file = await ReadDeviceFileAsync(sourcePath,mime,cancellationToken).ConfigureAwait(false);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try { return await SealDevicePackageAsync(groupId,"文件："+file.Name,file,cancellationToken).ConfigureAwait(false); }
+            finally { _gate.Release(); }
+        }
         var source = new FileInfo(sourcePath);
         if (!source.Exists) throw new FileNotFoundException("待密封文件不存在。", sourcePath);
         var estimatedChunkCount = source.Length == 0

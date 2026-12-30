@@ -45,6 +45,7 @@ internal static class DeliveryReliabilityVerification
             await VerifyP2pBundleFinalityAsync(root, native, alice, bob);
             await VerifyPendingRecipientUnionAsync(root, native, alice, bob, carol);
             await VerifyMailboxPoisonPolicyAndPruningAsync(root);
+            await VerifyMailboxThresholdsAsync(root);
             await VerifyUnknownMailboxSenderAcknowledgedAsync(root, native, alice);
             await VerifyKnownSenderMalformedPageAcknowledgedAsync(root, native, alice, bob);
             await VerifyDeferredCausalMailboxQueueAsync(root, native, alice, bob, carol);
@@ -191,6 +192,29 @@ internal static class DeliveryReliabilityVerification
         var duplicate = await receiver.ImportEnvelopeAsync(text.OpaqueEnvelopeBase64, alice.KeyId);
         Require(duplicate.Duplicate && beforeMessages == receiver.State.Messages.Count,
             "mailbox/P2P duplicate shares durable business dedup key");
+        var copy = Path.Combine(root, "same-text.envelope");
+        await File.WriteAllTextAsync(copy, text.OpaqueEnvelopeBase64);
+        var original = receiver.State.Messages.Single(m => m.EnvelopeId == text.EnvelopeId);
+        var offline = await receiver.OpenOfflineEnvelopeFileAsync(copy);
+        Require(offline.Duplicate && !original.IsRead &&
+                receiver.State.Messages.Single(m => m.EnvelopeId == text.EnvelopeId) == original,
+            "file replay cannot replace unread P2P message");
+        Equal(1, await receiver.MarkConversationReadAsync(original.ConversationId), "read once");
+        // Use a separate store snapshot so the original listener can receive the subsequent file.
+        var reopenedStore = new MemoryStateStore(receiverStore.Snapshot);
+        await using (var reopened = Engine(native, reopenedStore, Paths(root, "ha-p2p-replay")))
+        {
+            await reopened.InitializeAsync();
+            var fromFile = await reopened.OpenOfflineEnvelopeFileAsync(copy);
+            var fromMailbox = await reopened.ImportEnvelopeAsync(text.OpaqueEnvelopeBase64, alice.KeyId);
+            Require(fromFile.Duplicate && fromMailbox.Duplicate && reopened.State.Messages.Count == beforeMessages &&
+                    reopened.State.Messages.Single(m => m.EnvelopeId == text.EnvelopeId).IsRead &&
+                    reopened.State.RecipientResultOutbox.Single(r => r.EnvelopeId == text.EnvelopeId)
+                        .SignedResultJson == receivedResult.SignedResultJson &&
+                    await reopened.MarkConversationReadAsync(original.ConversationId) == 0,
+                "reloaded offline/mailbox replay must preserve read status and receipt");
+        }
+        Console.WriteLine("[PASS] Windows P2P text, mailbox import and offline file replay before and after state reload");
         var source = Path.Combine(root, "ha-p2p-source.bin");
         if (Environment.GetEnvironmentVariable("ENVELOPE_HA_LARGE_FILE_CHECK") == "1")
         {
@@ -430,6 +454,76 @@ internal static class DeliveryReliabilityVerification
         Equal(3, engine.State.PendingEnvelopes.Count, "retry preserves all pending children");
         store.FailNextSave();
         Equal(0, await engine.RetryPendingAsync(), "an idle retry pass respects backoff without writing the encrypted state");
+    }
+
+    private static async Task VerifyMailboxThresholdsAsync(string root)
+    {
+        // Fixed time separates the exact retention boundary from real startup latency.
+        const long now = 1800000000000;
+        const long cutoff = now - 7L * 86400000;
+        const int mib = 1024 * 1024;
+        var empty = new WindowsClientState();
+        empty.Validate();
+        await using var engine = Engine(new EnvelopeNativeClient(), new MemoryStateStore(empty),
+            Paths(root, "thresholds"));
+        await engine.InitializeAsync();
+        var queue = engine.State.DeferredMailboxEnvelopes;
+        var rejected = engine.State.MailboxQuarantine;
+        void Prune()
+        {
+            foreach (var name in new[] { "PruneMailboxQuarantineCore", "PruneDeferredMailboxCore" })
+            {
+                var method = typeof(EnvelopeClientEngine).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new MissingMethodException(name);
+                method.Invoke(engine, new object[] { now });
+            }
+        }
+        static DeferredMailboxEnvelopeRecord Pending(int index, int size, long at = now) =>
+            new($"d{index:0000}", "sender", "AQID", "missing_prerequisite", "waiting", size, at, now);
+        static MailboxQuarantineRecord Rejected(int index, long at = now) =>
+            new($"q{index:0000}", "sender", "invalid_payload", "metadata", "00", 4, at);
+
+        foreach (var delta in new[] { -1, 0, 1 })
+        {
+            rejected.Clear();
+            queue.Clear();
+            for (var i = 1000 + delta - 1; i >= 0; --i) rejected.Add(Rejected(i));
+            Prune();
+            Equal(Math.Min(1000, 1000 + delta), rejected.Count, "quarantine count");
+            Equal(delta <= 0, rejected.Any(r => r.EnvelopeId == "q0000"), "quarantine tie break");
+            rejected.Clear();
+            for (var i = 256 + delta - 1; i >= 0; --i) queue.Add(Pending(i, 4));
+            Prune();
+            Equal(Math.Min(256, 256 + delta), queue.Count, "deferred count");
+            Equal(delta <= 0, queue.Any(r => r.EnvelopeId == "d0000"), "deferred tie break");
+
+            queue.Clear();
+            rejected.Clear();
+            queue.Add(Pending(0, 12 * mib + delta));
+            Prune();
+            Equal(delta > 0 ? 0 : 1, queue.Count, "individual size");
+            if (delta > 0) Equal("deferred_metadata_invalid", rejected.Single().ReasonCode, "size");
+            queue.Clear();
+            rejected.Clear();
+            for (var i = 0; i < 5; ++i) queue.Add(Pending(i, 12 * mib));
+            queue.Add(Pending(5, 4 * mib + delta));
+            Prune();
+            Equal(delta > 0 ? 5 : 6, queue.Count, "total size");
+            if (delta > 0)
+            {
+                Equal("deferred_capacity_evicted", rejected.Single().ReasonCode, "total");
+                Equal("d0000", rejected.Single().EnvelopeId, "oldest");
+            }
+
+            queue.Clear();
+            rejected.Clear();
+            rejected.Add(Rejected(0, cutoff - delta));
+            queue.Add(Pending(0, 4, cutoff - delta));
+            Prune();
+            Equal(delta > 0 ? 0 : 1, queue.Count, "seven-day boundary");
+            Equal(delta > 0 ? "d0000" : "q0000", rejected.Single().EnvelopeId, "quarantine age");
+            if (delta > 0) Equal("deferred_expired", rejected.Single().ReasonCode, "age");
+        }
     }
 
     private static async Task VerifyMailboxPoisonPolicyAndPruningAsync(string root)
@@ -1384,6 +1478,18 @@ internal static class DeliveryReliabilityVerification
         await engine.InitializeAsync();
         await File.WriteAllBytesAsync(transferPartial, [4]);
 
+        var replacement = native.RecoverIdentity("Bob", bobPhrase);
+        await engine.ImportContactAsync(native.ContactFromIdentity(replacement.IdentityJson));
+        var oldPending = await engine.SendTextAsync(replacement.KeyId, "before replacement");
+        await ExpectAsync<InvalidOperationException>(
+            () => engine.RestoreIdentityAsync("Bob", bobPhrase.Value, replaceExisting: false),
+            "a valid phrase alone cannot replace an existing identity");
+        Require(engine.State.Identity?.KeyId == alice.KeyId &&
+                engine.State.PendingEnvelopes.Any(p => p.EnvelopeId == oldPending.EnvelopeId) &&
+                engine.State.Messages.Any(m => m.EnvelopeId == oldPending.EnvelopeId) &&
+                File.Exists(received) && File.Exists(sealedFile),
+            "declining replacement leaves the old account and pending work intact");
+
         store.FailNextSave();
         await ExpectAsync<IOException>(
             () => engine.RestoreIdentityAsync("Bob", bobPhrase.Value, replaceExisting: true),
@@ -1412,6 +1518,9 @@ internal static class DeliveryReliabilityVerification
         }
 
         var bob = await engine.RestoreIdentityAsync("Bob", bobPhrase.Value, replaceExisting: true);
+        Require(bob.KeyId == replacement.KeyId && engine.State.PendingEnvelopes.Count == 0 &&
+                engine.State.Messages.Count == 0 && engine.State.Contacts.Count == 0,
+            "confirmed replacement does not carry old pending work into the new account");
         Require(bob.KeyId != alice.KeyId, "identity replacement succeeds after plaintext cleanup becomes possible");
         Require(!File.Exists(received) && !File.Exists(sealedFile) &&
                 !File.Exists(transferPart) && !File.Exists(transferPartial),

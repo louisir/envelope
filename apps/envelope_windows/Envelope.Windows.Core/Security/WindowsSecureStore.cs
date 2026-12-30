@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Envelope.Windows.Core.Diagnostics;
 using Envelope.Windows.Core.Domain;
@@ -66,6 +67,7 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _disposed;
+    private bool _checkedInterruptedWrite;
 
     // Retain a byte count only. A 32 MiB hint for a larger state forces an
     // extra copy and scrub on every save. Bound the initial rent, not the
@@ -73,6 +75,29 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
     internal int ClientStateBufferHint { get; private set; } = 16 * 1024;
     internal static int NextClientStateBufferHint(int plaintextBytes) =>
         Math.Min(plaintextBytes, 64 * 1024 * 1024);
+
+    // The historical hint stays small, including after restarting with a
+    // large vault. Size a single save from the payloads still in this state.
+    // These strings are already materialized. No file length, declared file
+    // size or unauthenticated metadata can request a large preallocation.
+    internal int ClientStateCapacity(WindowsClientState state)
+    {
+        const int mib = 1024 * 1024;
+        const int maxCapacity = 512 * mib;
+        long payload = 0;
+        foreach (var pending in state.PendingEnvelopes)
+        {
+            payload += pending.EnvelopeBase64?.Length ?? 0;
+            if (payload >= maxCapacity) return maxCapacity;
+        }
+        if (payload <= 64 * mib) return ClientStateBufferHint;
+
+        // Allow for message records and delivery receipts, then reuse the
+        // same wiped array for the outer base64 envelope. VaultBuffer still
+        // grows normally if there is more history than the estimate covers.
+        var estimate = payload + Math.Max(8L * mib, payload / 16);
+        return (int)Math.Min(maxCapacity, (estimate + 2) / 3 * 4 + 256);
+    }
 
     private static bool IsClientStateSlot<T>(string normalizedName) =>
         typeof(T) == typeof(WindowsClientState) && normalizedName == SecureStateSlots.WindowsClientState;
@@ -538,9 +563,9 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
 
             key = await LoadMasterKeyUnlockedAsync(createIfMissing: false, cancellationToken)
                 .ConfigureAwait(false);
-            var nonce = Convert.FromBase64String(envelope.Nonce);
-            var tag = Convert.FromBase64String(envelope.Tag);
-            var ciphertext = Convert.FromBase64String(envelope.Ciphertext);
+            var nonce = envelope.Nonce;
+            var tag = envelope.Tag;
+            var ciphertext = envelope.Ciphertext;
             plaintext = new byte[ciphertext.Length];
             using (var aes = new AesGcm(key, TagLength))
             {
@@ -612,7 +637,8 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
                 .ConfigureAwait(false);
             if (timing is not null) timing.PrepareUs = timing.Mark();
             var options = clientState ? ClientStateWriteOptions : JsonOptions;
-            using var buffer = new VaultBuffer(clientState ? ClientStateBufferHint : 1024);
+            using var buffer = new VaultBuffer(clientState && state is WindowsClientState client
+                ? ClientStateCapacity(client) : 1024);
             using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = options.Encoder }))
                 JsonSerializer.Serialize(writer, state, options);
             var length = buffer.WrittenMemory.Length;
@@ -646,22 +672,26 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
                 // v1 JSON. Slice the ciphertext to its exact length, since
                 // the rental may be larger than the authenticated payload.
                 buffer.Reset(checked(Base64.GetMaxEncodedToUtf8Length(length) + 256));
-                var envelope = new EncryptedStateWriteEnvelope(EnvelopeVersion, Algorithm, nonce, tag, ciphertext);
-                using var writer = new Utf8JsonWriter(buffer);
-                JsonSerializer.Serialize(writer, envelope, JsonOptions);
+                WriteEnvelope(buffer, nonce, tag, ciphertext);
             }
             if (timing is not null)
             {
                 timing.EncodeUs = timing.Mark();
                 timing.FileBytes = buffer.WrittenMemory.Length;
             }
+            var target = GetStatePath(normalizedName);
             _ = await WriteAtomicAsync(
-                    GetStatePath(normalizedName),
+                    target,
                     buffer.WrittenMemory,
                     overwrite: true,
                     cancellationToken,
                     timing)
                 .ConfigureAwait(false);
+            if (!_checkedInterruptedWrite && normalizedName == SecureStateSlots.WindowsClientState)
+            {
+                _checkedInterruptedWrite = true;
+                CollectInterruptedWrites(target);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -764,6 +794,40 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
         }
     }
 
+    // Run once, only after a successful replacement of this client's state.
+    // A writer may close its stream just before rename. Exclusive access
+    // alone does not prove the writer has gone away.
+    internal static void CollectInterruptedWrites(string target)
+    {
+        var prefix = $".{Path.GetFileName(target)}.writer-";
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(Path.GetDirectoryName(target)!, prefix + "*.tmp"))
+            {
+                var name = Path.GetFileName(file);
+                if (!name.StartsWith(prefix, StringComparison.Ordinal) || !name.EndsWith(".tmp", StringComparison.Ordinal))
+                    continue;
+                var parts = name[prefix.Length..^4].Split('.');
+                if (parts.Length != 2 || !Guid.TryParseExact(parts[1], "N", out _) ||
+                    !int.TryParse(parts[0], out var pid) || pid <= 0 || pid.ToString() != parts[0] ||
+                    pid == Environment.ProcessId) continue;
+                try
+                {
+                    using var owner = System.Diagnostics.Process.GetProcessById(pid);
+                    continue; // Includes PID reuse. Leave ambiguous files alone.
+                }
+                catch (ArgumentException) { } // No such process.
+                if (!File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint))
+                    File.Delete(file);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or
+            System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
+        {
+            // Cleanup must never change the outcome of a committed write.
+        }
+    }
+
     private static async Task<bool> WriteAtomicAsync(
         string targetPath,
         ReadOnlyMemory<byte> bytes,
@@ -776,7 +840,9 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
         Directory.CreateDirectory(directory);
         var temporaryPath = Path.Combine(
             directory,
-            $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
+            overwrite
+                ? $".{Path.GetFileName(targetPath)}.writer-{Environment.ProcessId}.{Guid.NewGuid():N}.tmp"
+                : $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
         try
         {
             await using (var stream = new FileStream(temporaryPath, new FileStreamOptions
@@ -827,6 +893,34 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
         }
     }
 
+    private static void WriteEnvelope(VaultBuffer buffer, byte[] nonce, byte[] tag,
+        ReadOnlyMemory<byte> ciphertext)
+    {
+        if (ciphertext.Length <= 16 * 1024 * 1024)
+        {
+            using var writer = new Utf8JsonWriter(buffer);
+            JsonSerializer.Serialize(writer,
+                new EncryptedStateWriteEnvelope(EnvelopeVersion, Algorithm, nonce, tag, ciphertext), JsonOptions);
+            return;
+        }
+
+        // Encode into the final buffer. Utf8JsonWriter's base64 scratch can
+        // otherwise hold another power-of-two-sized copy of the entire vault.
+        var empty = JsonSerializer.SerializeToUtf8Bytes(
+            new EncryptedStateWriteEnvelope(EnvelopeVersion, Algorithm, nonce, tag, ReadOnlyMemory<byte>.Empty),
+            JsonOptions);
+        if (!empty.AsSpan().EndsWith("\"ciphertext\":\"\"}"u8))
+            throw new InvalidDataException("Unexpected vault envelope layout.");
+        var header = empty.AsSpan(0, empty.Length - 2);
+        var output = buffer.GetSpan(checked(empty.Length + Base64.GetMaxEncodedToUtf8Length(ciphertext.Length)));
+        header.CopyTo(output);
+        var status = Base64.EncodeToUtf8(ciphertext.Span, output[header.Length..], out var consumed, out var written);
+        if (status != System.Buffers.OperationStatus.Done || consumed != ciphertext.Length)
+            throw new InvalidDataException("Vault encoding did not complete.");
+        empty.AsSpan(header.Length).CopyTo(output[(header.Length + written)..]);
+        buffer.Advance(checked(empty.Length + written));
+    }
+
     private static void ValidateEnvelope(
         EncryptedStateEnvelope envelope,
         string stateName)
@@ -838,21 +932,10 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
                 $"Encrypted state '{stateName}' uses an unsupported envelope format.");
         }
 
-        try
-        {
-            if (Convert.FromBase64String(envelope.Nonce).Length != NonceLength ||
-                Convert.FromBase64String(envelope.Tag).Length != TagLength)
-            {
-                throw new SecureStoreException(
-                    $"Encrypted state '{stateName}' has invalid AES-GCM parameters.");
-            }
-        }
-        catch (FormatException error)
-        {
+        if (envelope.Nonce?.Length != NonceLength || envelope.Tag?.Length != TagLength ||
+            envelope.Ciphertext is not { Length: > 0 })
             throw new SecureStoreException(
-                $"Encrypted state '{stateName}' has invalid base64 fields.",
-                error);
-        }
+                $"Encrypted state '{stateName}' has invalid AES-GCM parameters.");
     }
 
     private static byte[] GetAdditionalAuthenticatedData(string stateName) =>
@@ -913,9 +996,36 @@ public sealed class WindowsSecureStore : IWindowsSecureStore, IDisposable
     private sealed record EncryptedStateEnvelope(
         int Version,
         string Algorithm,
-        string Nonce,
-        string Tag,
-        string Ciphertext);
+        byte[] Nonce,
+        byte[] Tag,
+        [property: JsonConverter(typeof(VaultCiphertextConverter))] byte[] Ciphertext);
+
+    // The standard reader rents a power-of-two buffer for the decoded bytes
+    // and then copies them. On repeated full reads, those rentals can occupy
+    // hundreds of MiB per continuation thread. Decode our large v1 strings
+    // straight into the final array. Keep the existing reader for escaped
+    // legacy JSON, multi-segment input and ordinary small values.
+    private sealed class VaultCiphertextConverter : JsonConverter<byte[]>
+    {
+        public override byte[] Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+        {
+            if (reader.TokenType != JsonTokenType.String) throw new JsonException("Expected ciphertext.");
+            if (reader.HasValueSequence || reader.ValueIsEscaped || reader.ValueSpan.Length <= 16 * 1024 * 1024)
+                return reader.GetBytesFromBase64();
+
+            var encoded = reader.ValueSpan;
+            if (encoded.Length % 4 != 0) throw new JsonException("Invalid ciphertext length.");
+            var padding = encoded[^1] != '=' ? 0 : encoded[^2] == '=' ? 2 : 1;
+            var bytes = GC.AllocateUninitializedArray<byte>(encoded.Length / 4 * 3 - padding);
+            var status = Base64.DecodeFromUtf8(encoded, bytes, out var consumed, out var written);
+            if (status != System.Buffers.OperationStatus.Done || consumed != encoded.Length || written != bytes.Length)
+                throw new JsonException("Invalid ciphertext encoding.");
+            return bytes;
+        }
+
+        public override void Write(Utf8JsonWriter writer, byte[] value, JsonSerializerOptions options) =>
+            writer.WriteBase64StringValue(value);
+    }
 
     private sealed record EncryptedStateWriteEnvelope(
         int Version,

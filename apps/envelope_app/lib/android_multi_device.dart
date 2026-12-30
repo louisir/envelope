@@ -148,7 +148,14 @@ void validateMultiDeviceApplicationEvent(
   Set<String>? authorizedContactAuthors,
 }) {
   final payload = multiDeviceMap(event['payload']);
-  if (event['event_kind'] == 'chat_text') {
+  if(event['event_kind']=='account_group_v1'){
+    final action=multiDeviceMap(payload['action']);
+    final pair=[event['sender_account_id'] as String,localAccountId]..sort();
+    if(action['actor']!=event['sender_account_id']||action['id']!=event['logical_message_id']||
+        event['recipient_account_id']!=localAccountId||event['conversation_id']!='account:${pair.join(':')}'){
+      throw const AndroidMultiDeviceRejected('invalid_group_actor','Invalid group recipient or author');
+    }
+  } else if (event['event_kind'] == 'chat_text' || event['event_kind']=='chat_file') {
     final text = payload['text'];
     final peer = payload['peer_account_contact'];
     final accounts = [

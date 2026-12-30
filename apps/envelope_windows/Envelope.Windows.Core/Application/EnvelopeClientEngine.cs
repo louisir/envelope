@@ -1135,6 +1135,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         _state.InboundFileChunks.ToArray(),
         _state.RecipientResultOutbox.ToArray(),
         _state.MultiDeviceAccount?.AppliedEvents.ToArray(),
+        _state.MultiDeviceAccount?.FileHeaders.ToArray(),
+        _state.MultiDeviceAccount?.FileParts.ToDictionary(x => x.Key, x => new Dictionary<int,string>(x.Value)),
         _state.MultiDeviceAccount?.EarlyReadIds.ToArray(),
         _state.MultiDeviceAccount?.ContactStamps.ToArray(),
         _state.MultiDeviceAccount?.ContactClock,
@@ -1163,6 +1165,11 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         if (_state.MultiDeviceAccount is { } account)
         {
             account.AppliedEvents.Clear();
+            account.FileHeaders.Clear();
+            account.FileParts.Clear();
+            foreach (var kv in snapshot.FileHeaders ?? []) account.FileHeaders[kv.Key] = kv.Value;
+            if (snapshot.FileParts is not null)
+                foreach (var kv in snapshot.FileParts) account.FileParts[kv.Key] = kv.Value;
             account.EarlyReadIds.Clear();
             account.EarlyReadIds.UnionWith(snapshot.EarlyReadIds ?? []);
             foreach (var item in snapshot.AppliedEvents ?? []) account.AppliedEvents[item.Key] = item.Value;
@@ -1225,6 +1232,8 @@ public sealed partial class EnvelopeClientEngine : IAsyncDisposable
         IReadOnlyList<InboundFileChunkRecord> Chunks,
         IReadOnlyList<HaRecipientResultDescriptor> RecipientResults,
         IReadOnlyList<KeyValuePair<string, string>>? AppliedEvents,
+        IReadOnlyList<KeyValuePair<string,string>>? FileHeaders,
+        Dictionary<string,Dictionary<int,string>>? FileParts,
         IReadOnlyList<string>? EarlyReadIds,
         IReadOnlyList<KeyValuePair<string, MultiDeviceContactStamp>>? ContactStamps,
         ulong? ContactClock,

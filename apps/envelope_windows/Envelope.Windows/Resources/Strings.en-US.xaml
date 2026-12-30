@@ -51,9 +51,9 @@
     <sys:String x:Key="About.Source">Source code</sys:String>
     <sys:String x:Key="About.License">AGPL-3.0 license</sys:String>
     <sys:String x:Key="About.PrincipleTitle">Security principles</sys:String>
-    <sys:String x:Key="About.Principle1">Keys and recovery phrases are never uploaded to sync services.</sys:String>
+    <sys:String x:Key="About.Principle1">Private keys and recovery phrases stay off the sync service. The project has not been independently audited and makes no claim of forward secrecy or post-compromise security.</sys:String>
     <sys:String x:Key="About.Principle2">Verify contact fingerprints through a trusted channel.</sys:String>
-    <sys:String x:Key="About.Principle3">Local backups omit recovery phrases and chat history.</sys:String>
+    <sys:String x:Key="About.Principle3">Backups omit recovery phrases. Encrypted archives for linked accounts include local chat history.</sys:String>
 
     <sys:String x:Key="Contacts.Title">Contacts</sys:String>
     <sys:String x:Key="Contacts.Subtitle">Contacts and groups are signed communication entry points</sys:String>
@@ -141,7 +141,7 @@
     <sys:String x:Key="Settings.Title">Settings</sys:String>
     <sys:String x:Key="Settings.Subtitle">Identity, security, sync, backup, and diagnostics</sys:String>
     <sys:String x:Key="Settings.Devices">Account devices</sys:String>
-    <sys:String x:Key="Settings.DevicesHelp">Windows keeps its own device key and can send and receive private text chats while the phone is off. Contacts and text sync are available; groups, files, and history import are pending.</sys:String>
+    <sys:String x:Key="Settings.DevicesHelp">After linking, Windows can send and receive direct messages, group messages and files even when your phone is off. Import prior chats from an encrypted archive of the same account.</sys:String>
     <sys:String x:Key="Settings.LinkRequest">Create device link request</sys:String>
     <sys:String x:Key="Settings.LinkComplete">Import link completion</sys:String>
     <sys:String x:Key="Settings.LinkApprove">Approve another device</sys:String>
@@ -188,7 +188,7 @@
     <sys:String x:Key="Settings.AutoSyncText">Automatically sync new messages, delivery state, and the current receive route.</sys:String>
     <sys:String x:Key="Settings.SyncEntry">Relay matrix entry</sys:String>
     <sys:String x:Key="Settings.SyncEntryHint">Domain or IP, for example envelope.example.com</sys:String>
-    <sys:String x:Key="Settings.MultiDeviceBackup">Local backups are unavailable for multi-device accounts. Keep the 24-word recovery phrase offline. Recovery adds a new device without restoring local chat history.</sys:String>
+    <sys:String x:Key="Settings.MultiDeviceBackup">Back up local direct and group chats, files and contacts in an encrypted archive. Verify members’ fingerprints again on a new device for verified groups. Link or recover the account, then enter its 24 words to import. The exporting device must remain authorized. Attachments up to 64 MiB in total.</sys:String>
     <sys:String x:Key="Settings.ManagedRelay">Using the high-availability relay configuration included with the app.</sys:String>
     <sys:String x:Key="Settings.SaveSync">Save sync entry</sys:String>
     <sys:String x:Key="Settings.SyncNow">Sync now</sys:String>

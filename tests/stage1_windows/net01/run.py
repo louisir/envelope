@@ -39,6 +39,10 @@ CASES = ('mailbox', 'direct', 'route', 'ackloss', 'recovery')
 LOOP = '127.0.0.1'
 
 
+class CpuLoad(RuntimeError):
+    """A complete capacity check found sustained CPU contention."""
+
+
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
@@ -196,7 +200,8 @@ class Batch:
                 cpu = psutil.cpu_percent(1)
         self.log('guard',dict(at=dt.datetime.now(lab.CHINA).isoformat(),phase=phase,readings=counts,cpu=cpu))
         require(all(r['margin_bytes'] > 256*1024**2 for r in counts.values()),'space')
-        require(phase=='end' or cpu < 85,'cpu load')
+        if phase != 'end' and not cpu < 85:
+            raise CpuLoad('cpu load')
         return True
 
     def once(self, vm, label, mode, name, key):
@@ -380,7 +385,10 @@ try {{ $client.ConnectAsync('{live.HOST}',{probe}).Wait(3500) | Out-Null
                     batch.run_case(case)
         finally:
             if proc.poll() is None:
-                write_new(folder/'stop.tmp',dict(ids=batch.ids))
+                inventory=dict(ids=batch.ids)
+                if hasattr(batch,'direct_bindings'):
+                    inventory['direct']=list(batch.direct_bindings.values())
+                write_new(folder/'stop.tmp',inventory)
                 (folder/'stop.tmp').rename(folder/'stop.json')
             output = proc.communicate(timeout=170)[0].decode('utf8','replace')
             (batch.out/'relay.log').write_text(output.replace(str(folder),'[tmp]'),encoding='utf8')
@@ -389,7 +397,9 @@ try {{ $client.ConnectAsync('{live.HOST}',{probe}).Wait(3500) | Out-Null
                 write_new(batch.out/'host-inventory.json',lab.read(folder/'relay-done.json'))
     require(proc.returncode==0 and '1 passed; 0 failed;' in output,'host inventory')
     audit = lab.read(folder/'relay-done.json')
-    require(audit['verified'] and audit['ids']==batch.ids and audit['result_guards_verified']==len(batch.ids),'audit')
+    direct=set(getattr(batch,'direct_bindings',{}))
+    require(audit['verified'] and audit['ids']==batch.ids and set(audit.get('direct_ids',[]))==direct
+            and audit['result_guards_verified']==len(batch.ids)+len(direct),'audit')
     write_new(batch.out/'audit.json',audit)
 
 

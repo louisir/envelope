@@ -357,6 +357,8 @@ async fn final_device_gate_rejects_prevalidated_requests_after_revocation_commit
     ] {
         ensure!(check_request_devices(&store, &route_request, &bad, NOW).await.is_err());
     }
+    let pull_request = auth(&w.0.public.key_id, RequestKind::PullMailbox);
+    check_request_devices(&store, &pull_request, b"{}", NOW).await?;
     let result_request = auth(&w.0.public.key_id, RequestKind::RecordResult);
     check_request_devices(&store, &store_request, &mail_body, NOW).await?;
     check_request_devices(&store, &route_request, &route_body, NOW).await?;
@@ -370,6 +372,14 @@ async fn final_device_gate_rejects_prevalidated_requests_after_revocation_commit
         2,
         vec![w.1.device_id.clone()],
     );
+    let change = PublishDeviceRosterBody {
+        roster: revoked.clone(),
+        expected_version: 1.into(),
+    };
+    for linked in [&a.0.public, &w.0.public] {
+        let result = prepare_roster(&store, &change, linked, NOW).await;
+        ensure!(matches!(result, Err(ref e) if e.to_string().contains("roster owner mismatch")));
+    }
     apply(
         &store,
         prepare_roster(
@@ -402,6 +412,12 @@ async fn final_device_gate_rejects_prevalidated_requests_after_revocation_commit
             .is_err(),
         "revoked recipient passed final result-inbox gate"
     );
+    ensure!(
+        check_request_devices(&store, &pull_request, b"{}", NOW).await.is_err(),
+        "revoked recipient passed final pull gate"
+    );
+    let active_pull = auth(&a.0.public.key_id, RequestKind::PullMailbox);
+    check_request_devices(&store, &active_pull, b"{}", NOW).await?;
     let refresh = auth(&a.0.public.key_id, RequestKind::RegisterRoute);
     let stale = make_route(&a.0, &a.1.device_id, 1)?;
     ensure!(check_request_devices(&store, &refresh, &stale, NOW).await.is_err());

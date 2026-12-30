@@ -5,10 +5,38 @@ internal static class Program
     public static async Task<int> Main(string[] args)
     {
         Core.Networking.EnvelopeP2pTransport.LoopbackOnlyForVerification = true;
+        if (args is ["--verify-group-budget"])
+        {
+            await GroupBudgetVerification.RunAsync();
+            return 0;
+        }
+        if (args is ["--verify-mailbox-capacity"])
+        {
+            await MailboxCapacityVerification.RunAsync();
+            return 0;
+        }
+        if (args is ["--verify-portable"])
+        {
+            await PortableRecoveryVerification.RunAsync();
+            return 0;
+        }
         if (args is ["--verify-read-interop"])
         {
             await MultiDeviceAccountVerification.RunReadInteropAsync();
             return 0;
+        }
+        if (args is ["--verify-offline-size", var mib])
+        {
+            try
+            {
+                await OfflineSizeVerification.RunAsync(int.Parse(mib));
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"[FAIL] {error}");
+                return 1;
+            }
         }
         if (args is ["--verify-groups"])
         {
@@ -26,6 +54,11 @@ internal static class Program
         if (args is ["--verify-vault"])
         {
             await VaultWriteVerification.RunAsync();
+            return 0;
+        }
+        if (args is ["--verify-vault-pending"])
+        {
+            await VaultWriteVerification.VerifyPendingWritesAsync();
             return 0;
         }
         if (args is ["--verify-vault-sizing", var previousCore])

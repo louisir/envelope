@@ -341,11 +341,12 @@ class AndroidRelayHaStore {
     final logical = row['logical_message_id'];
     final peers = await txn.rawQuery(
       '''
-      SELECT child.delivery_state, child.storage_state
+      SELECT child.recipient_key_id, child.delivery_state, child.storage_state, message.conversation_id
       FROM relay_ha_outbox child
       JOIN messages message ON message.envelope_id = child.logical_message_id
       JOIN metadata owner ON owner.key = 'multi-device-recipient:' || child.recipient_key_id
-        AND owner.value = message.peer_key_id
+        AND ((message.conversation_id LIKE 'grp-%' AND owner.value != message.peer_key_id)
+             OR (message.conversation_id NOT LIKE 'grp-%' AND owner.value = message.peer_key_id))
       WHERE child.sender_key_id = ? AND child.logical_message_id = ?
         AND message.direction = 'outgoing'
     ''',
@@ -355,7 +356,12 @@ class AndroidRelayHaStore {
     final live = peers.where(
       (peer) => !const ['expired', 'rejected'].contains(peer['delivery_state']),
     );
-    final status = peers.any((peer) => peer['delivery_state'] == 'delivered')
+    final complete = (peers.first['conversation_id'] as String).startsWith('grp-')
+        ? peers.every((row)=>row['delivery_state']=='delivered')
+        : peers.map((row)=>row['recipient_key_id']).toSet().any(
+      (id) => peers.where((row)=>row['recipient_key_id']==id)
+          .every((row)=>row['delivery_state']=='delivered'));
+    final status = complete
         ? AndroidDeliveryStatus.sent
         : live.isEmpty
         ? peers.every((peer) => peer['delivery_state'] == 'rejected')
@@ -437,6 +443,7 @@ class AndroidRelayHaStore {
     await _db.transaction((txn) async {
       final rows = await txn.query(
         'relay_ha_outbox',
+        columns: _outboxMetadataColumns,
         where: _identityWhere,
         whereArgs: _identity(receipt),
         limit: 1,
@@ -495,6 +502,12 @@ class AndroidRelayHaStore {
     await _db.transaction((txn) async {
       final rows = await txn.query(
         'relay_ha_outbox',
+        columns: const [
+          ..._outboxMetadataColumns,
+          'result_sequence',
+          'result_id',
+          'result_evidence_json',
+        ],
         where: _identityWhere,
         whereArgs: _identity(result),
         limit: 1,
@@ -695,7 +708,37 @@ class AndroidRelayHaStore {
             'value': batch.last['cursor_position'].toString(),
           }, conflictAlgorithm: ConflictAlgorithm.replace);
         }
-        return batch;
+        // Older clients stored lower-case local rejection labels. Repair
+        // only an unsigned, unsubmitted descriptor with a matching identity.
+        final ready = batch.toList();
+        for (var i = 0; i < ready.length; i++) {
+          final row = ready[i];
+          if (row['outcome'] != 'rejected' || row['signed_result_json'] != null ||
+              row['submitted_result_id'] != null) {
+            continue;
+          }
+          final descriptor = _json(row['descriptor_json']);
+          final code = descriptor['reason_code'];
+          if (code is! String || !RegExp(r'^[a-z0-9_]{1,64}$').hasMatch(code) ||
+              code == code.toUpperCase()) {
+            continue;
+          }
+          _validateDescriptor(descriptor);
+          for (final key in const [
+            'sender_key_id', 'recipient_key_id', 'envelope_id', 'envelope_sha256',
+            'result_id', 'result_sequence', 'outcome',
+          ]) {
+            if (descriptor[key] != row[key]) {
+              throw const FormatException('Mismatched rejection descriptor');
+            }
+          }
+          descriptor['reason_code'] = code.toUpperCase();
+          final update = {'descriptor_json': jsonEncode(descriptor)};
+          await txn.update('relay_ha_result_outbox', update,
+              where: _identityWhere, whereArgs: _identity(row));
+          ready[i] = {...row, ...update};
+        }
+        return ready;
       });
 
   Future<void> blockConflictingResult(
@@ -748,6 +791,27 @@ class AndroidRelayHaStore {
     required String envelopeBase64,
     required String transferId,
     required int receivedAt,
+  }) => _db.transaction((txn) => recordDeviceFilePart(
+    txn,
+    senderKeyId: senderKeyId,
+    recipientKeyId: recipientKeyId,
+    envelopeId: envelopeId,
+    envelopeBase64: envelopeBase64,
+    transferId: transferId,
+    receivedAt: receivedAt,
+  ));
+
+  /// Device files pass the verified completion state from the current SQL
+  /// transaction. Legacy transfers use their persisted manifest and chunks.
+  static Future<void> recordDeviceFilePart(
+    Transaction txn, {
+    required String senderKeyId,
+    required String recipientKeyId,
+    required String envelopeId,
+    required String envelopeBase64,
+    required String transferId,
+    required int receivedAt,
+    bool? complete,
   }) async {
     final hash = base64Url
         .encode(
@@ -756,34 +820,34 @@ class AndroidRelayHaStore {
               .bytes,
         )
         .replaceAll('=', '');
-    await _db.transaction((txn) async {
-      final identity = [senderKeyId, recipientKeyId, envelopeId];
-      final old = await txn.query(
-        'relay_ha_file_parts',
-        where: _identityWhere,
-        whereArgs: identity,
-        limit: 1,
-      );
-      if (old.isNotEmpty &&
-          (old.single['envelope_sha256'] != hash ||
-              old.single['transfer_id'] != transferId)) {
-        throw const FormatException('File part HA ID_CONFLICT');
-      }
-      await txn.insert('relay_ha_file_parts', {
-        'sender_key_id': senderKeyId,
-        'recipient_key_id': recipientKeyId,
-        'envelope_id': envelopeId,
-        'envelope_sha256': hash,
-        'transfer_id': transferId,
-        'received_at': receivedAt,
-      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    final identity = [senderKeyId, recipientKeyId, envelopeId];
+    final old = await txn.query(
+      'relay_ha_file_parts',
+      where: _identityWhere,
+      whereArgs: identity,
+      limit: 1,
+    );
+    if (old.isNotEmpty &&
+        (old.single['envelope_sha256'] != hash ||
+            old.single['transfer_id'] != transferId)) {
+      throw const FormatException('File part HA ID_CONFLICT');
+    }
+    await txn.insert('relay_ha_file_parts', {
+      'sender_key_id': senderKeyId,
+      'recipient_key_id': recipientKeyId,
+      'envelope_id': envelopeId,
+      'envelope_sha256': hash,
+      'transfer_id': transferId,
+      'received_at': receivedAt,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    if (complete == null) {
       final transfers = await txn.query(
         'file_transfers',
         where: 'transfer_id = ?',
         whereArgs: [transferId],
         limit: 1,
       );
-      var complete = false;
+      complete = false;
       if (transfers.isNotEmpty && transfers.single['status'] == 'received') {
         final messages = await txn.query(
           'messages',
@@ -806,90 +870,90 @@ class AndroidRelayHaStore {
               transfers.single['manifest_envelope_id'] != envelopeId)) {
         throw const FormatException('File part has no persisted business data');
       }
-      final parts = complete
-          ? await txn.query(
-              'relay_ha_file_parts',
-              where:
-                  'sender_key_id = ? AND recipient_key_id = ? AND transfer_id = ?',
-              whereArgs: [senderKeyId, recipientKeyId, transferId],
+    }
+    final parts = complete
+        ? await txn.query(
+            'relay_ha_file_parts',
+            where:
+                'sender_key_id = ? AND recipient_key_id = ? AND transfer_id = ?',
+            whereArgs: [senderKeyId, recipientKeyId, transferId],
+          )
+        : await txn.query(
+            'relay_ha_file_parts',
+            where: _identityWhere,
+            whereArgs: identity,
+          );
+    for (final part in parts) {
+      final existing = await txn.query(
+        'relay_ha_result_outbox',
+        where: _identityWhere,
+        whereArgs: _identity(part),
+        limit: 1,
+      );
+      final outcome = complete ? 'delivered' : 'deferred';
+      if (existing.isNotEmpty && existing.single['outcome'] == outcome) {
+        continue;
+      }
+      if (existing.isNotEmpty && existing.single['outcome'] != 'deferred') {
+        continue;
+      }
+      final result = <String, Object?>{
+        'version': 2,
+        for (final key in [
+          'sender_key_id',
+          'recipient_key_id',
+          'envelope_id',
+          'envelope_sha256',
+        ])
+          key: part[key],
+        'outcome': outcome,
+        'reason_code': complete ? '' : 'FILE_INCOMPLETE',
+        'received_at': (complete ? receivedAt : part['received_at'])
+            .toString(),
+        'result_id': base64Url
+            .encode(
+              sha256
+                  .convert(
+                    utf8.encode(
+                      jsonEncode([
+                        senderKeyId,
+                        recipientKeyId,
+                        part['envelope_id'],
+                        part['envelope_sha256'],
+                        outcome,
+                      ]),
+                    ),
+                  )
+                  .bytes,
             )
-          : await txn.query(
-              'relay_ha_file_parts',
-              where: _identityWhere,
-              whereArgs: identity,
-            );
-      for (final part in parts) {
-        final existing = await txn.query(
+            .replaceAll('=', ''),
+        'result_sequence': complete ? '2' : '1',
+      };
+      final row = <String, Object?>{
+        for (final key in [
+          'sender_key_id',
+          'recipient_key_id',
+          'envelope_id',
+          'envelope_sha256',
+          'result_id',
+          'result_sequence',
+          'outcome',
+        ])
+          key: result[key],
+        'descriptor_json': jsonEncode(result),
+        'signed_result_json': null,
+      };
+      if (existing.isEmpty) {
+        await txn.insert('relay_ha_result_outbox', row);
+      } else {
+        await txn.update(
           'relay_ha_result_outbox',
+          row,
           where: _identityWhere,
           whereArgs: _identity(part),
-          limit: 1,
         );
-        final outcome = complete ? 'delivered' : 'deferred';
-        if (existing.isNotEmpty && existing.single['outcome'] == outcome) {
-          continue;
-        }
-        if (existing.isNotEmpty && existing.single['outcome'] != 'deferred') {
-          continue;
-        }
-        final result = <String, Object?>{
-          'version': 2,
-          for (final key in [
-            'sender_key_id',
-            'recipient_key_id',
-            'envelope_id',
-            'envelope_sha256',
-          ])
-            key: part[key],
-          'outcome': outcome,
-          'reason_code': complete ? '' : 'FILE_INCOMPLETE',
-          'received_at': (complete ? receivedAt : part['received_at'])
-              .toString(),
-          'result_id': base64Url
-              .encode(
-                sha256
-                    .convert(
-                      utf8.encode(
-                        jsonEncode([
-                          senderKeyId,
-                          recipientKeyId,
-                          part['envelope_id'],
-                          part['envelope_sha256'],
-                          outcome,
-                        ]),
-                      ),
-                    )
-                    .bytes,
-              )
-              .replaceAll('=', ''),
-          'result_sequence': complete ? '2' : '1',
-        };
-        final row = <String, Object?>{
-          for (final key in [
-            'sender_key_id',
-            'recipient_key_id',
-            'envelope_id',
-            'envelope_sha256',
-            'result_id',
-            'result_sequence',
-            'outcome',
-          ])
-            key: result[key],
-          'descriptor_json': jsonEncode(result),
-          'signed_result_json': null,
-        };
-        if (existing.isEmpty) {
-          await txn.insert('relay_ha_result_outbox', row);
-        } else {
-          await txn.update(
-            'relay_ha_result_outbox',
-            row,
-            where: _identityWhere,
-            whereArgs: _identity(part),
-          );
-        }
       }
-    });
+    }
   }
 
   Future<String?> mailboxCursor(String recipientKeyId) async {

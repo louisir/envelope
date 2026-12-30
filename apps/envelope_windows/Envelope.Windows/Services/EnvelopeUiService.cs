@@ -221,7 +221,7 @@ public sealed class EnvelopeUiService(
                 case UiAction.SendMessage:
                     // Multi-device accounts support private chat only. Queue
                     // SendText directly so a background sync sees it waiting.
-                    var sendToGroup = !engine.HasMultiDeviceAccount && await engine.ReadStateAsync(
+                    var sendToGroup = await engine.ReadStateAsync(
                         state => state.Groups.Any(item => item.GroupId == request.ContextId),
                         cancellationToken).ConfigureAwait(false);
                     if (sendToGroup)
@@ -383,7 +383,11 @@ public sealed class EnvelopeUiService(
                     Inform("本地备份完成", $"身份自加密备份已写入：\n{data}");
                     break;
                 case UiAction.RestoreBackup:
-                    throw new NotSupportedException("当前多设备版本使用恢复词添加新设备或导入绑定完成包；旧身份格式备份尚未接入。");
+                    if (!engine.HasMultiDeviceAccount) throw new InvalidOperationException("请先绑定或恢复账户。");
+                    var history = PickFile("Encrypted history (*.json)|*.json");
+                    if (history is null || !Confirm("导入加密归档", "仅合并同账户的缺失历史，保留本机授权和已有记录。是否继续？")) return Cancelled();
+                    await engine.RestoreLocalBackupAsync(request.Text ?? "", history, cancellationToken).ConfigureAwait(false);
+                    break;
                 case UiAction.SaveSyncEntry:
                     var currentSettings = await engine.ReadStateAsync(
                         state => state.Settings,
@@ -483,7 +487,7 @@ public sealed class EnvelopeUiService(
             {
                 Group = group,
                 Self = state.GroupMembers.FirstOrDefault(member =>
-                    member.GroupId == group.GroupId && member.KeyId == state.Identity?.KeyId),
+                    member.GroupId == group.GroupId && member.KeyId == (state.MultiDeviceAccount?.AccountKeyId ?? state.Identity?.KeyId)),
             })
             .Where(item => item.Self?.Status == GroupMemberStatus.Pending &&
                            !string.IsNullOrWhiteSpace(item.Self.InvitedByKeyId))
@@ -588,7 +592,7 @@ public sealed class EnvelopeUiService(
                     item.HumanVerified,
                     0,
                     0)).ToArray();
-                return (Group: group, Members: members, Contacts: contacts, SelfKeyId: state.Identity?.KeyId ?? string.Empty);
+                return (Group: group, Members: members, Contacts: contacts, SelfKeyId: state.MultiDeviceAccount?.AccountKeyId ?? state.Identity?.KeyId ?? string.Empty);
             }, cancellationToken).ConfigureAwait(false);
 
             var action = Application.Current.Dispatcher.Invoke(() =>
@@ -717,7 +721,7 @@ public sealed class EnvelopeUiService(
             changed = true;
         }
 
-        if (!initial.MultiDevice && settings.AutoBackupIntervalHours > 0)
+        if (settings.AutoBackupIntervalHours > 0)
         {
             var lastBackup = settings.AutoBackupLastAtUnixMs is > 0
                 ? DateTimeOffset.FromUnixTimeMilliseconds(settings.AutoBackupLastAtUnixMs.Value)
@@ -727,8 +731,16 @@ public sealed class EnvelopeUiService(
             {
                 try
                 {
-                    await engine.ExportLocalBackupAsync(cancellationToken).ConfigureAwait(false);
-                    changed = true;
+                    if (initial.MultiDevice)
+                    {
+                        var archive = await engine.RunDueAccountBackupAsync(cancellationToken).ConfigureAwait(false);
+                        changed |= archive is not null;
+                    }
+                    else
+                    {
+                        await engine.ExportLocalBackupAsync(cancellationToken).ConfigureAwait(false);
+                        changed = true;
+                    }
                 }
                 catch (Exception error) when (error is not OperationCanceledException)
                 {

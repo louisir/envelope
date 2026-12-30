@@ -25,6 +25,16 @@ pub const LEASE_TTL_SECONDS: i64 = 15;
 pub const MAX_CONTROL_VALUE_BYTES: usize = 16 * 1024;
 pub const MAX_TRANSACTION_BYTES: usize = 128 * 1024;
 pub const MAX_TRANSACTION_OPERATIONS: usize = 64;
+// Only transport exhaustion is replayable. A quota, authorization or CAS
+// rejection must never enter the recipient-result retry path.
+#[derive(Debug)]
+pub(super) struct RpcExhausted;
+impl std::fmt::Display for RpcExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("all available etcd endpoints failed within the RPC deadline")
+    }
+}
+
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const ENDPOINT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -70,7 +80,7 @@ impl EndpointPool {
             }
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("etcd RPC deadline exceeded")))
-            .context("all available etcd endpoints failed within the RPC deadline")
+            .context(RpcExhausted)
     }
     async fn revoke(&self, lease_id: i64) -> Result<()> {
         match self.call(|mut client| async move { client.lease_revoke(lease_id).await }).await {

@@ -53,6 +53,8 @@ pub(super) fn observe_receipts(router: axum::Router, node: &str) -> axum::Router
 #[serde(deny_unknown_fields)]
 struct Stop {
     ids: Vec<String>,
+    #[serde(default)]
+    direct: Vec<EnvelopeBinding>,
 }
 
 fn save(dir: &Path, name: &str, data: Value) -> Result<()> {
@@ -101,23 +103,27 @@ fn output(path: PathBuf) -> Result<PathBuf> {
 async fn audit(
     node: &HttpNode,
     expected: &BTreeSet<String>,
+    rejected: &BTreeSet<String>,
+    direct: &[EnvelopeBinding],
     config: &ClusterConfigV2,
+    observed: &BTreeMap<String, u64>,
 ) -> Result<BTreeMap<String, Value>> {
     let store = &node.coordinator.store;
     // Reconciliation retains the last signed result even after both durable
     // copies have applied it. Match every guard, including its signed body.
     let mut guards = node.coordinator.control.read_prefix("result_inbox").await?;
     ensure!(
-        guards.len() == expected.len(),
+        guards.len() == expected.len() + direct.len(),
         "result guard inventory mismatch"
     );
     let mut inventory = BTreeMap::new();
     let rows = store.objects_by_kind("mailbox", "", 1000).await?;
     let receipts = store.objects_by_kind("recipient_result", "", 1000).await?;
     ensure!(
-        rows.len() == expected.len() && receipts.len() == expected.len(),
+        rows.len() == expected.len() && receipts.len() == expected.len() + direct.len(),
         "mailbox or receipt inventory mismatch"
     );
+    let mut deliveries = Vec::new();
     for row in rows {
         let mail: MailRecord = serde_json::from_slice(&row.value)?;
         let binding = &mail.binding;
@@ -128,16 +134,34 @@ async fn audit(
                 && !mail.expired,
             "unexpected, pending or expired mailbox entry"
         );
-        let result = mail.result.as_ref().context("missing signed result")?;
+        let result = mail.result.context("missing signed result")?;
+        deliveries.push((mail.binding, result, json!([row.version, sha256_b64(&row.value)])));
+    }
+    // A direct recipient can upload its signed result on the next sync
+    // without any mailbox payload ever existing. Verify against the sender's
+    // original binding, with the same guard and signature checks as mail.
+    for binding in direct {
+        let key = business::detached_result_key(&business::mail_key(binding)?);
+        let row = receipts.iter().find(|r| r.key == key && r.terminal)
+            .context("missing uploaded direct result")?;
+        let entry: business::ResultRecord = serde_json::from_slice(&row.value)?;
+        deliveries.push((binding.clone(), entry.result, Value::Null));
+    }
+    for (binding, result, stored) in &deliveries {
+        let key = business::mail_key(binding)?;
+        let required = if rejected.contains(&binding.envelope_id) {
+            RecipientOutcome::Rejected
+        } else {
+            RecipientOutcome::Delivered
+        };
         ensure!(
-            result.outcome == RecipientOutcome::Delivered
-                && result.received_at.0 < binding.not_after.0,
-            "not a delivered result before expiry"
+            result.outcome == required && result.received_at.0 < binding.not_after.0,
+            "unexpected recipient result or late result"
         );
         let contact = business::contact(store, &binding.recipient_key_id).await?;
         result.verify(&contact, binding)?;
         let guard = guards
-            .remove(&format!("result_inbox/{}", row.key))
+            .remove(&format!("result_inbox/{key}"))
             .context("missing result guard")?;
         let fields: Value = serde_json::from_slice(&guard.value)?;
         let body = fields["body_json"]
@@ -145,12 +169,17 @@ async fn audit(
             .context("missing guard body")?
             .as_bytes();
         let auth: RequestAuth = serde_json::from_value(fields["auth"].clone())?;
+        // This is a historical check of an already accepted request. Use the
+        // first server-side observation of these exact bytes, never a timestamp
+        // supplied by the client. Unobserved guards still require freshness now.
+        let guard_hash = sha256_b64(&guard.value);
+        let observed_at = observed.get(&guard_hash).copied().unwrap_or_else(now_ms);
         auth.verify(
             &contact,
             config,
             RequestKind::RecordResult,
             body,
-            now_ms(),
+            observed_at,
             300_000,
         )?;
         let proof: RecordResultBody = serde_json::from_slice(body)?;
@@ -162,7 +191,7 @@ async fn audit(
                 && fields["contact"] == json!(contact),
             "result guard differs from signed mailbox record"
         );
-        let receipt_key = business::detached_result_key(&row.key);
+        let receipt_key = business::detached_result_key(&key);
         let receipt = receipts
             .iter()
             .find(|r| r.key == receipt_key && r.terminal)
@@ -173,9 +202,8 @@ async fn audit(
             "detached receipt differs from the signed mailbox record"
         );
         let summary = json!([
-            sha256_b64(&guard.value),
-            row.version,
-            sha256_b64(&row.value),
+            guard_hash,
+            stored,
             receipt.version,
             sha256_b64(&receipt.value)
         ]);
@@ -264,22 +292,41 @@ async fn serve(dir: &Path) -> Result<()> {
         json!({"s1_url":s1.url, "config":config, "admin_public":admin.public.signing_public}),
     )?;
     let stop = dir.join("stop.json");
+    let timed = env::var("ENVELOPE_GROUP_LAB").as_deref() == Ok("four")
+        && env::var("ENVELOPE_D4_AUDIT").as_deref() == Ok("1");
+    let mut observed = BTreeMap::new();
+    let mut last_scan = std::time::Instant::now();
     while !stop.try_exists()? {
+        if timed && last_scan.elapsed() >= Duration::from_secs(30) {
+            let entries = s1.coordinator.control.read_prefix("result_inbox").await?;
+            let at = now_ms();
+            for entry in entries.values() {
+                observed.entry(sha256_b64(&entry.value)).or_insert(at);
+            }
+            last_scan = std::time::Instant::now();
+        }
         tokio::time::sleep(Duration::from_millis(75)).await;
     }
     ensure!(
         fs::symlink_metadata(&stop)?.is_file() && stop.metadata()?.len() <= 131072,
         "unexpected stop file"
     );
-    let Stop { ids } = serde_json::from_slice(&fs::read(&stop)?)?;
+    let Stop { ids, direct } = serde_json::from_slice(&fs::read(&stop)?)?;
     let expected: BTreeSet<_> = ids.iter().cloned().collect();
+    let direct_ids: BTreeSet<_> = direct.iter().map(|b| b.envelope_id.clone()).collect();
+    ensure!(
+        (direct.is_empty() || env::var("ENVELOPE_GROUP_LAB").as_deref() == Ok("four"))
+            && direct_ids.len() == direct.len() && expected.is_disjoint(&direct_ids)
+            && direct.len() + ids.len() < 1000,
+        "invalid direct inventory"
+    );
     ensure!(
         expected.len() == ids.len() && ids.len() < 1000 && ids.iter().all(|id| !id.is_empty()),
         "invalid planned envelope set"
     );
     let head = finish_replication(&s1, &s2).await?;
     ensure!(
-        !ids.is_empty() || head == 0,
+        !ids.is_empty() || !direct.is_empty() || head == 0,
         "zero-send probe requires empty cluster"
     );
     ensure!(
@@ -290,8 +337,19 @@ async fn serve(dir: &Path) -> Result<()> {
             .is_empty(),
         "pending staged work at close"
     );
-    let a = audit(&s1, &expected, &config).await?;
-    let b = audit(&s2, &expected, &config).await?;
+    if timed {
+        save(&dir, "guard-times.json", json!(observed))?;
+    }
+    // Explicit four-device unknown-sender case. The first two messages target
+    // two devices each. All other tests still require only delivered results.
+    let rejected = if env::var("ENVELOPE_UNKNOWN_FIRST_FOUR").as_deref() == Ok("1") {
+        ensure!(timed && ids.len() == 22 && direct.is_empty(), "unknown-sender fixture");
+        ids.iter().take(4).cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let a = audit(&s1, &expected, &rejected, &direct, &config, &observed).await?;
+    let b = audit(&s2, &expected, &rejected, &direct, &config, &observed).await?;
     ensure!(
         a == b && head == finish_replication(&s1, &s2).await?,
         "replica state changed"
@@ -302,7 +360,7 @@ async fn serve(dir: &Path) -> Result<()> {
     save(
         dir,
         "relay-done.json",
-        json!({"ids":ids, "head":head, "verified":true, "result_guards_verified":a.len()}),
+        json!({"ids":ids, "direct_ids":direct_ids, "head":head, "verified":true, "result_guards_verified":a.len()}),
     )
 }
 
@@ -316,7 +374,15 @@ async fn host() -> Result<()> {
         return Ok(());
     }
     let dir = output(PathBuf::from(path))?;
-    tokio::time::timeout(Duration::from_secs(160), serve(&dir))
+    // One isolated group run includes several rounds of membership changes
+    // and reopening all four clients before the final replica audit.
+    let seconds = match env::var("ENVELOPE_GROUP_LAB").as_deref() {
+        // MD-18 keeps the private relay live while one client is out for 30 minutes.
+        Ok("four") if env::var("ENVELOPE_D4_BACKLOG").as_deref() == Ok("120") => 2700,
+        Ok("four") => 1500,
+        _ => 160,
+    };
+    tokio::time::timeout(Duration::from_secs(seconds), serve(&dir))
         .await
         .context("interop deadline exceeded")?
 }

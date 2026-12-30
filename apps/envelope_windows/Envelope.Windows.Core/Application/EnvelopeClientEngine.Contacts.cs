@@ -109,6 +109,20 @@ public sealed partial class EnvelopeClientEngine
         }
     }
 
+    // Classify the error only. Never accept or save a contact based on shape.
+    private static bool LooksLikeIntro(string json)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            var root = document.RootElement;
+            return root.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                   root.TryGetProperty("contact", out _) && root.TryGetProperty("device_id", out _) &&
+                   root.TryGetProperty("capabilities", out _);
+        }
+        catch (System.Text.Json.JsonException) { return false; }
+    }
+
     private (ContactSummary Summary, string? DeviceId, string? P2pTicket) ParseContactOrIntro(
         string contactOrIntroJson)
     {
@@ -116,9 +130,17 @@ public sealed partial class EnvelopeClientEngine
         {
             return (_native.ParseContact(contactOrIntroJson), null, null);
         }
+        // Only single-device accounts accept a legacy introduction. On a
+        // multi-device account preserve the contact validation failure instead
+        // of reporting a normal malformed contact as an unsupported feature.
         catch (EnvelopeNativeException)
         {
-            EnsureMultiDeviceFeatureAvailable("旧版互加邀请");
+            if (_state.MultiDeviceAccount is not null)
+            {
+                if (LooksLikeIntro(contactOrIntroJson))
+                    throw new NotSupportedException("多设备账户不支持旧版互加邀请。请使用对方的账户联系人资料。");
+                throw;
+            }
             var bundle = _native.VerifyIntroBundle(contactOrIntroJson);
             return (_native.ParseContact(bundle.ContactJson), bundle.DeviceId, bundle.P2pTicket);
         }

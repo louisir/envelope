@@ -239,7 +239,7 @@
 
     <section id="identity">
       <h2>2. 身份和本地备份 / Identity and Local Backup</h2>
-      <div class="notice">单活跃终端：一个身份当前只能选择一个活跃消息终端。迁移到 Windows 或另一台手机时，先备份并停止旧端收发，在新端恢复并核对 Key ID；这不是多端同时在线同步。<span class="en" lang="en">One active endpoint: an identity currently has one active messaging endpoint. Before moving to Windows or another phone, back up and stop messaging on the old endpoint, restore on the new one, and verify the Key ID. This is not simultaneous multi-device synchronization.</span></div>
+      <p class="notice">先确认账户类型。旧版单设备身份只保留一个活跃终端，迁移前先备份并停止旧端收发。多设备账户为每台已授权设备分配独立密钥。绑定后可以独立收发，完整旧历史需另行导入。<span class="en" lang="en">Check your account type. A legacy single-device identity uses one active endpoint. Back up and stop the old endpoint before migration. Linked devices use independent keys and can send and receive independently. Import an archive separately to restore prior history.</span></p>
 
       <div class="grid">
         <div class="card">
@@ -266,14 +266,15 @@
         <span class="en" lang="en">The real-user recovery flow is recovery phrase plus local backup file. The 24-word phrase recovers the same cryptographic identity; contacts, groups, sync service entry, and auto-backup settings come from the local backup.</span>
       </div>
       <h3>本地备份 / Local Backup</h3>
-      <p>设置页的“本地备份”位于“我的身份”之后、“安全”之前。新备份使用当前本机身份给自己加密，会导出显示名、身份 key id、同步服务入口、联系人、群组、群成员和自动备份策略；不会保存恢复词。本地备份当前不包含聊天记录，也不包含 received / sealed 文件缓存。</p>
-      <p class="en" lang="en">Local Backup in Settings appears after My Identity and before Security. New backups are self-encrypted with the current local identity and export display name, identity key id, sync service entry, contacts, groups, group members, and auto-backup settings; the recovery phrase is not stored. Local backups currently do not include chat history or received / sealed file cache.</p>
+      <p class="notice">多设备账户的加密归档包含导出端已有的私聊、群聊、联系人和可用附件。附件合计上限为 64 MiB。请先补收完整文件，保管好 24 个恢复词。新端绑定或恢复同一账户后，再用恢复词导入归档。核实消息和附件后再撤销旧设备，已撤销设备导出的归档不会被接受。验证群成员需在新端重新核对指纹。<span class="en" lang="en">Linked-account archives contain the exporting device’s direct and group chats, contacts and available attachments up to 64 MiB in total. Finish receiving files first. Keep your 24 words separately. Link or recover the same account and use the words to import the archive. Check messages and attachments before revoking the old device. Archives from revoked devices are rejected. Verify group member fingerprints again on the new device.</span></p>
+      <p>旧版单设备身份设置页的“本地备份”位于“我的身份”之后、“安全”之前。新备份使用当前本机身份给自己加密，会导出显示名、身份 key id、同步服务入口、联系人、群组、群成员和自动备份策略；不会保存恢复词。本地备份当前不包含聊天记录，也不包含 received / sealed 文件缓存。</p>
+      <p class="en" lang="en">For legacy single-device identities, Local Backup in Settings appears after My Identity and before Security. New backups are self-encrypted with the current local identity and export display name, identity key id, sync service entry, contacts, groups, group members, and auto-backup settings; the recovery phrase is not stored. Local backups currently do not include chat history or received / sealed file cache.</p>
       <ol>
         <li>点击“导出本地备份”，备份文件保存到 <code>Download/Envelope/backups</code>。导出不需要再次输入恢复词。<span class="en" lang="en">Tap Export Local Backup. The backup is saved to <code>Download/Envelope/backups</code>. Export does not require entering the recovery phrase again.</span></li>
         <li>自动备份可以设置为关闭、每 6 小时、每 12 小时、每天或每 72 小时检查一次，并可保留最近 3 / 7 / 14 / 30 个备份。<span class="en" lang="en">Auto backup can be set to off, every 6 hours, every 12 hours, daily, or every 72 hours, and can keep the latest 3 / 7 / 14 / 30 backups.</span></li>
         <li>自动备份在 App 打开或回到前台时检查是否到期；到期后写入 <code>Download/Envelope/backups</code>。<span class="en" lang="en">Auto backup checks whether a backup is due when the app is open or resumes to foreground; due backups are written to <code>Download/Envelope/backups</code>.</span></li>
         <li>恢复时先输入匹配的 24 词，再点击“用恢复词从本地备份恢复”并选择备份文件。<span class="en" lang="en">To restore, enter the matching 24-word phrase first, then tap Restore from phrase and local backup and choose the backup file.</span></li>
-        <li>新版 v2 备份和旧版 24 词加密 v1 备份都可以导入。<span class="en" lang="en">Both current v2 backups and legacy v1 backups encrypted with the 24-word phrase can be imported.</span></li>
+        <li>单设备身份的新版 v2 备份和旧版 24 词加密 v1 备份都可以导入。<span class="en" lang="en">For single-device identities, both current v2 backups and legacy v1 backups encrypted with the 24-word phrase can be imported.</span></li>
       </ol>
     </section>
 
@@ -377,6 +378,8 @@
       <h2>7. 密封和拆封 / Sealing and Opening</h2>
       <p>密封是离线转交能力：发送方选择一位联系人或一个群组，把文本或文件密封成离线信封文件，然后通过邮箱、网盘、U 盘等外部工具或渠道转交。单聊信封只有该联系人能打开；群组文件使用 <code>ENVELOPE_GROUP_STREAM_V1</code>，为每位符合策略的活跃成员写入独立密文，因此文件大小会随收件人数增加。外部工具或渠道只负责搬运密文。</p>
       <p class="en" lang="en">Sealing is an offline transfer capability: the sender selects one contact or group and seals text or a file into an offline envelope file, then transfers it through external tools or channels such as email, cloud drive, or USB drive. A one-to-one envelope can be opened only by that contact. A group file uses <code>ENVELOPE_GROUP_STREAM_V1</code> and writes independent ciphertext for every policy-eligible active member, so its size grows with recipient count. External tools only carry ciphertext.</p>
+      <p>单设备身份的流式密封需要足够的存储空间。Android 导入旧版单体信封时，整个信封最多 32 MiB。多设备账户的单个源文件最多 64 MiB，群发还受加密后总大小限制。</p>
+      <p class="en" lang="en">Single-device streaming requires sufficient storage. Android accepts legacy single-block envelopes up to 32 MiB in total. Linked accounts accept source files up to 64 MiB each. Group transfers also have a limit on total encrypted size.</p>
       <div class="grid">
         <div class="card">
           <h3>发送方密封 / Sender Seals</h3>
@@ -439,7 +442,7 @@
       <p>Android 系统和厂商文件权限策略可能不同。App 会优先用默认应用打开文件；如果系统拒绝，会退回到保存路径或提示错误。</p>
       <p class="en" lang="en">Android system and vendor file-permission policies may differ. The app first tries the default application; if the system rejects it, the app falls back to the saved path or shows an error.</p>
     </section>
-    <p class="notice">项目仍为 MVP，尚未完成独立安全审计。恢复词和系统解锁凭据不要发送给他人。<span class="en" lang="en">The project remains an MVP without an independent security audit. Do not send your recovery phrase or system unlock credentials to others.</span></p>
+    <p class="notice">本项目尚未经过独立安全审计，不承诺前向保密或入侵后安全性。请勿向他人提供恢复词、私钥或系统解锁凭据。<span class="en" lang="en">The project has not undergone an independent security audit. It makes no claim of forward secrecy or post-compromise security. Never share recovery words, private keys or system unlock credentials.</span></p>
   </main>
 
   <footer>

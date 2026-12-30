@@ -14,6 +14,32 @@ def stamp(hour, minute=0):
     return datetime(2026, 12, 19, hour, minute, tzinfo=lab.CHINA)
 
 
+class LabNetwork(unittest.TestCase):
+    def test_fixed_peers_match_instrumented_clients(self):
+        import acceptance_live as live
+        import re
+        net = Path(__file__).resolve().parent / 'stage1_windows' / 'net01'
+        android = (net / 'android/net01.dart').read_text(encoding='utf8')
+        windows = (net / 'Program.cs').read_text(encoding='utf8')
+        def addresses(source, start, end):
+            check = source.split(start, 1)[1].split(end, 1)[0]
+            return set(re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', check))
+        self.assertEqual(addresses(android, 'static const allowed=', ';'),
+                         {live.HOST, live.VM_HOST} | live.PHONE_IPS)
+        self.assertEqual(addresses(windows, 'Check(host is ', '&& p is'),
+                         {live.HOST, '127.0.0.1'} | live.PHONE_IPS)
+
+    def test_wrong_phone_on_allowed_wifi_is_refused(self):
+        import acceptance_live as live
+        with patch.object(live, 'check_phone'), patch.object(live, 'guard_phone'), patch.object(live, 'adb') as adb:
+            for device, addr in live.PHONE_ROUTES.items():
+                adb.return_value = f'dev wlan0 src {addr} uid 2000'.encode()
+                self.assertEqual(live.check_network({}, device, 30), addr)
+                other, = set(live.PHONE_ROUTES) - {device}
+                with self.assertRaises(live.lab.Blocked):
+                    live.check_network({}, other, 30)
+
+
 class OneEvening(unittest.TestCase):
     def test_only_cancelled_checkin_is_released(self):
         for hour in (18, 20):
@@ -34,6 +60,25 @@ class OneEvening(unittest.TestCase):
         tomorrow = datetime(2026, 12, 21, 0, tzinfo=lab.CHINA)
         self.assertTrue(lab.allowed('U-A', tomorrow, 60))
         self.assertFalse(lab.allowed('V-A', tomorrow, 60))
+
+
+class WorkdaySlots(unittest.TestCase):
+    def test_beijing_workdays_holidays_and_makeup(self):
+        for day, free in [('2026-12-25', False), ('2026-12-26', True), ('2026-12-27', True),
+                          ('2026-12-28', False), ('2027-01-01', True), ('2027-01-31', False),
+                          ('2027-02-08', True), ('2027-05-08', False)]:
+            with self.subTest(day=day):
+                now = datetime.fromisoformat(day).replace(hour=8, tzinfo=lab.CHINA)
+                self.assertEqual(lab.allowed('U-A', now.astimezone(timezone.utc), 60), free)
+                self.assertEqual(lab.allowed('U-A', now.replace(hour=17, minute=30), 1800), free)
+                self.assertEqual(lab.allowed('V-A', now, 60), day > '2026-12-28')
+                self.assertEqual(lab.allowed('V-A', now.replace(hour=23, minute=29), 61),
+                                 day >= '2026-12-28')
+
+    def test_weekend_ends_at_monday_checkin(self):
+        start = datetime(2026, 12, 26, 7, 45, tzinfo=lab.CHINA)
+        self.assertTrue(lab.allowed('U-A', start, 48 * 3600))
+        self.assertFalse(lab.allowed('U-A', start, 48 * 3600 + 1))
 
 
 class ProcessSnapshot(unittest.TestCase):
@@ -232,7 +277,7 @@ class Schedule(unittest.TestCase):
             with self.assertRaisesRegex(lab.Blocked, 'unknown_process_state'):
                 lab._python_job_running('night-training', [proc], ProcessLookupError)
 
-    def test_attendance_protects_the_whole_run_even_weekend_and_utc(self):
+    def test_historical_attendance_protects_the_whole_run_even_weekend_and_utc(self):
         for hour, minute in [(7, 45), (8, 53), (9, 14), (17, 45), (19, 47), (20, 14)]:
             self.assertFalse(lab.allowed('U-A', stamp(hour, minute).astimezone(timezone.utc), 60))
         self.assertTrue(lab.allowed('U-A', stamp(9, 15), 60))
@@ -240,7 +285,23 @@ class Schedule(unittest.TestCase):
         self.assertFalse(lab.allowed('U-A', stamp(17, 44), 61))
         self.assertFalse(lab.allowed('U-A', stamp(23), 9*3600))
 
-    def test_night_crosses_midnight_and_includes_morning_job(self):
+    def test_motorola_queue_allows_night_but_keeps_lg_calendar_and_live_locks(self):
+        start = datetime(2026, 12, 28, 23, 0, tzinfo=lab.CHINA)
+        for day, hour, minute in [(28,23,0), (28,23,59), (29,0,0), (29,8,0), (29,9,59)]:
+            now = start.replace(day=day, hour=hour, minute=minute)
+            self.assertTrue(lab.allowed('V-A', now.astimezone(timezone.utc), 3000))
+        self.assertFalse(lab.allowed('U-A', start.replace(day=29, hour=7, minute=30), 3000))
+        self.assertFalse(lab.allowed('U-A', start.replace(day=29, hour=17, minute=40), 3000))
+        self.assertTrue(lab.allowed('U-A', start, 3000))
+        with patch.object(lab, 'datetime') as clock, patch.object(lab, 'check_shared') as guard, \
+                patch.object(lab, 'execute') as execute:
+            clock.now.return_value = start
+            guard.side_effect = lab.Blocked('motorola_reserved')
+            report = lab.probe({'U-A':'testUSB00001','V-A':'testUSB00002'}, seconds=3000, labels=['V-A'])
+            self.assertEqual('motorola_reserved', report['devices']['V-A']['reason'])
+            execute.assert_not_called()
+
+    def test_historical_night_crosses_midnight_and_includes_morning_job(self):
         for hour, minute in [(23, 30), (23, 59), (0, 0), (8, 45), (9, 15), (9, 59)]:
             self.assertFalse(lab.allowed('V-A', stamp(hour, minute), 1))
         self.assertTrue(lab.allowed('V-A', stamp(10), 60))

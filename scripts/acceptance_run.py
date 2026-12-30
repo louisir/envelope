@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import acceptance_live_space as space
+import acceptance_cleanup as cleanup
 import subprocess
 import sys
 import time
@@ -93,6 +94,8 @@ def run_step(out, name, command, cwd, env, timeout):
             result['revocation_sha256'] = sha(target)
             write_new(out / 'wake-latency.json', evidence)
             result.update(loopback_p95_ms=evidence['p95_ms'], evidence_sha256=sha(out / 'wake-latency.json'))
+            # Only the newly observed, successfully verified HA run is eligible.
+            result['cleanup'] = cleanup.attempt(lambda: cleanup.engineering_relay(path.parent, prior))
         except (OSError, KeyError, TypeError, ValueError):
             result.update(status='blocked', reason='missing_or_invalid_loopback_evidence')
     write_new(out / (name + '.json'), result)

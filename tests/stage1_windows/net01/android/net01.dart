@@ -25,7 +25,7 @@ class _Net01 {
   String step='start';
   final failed=<ServerSocket>[];
   final http=HttpClient(context: SecurityContext(withTrustedRoots:false));
-  static const allowed={'192.168.30.26','192.168.20.38','192.168.20.41','192.168.30.27'};
+  static const allowed={'192.168.30.26','192.168.20.60','192.168.20.35','192.168.30.27'};
   Future<void> run() async {
     final path=(await channel.invokeMethod<String>('dir'))!;
     need(path.endsWith('/com.iamlouis.envelope.net01/files'),'package');

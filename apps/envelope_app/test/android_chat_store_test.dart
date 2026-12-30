@@ -290,6 +290,50 @@ void main() {
     expect(store.groupEvents.single.toJson()['event_type'], 'group_renamed');
   });
 
+  test('portable group proofs exclude chat text before the event limit', () {
+    AndroidGroupEventRecord event(String type, String id) =>
+        AndroidGroupEventRecord.fromPortableBackupJson({
+          'event_id': id,
+          'group_id': 'group-1',
+          'type': type,
+          'actor_key_id': 'owner-key',
+          'group_epoch': 1,
+          'created_at_unix_ms': 2000,
+          'payload_json': jsonEncode({
+            'type': type,
+            if (type == 'group_message') 'text': 'private-message-fixture',
+          }),
+        });
+    final message = event('group_message', 'text-1');
+    final proof = event('group_invite', 'invite-1');
+    final store = AndroidChatStore(
+      contacts: const [],
+      messages: const [],
+      nextMessageCounter: 1,
+      groupEvents: [message, proof],
+    );
+    expect(
+      jsonEncode(store.toJson()),
+      isNot(contains('private-message-fixture')),
+    );
+    final legacy = AndroidChatStore.fromJson({
+      ...store.toJson(),
+      'group_events': [
+        message.toPortableBackupJson(),
+        proof.toPortableBackupJson(),
+      ],
+    });
+    expect(legacy.groupEvents.single.eventId, proof.eventId);
+    expect(
+      androidNormalizePortableGroupEvents([
+        ...List.filled(androidMaximumPortableGroupEvents, message),
+        proof,
+      ]).single.eventId,
+      proof.eventId,
+    );
+    expect(store.groupEvents, hasLength(2));
+  });
+
   test('portable group event id conflict rejects the whole store', () {
     final first = {
       'event_id': 'event-1',

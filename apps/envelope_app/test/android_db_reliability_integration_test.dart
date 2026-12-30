@@ -311,6 +311,46 @@ void main() {
     expect(await store.getContacts(), isEmpty);
   });
 
+  test('cache deletion markers survive reopening and exclude other downloads', () async {
+    const paths = [
+      'Download/Envelope/received/a.bin',
+      '/sdcard/Downloads/Envelope/received/b.bin',
+      'Download/Envelope/backups/keep.bin',
+      'Download/other/c.bin',
+    ];
+    for (var i = 0; i < paths.length; i++) {
+      await store.addMessage(
+        AndroidMessageRecord.fromJson({
+          ...message('cache-$i', i + 1).toJson(),
+          'attachment_path': paths[i],
+        }),
+        recipientIdentityKeyId: 'self',
+      );
+    }
+    await store.addSealedEnvelope(AndroidSealedEnvelopeRecord(
+      envelopeId: 'sealed-1',
+      kind: 'file',
+      recipientKeyId: 'owner',
+      recipientDisplayName: 'Owner',
+      createdAtUnixMs: now,
+      messageCounter: 11,
+      payloadSize: 12,
+      envelopeSize: 100,
+      path: 'Download/Envelope/sealed/a.envelope',
+    ));
+    expect(await store.markCachedMessageFilesDeleted(deletedAtUnixMs: now), 2);
+    expect(await store.markSealedEnvelopeFilesDeleted(deletedAtUnixMs: now), 1);
+    await reopen();
+    for (var i = 0; i < paths.length; i++) {
+      final record = (await store.getMessage('cache-$i'))!;
+      expect(record.attachmentDeleted, i < 2);
+      expect(record.attachmentPath, paths[i]);
+    }
+    expect((await store.getSealedEnvelopes()).single.deletedAtUnixMs, now);
+    expect(await store.markCachedMessageFilesDeleted(deletedAtUnixMs: now + 1), 0);
+    expect(await store.markSealedEnvelopeFilesDeleted(deletedAtUnixMs: now + 1), 0);
+  });
+
   for (final oldVersion in [11, 13]) {
     test('v$oldVersion database migrates to v15 without losing data', () async {
       await store.upsertContact(

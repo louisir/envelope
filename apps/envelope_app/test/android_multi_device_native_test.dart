@@ -716,6 +716,22 @@ void main() {
         throwsFormatException,
       );
       expect(other.isBound, false);
+      await service(device).complete(approval, native.parseContact);
+      expect(device.isBound, true);
+      expect(device.rootIdentityJson, isNull);
+      final pending = jsonEncode(other.pairingRequest);
+      await expectLater(
+        service(device).approve(
+          other.pairingRequest,
+          confirmedChallenge: other.pairingRequest['challenge'] as String,
+          contacts: [],
+          snapshotCounter: 2,
+        ),
+        throwsFormatException,
+      );
+      expect(jsonEncode(other.pairingRequest), pending);
+      expect(other.isBound, false);
+      expect(device.accountKeyId, alice.accountKeyId);
     },
   );
 

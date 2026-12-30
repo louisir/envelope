@@ -41,6 +41,29 @@ void main() {
     expect(fields['endpoint'], 'https://example.test');
   });
 
+  test('redacts exception data on write and legacy export', () async {
+    final log = DiagnosticLogService(directory: tempDir);
+    const marker = 'D7-private-sample';
+    final old = File('${tempDir.path}/envelope-diagnostic-old.jsonl');
+    await old.writeAsString(
+      '{"event":"prior","fields":{"detail":"$marker"}}\ninvalid-$marker\n',
+    );
+    await log.warn('storage', {
+      'error': 'FormatException: $marker',
+      'attempt': 3,
+      'nested': [
+        {'tag': 4, 'stackTrace': marker, 'mnemonic': marker},
+      ],
+    });
+    final current = File('${tempDir.path}/envelope-diagnostic-current.jsonl');
+    expect((await current.readAsString()).contains(marker), isFalse);
+    final text = utf8.decode(await log.exportBytes());
+    expect(text.contains(marker), isFalse);
+    expect(text, contains('"attempt":3'));
+    expect(text, contains('"event":"prior"'));
+    expect(await old.readAsString(), contains(marker));
+  });
+
   test('clears diagnostic log files', () async {
     final log = DiagnosticLogService(directory: tempDir);
     await log.warn('failure', {'error': 'network'});

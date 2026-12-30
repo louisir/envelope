@@ -287,7 +287,7 @@ class AndroidRelayHaClient {
             : await _request(endpoint, 'GET', path, null, onRetry: markRetry);
         getMs = timer?.elapsedMilliseconds;
         failureMetric = 'pull_lag_verify_failed';
-        final verified = native({
+        Map<String, Object?> verifyStatus() => native({
           'op': 'verify_status',
           'config': config,
           'status': response,
@@ -295,6 +295,20 @@ class AndroidRelayHaClient {
           'now': _now().toString(),
           'watermark': _watermark,
         });
+        late final Map<String, Object?> verified;
+        try {
+          verified = verifyStatus();
+        } on Exception {
+          // Only defer a second verification. Do not advance the local clock,
+          // relax the validity window, or commit any unverified status.
+          final issued = int.tryParse('${response['issued_at']}');
+          final now = _now();
+          if (issued == null || issued <= now || issued > now + 3000) rethrow;
+          await Future<void>.delayed(
+            Duration(milliseconds: max(25, issued - now - 950)),
+          );
+          verified = verifyStatus();
+        }
         final status = (verified['status'] as Map).cast<String, Object?>();
         if (status['node_id'] != node['node_id']) {
           throw const FormatException(
@@ -488,6 +502,16 @@ class AndroidRelayHaClient {
     required String identityJson,
     required Map<String, Object?> body,
   }) {
+    if (requestKind == 'lookup_device_roster' ||
+        requestKind == 'publish_device_roster') {
+      final features = _leaderStatus?['capabilities'];
+      if (features is! List || !features.contains('account-devices')) {
+        throw const RelayHaException(
+          'ACCOUNT_DEVICES_UNAVAILABLE',
+          detail: '当前中继尚未支持多设备账户，请等待中继升级后重试。',
+        );
+      }
+    }
     final config = _config!;
     final bodyBase64 = base64Url
         .encode(utf8.encode(jsonEncode(body)))
@@ -608,6 +632,15 @@ class AndroidRelayHaClient {
             attempt == 1) {
           rethrow;
         }
+        // An explicit store backoff also applies when the next request
+        // needs fresh leadership evidence. Long waits belong to the outbox.
+        if (path == 'v2/envelopes' &&
+            error.code == 'REPLICA_UNAVAILABLE' &&
+            error.retryAfter != null &&
+            error.retryAfter! > Duration.zero) {
+          if (error.retryAfter! > const Duration(seconds: 2)) rethrow;
+          await Future<void>.delayed(error.retryAfter!);
+        }
         // A delayed failure from the old node must not invalidate a newer
         // authenticated leader installed by a concurrent request.
         if (identical(lease, _leaderStatus)) {
@@ -647,6 +680,10 @@ class AndroidRelayHaClient {
       ? error.retryAfter!
       : const Duration(seconds: 1);
 
+  static const _rosterPath = 'v2/accounts/devices/lookup';
+  final _rosterClock = Stopwatch()..start();
+  Duration _rosterRetryAt = Duration.zero;
+
   Duration? _statusRetryAfter(HttpHeaders headers) {
     final values = headers[HttpHeaders.retryAfterHeader];
     if (values == null || values.length != 1) return null;
@@ -670,6 +707,12 @@ class AndroidRelayHaClient {
     int maxResponseBytes = 16 * 1024 * 1024,
     Duration? statusProbe,
   }) async {
+    if (path == _rosterPath) {
+      final remaining = _rosterRetryAt - _rosterClock.elapsed;
+      if (remaining > Duration.zero) {
+        throw RelayHaException('HTTP_503', retryAfter: remaining);
+      }
+    }
     final encodedBody = body?['body_b64'];
     final timeout = statusProbe ??
         ((encodedBody is String && encodedBody.length > 350000) ||
@@ -743,6 +786,21 @@ class AndroidRelayHaClient {
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
       if (body != null) writeJsonBody(request, body);
       final response = await request.close();
+      // Defer this lookup across sync passes without blocking mailbox pulls.
+      // A slow or non-JSON proxy body must not cause immediate rediscovery.
+      final unavailable = path == _rosterPath &&
+          response.statusCode == HttpStatus.serviceUnavailable;
+      final defer = unavailable ? _statusRetryAfter(response.headers) : null;
+      if (defer != null && defer > Duration.zero) {
+        final until = _rosterClock.elapsed + defer;
+        if (until > _rosterRetryAt) _rosterRetryAt = until;
+        try {
+          response.listen(null).cancel().ignore();
+        } catch (_) {
+          // Preserve the server's deadline even on a closed stream.
+        }
+        throw RelayHaException('HTTP_503', retryAfter: defer);
+      }
       if (statusProbe && response.statusCode == HttpStatus.tooManyRequests) {
         // The admission decision is already final. A proxy's oversized or
         // hanging body (even slow cancellation) must not turn it into a

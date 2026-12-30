@@ -10,7 +10,19 @@ internal sealed class VaultBuffer(int capacity, ArrayPool<byte> pool) : IBufferW
 {
     public VaultBuffer(int capacity) : this(capacity, ArrayPool<byte>.Shared) { }
 
-    private byte[]? _bytes = pool.Rent(capacity);
+    // Shared ArrayPool keeps a large buffer per thread and size bucket.
+    // File transfers cross many continuations. Do not strand hundreds of
+    // MiB on each thread after the save. Custom pools retain their contract.
+    private const int SharedLimit = 16 * 1024 * 1024;
+    private static byte[] Rent(ArrayPool<byte> source, int size, bool grow = false)
+    {
+        if (source != ArrayPool<byte>.Shared || size <= SharedLimit) return source.Rent(size);
+        if (grow && size <= 1 << 30)
+            size = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)size);
+        return GC.AllocateUninitializedArray<byte>(size);
+    }
+
+    private byte[]? _bytes = Rent(pool, capacity);
     private int _written;
 
     public ReadOnlyMemory<byte> WrittenMemory => Bytes.AsMemory(0, _written);
@@ -31,7 +43,7 @@ internal sealed class VaultBuffer(int capacity, ArrayPool<byte> pool) : IBufferW
         if (old.Length >= capacity) CryptographicOperations.ZeroMemory(old);
         else
         {
-            _bytes = pool.Rent(capacity);
+            _bytes = Rent(pool, capacity);
             Release(old);
         }
     }
@@ -43,7 +55,7 @@ internal sealed class VaultBuffer(int capacity, ArrayPool<byte> pool) : IBufferW
         var needed = checked(_written + Math.Max(sizeHint, 1));
         if (needed > old.Length)
         {
-            var next = pool.Rent(needed);
+            var next = Rent(pool, needed, grow: true);
             old.AsSpan(0, _written).CopyTo(next);
             _bytes = next;
             Release(old);
@@ -62,6 +74,6 @@ internal sealed class VaultBuffer(int capacity, ArrayPool<byte> pool) : IBufferW
     {
         // Return(clearArray: true) only guarantees clearing if retained.
         CryptographicOperations.ZeroMemory(bytes);
-        pool.Return(bytes);
+        if (pool != ArrayPool<byte>.Shared || bytes.Length <= SharedLimit) pool.Return(bytes);
     }
 }

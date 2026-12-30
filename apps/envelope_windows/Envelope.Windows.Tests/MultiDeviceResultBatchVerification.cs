@@ -107,7 +107,7 @@ internal static partial class MultiDeviceAccountVerification
                 {
                     var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     return Reply(new HaClusterStatus(2, config.ClusterId, "1", "1", "S1", "disk", Uri.UnescapeDataString(uri.Query[7..]),
-                        "leader", "normal", "S1", "1", "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["ha-v2"], "offline"));
+                        "leader", "normal", "S1", "1", "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["account-devices","ha-v2"], "offline"));
                 }
                 if (uri.AbsolutePath.EndsWith("/pull")) return Reply(new { protocol_version = 2, items = Array.Empty<object>() });
                 if (uri.AbsolutePath.EndsWith("/status")) return Reply(new { items = Array.Empty<object>() });

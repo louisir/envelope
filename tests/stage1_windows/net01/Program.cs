@@ -33,12 +33,13 @@ internal static partial class Program
     static int Main()
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        _ = Task.Run(async () => { await Task.Delay(115_000); Environment.Exit(124); });
+        using var deadline = new System.Threading.Timer(_ => Environment.Exit(124), null, 115_000, Timeout.Infinite);
         EnvelopeP2pTransport.LoopbackOnlyForVerification = true;
         try
         {
             var cfg = JsonSerializer.Deserialize<JsonElement>(Read());
             var mode = cfg.GetProperty("mode").GetString();
+            if (mode is "groups" or "sync") deadline.Change(1_250_000, Timeout.Infinite);
             if (mode == "render")
             {
                 RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
@@ -64,15 +65,23 @@ internal static partial class Program
         string Field(string key) => cfg.GetProperty(key).GetString()!;
         var mode = Field("mode");
         var name = Field("name");
-        Check(Guid.TryParseExact(name,"N",out _) && mode is "init" or "send" or "listen" or "resume" or "check" or "render", "command");
+        Check(Guid.TryParseExact(name,"N",out _) && mode is "init" or "send" or "listen" or "resume" or "check" or "render" or "groups" or "sync", "command");
         var root = Path.Combine(AppContext.BaseDirectory, name);
         var provisioning = cfg.TryGetProperty("member", out _);
-        Check(Directory.Exists(root) == (mode != "init" && !provisioning), "fresh directory");
+        bool freshSync = mode=="sync" && cfg.GetProperty("fresh").GetBoolean();
+        Check(Directory.Exists(root) == (mode != "init" && !provisioning && !freshSync), "fresh directory");
         var native = new EnvelopeNativeClient(Path.Combine(AppContext.BaseDirectory, "envelope_ffi.dll"));
         var paths = new EnvelopePaths(Path.Combine(root,"profile"), Path.Combine(root,"local"));
         paths.EnsureCreated();
         using var vault = new WindowsSecureStore(Path.Combine(root,"vault"));
         var store = new SecureClientStateStore(vault);
+        if (mode == "sync")
+        {
+            // InitializeAsync loads and validates the durable slot itself.
+            // Do not pin a second full startup snapshot throughout the run.
+            await DeviceSync(cfg,native,paths,store);
+            return;
+        }
         var state = await store.LoadAsync();
         if (provisioning)
         {
@@ -84,7 +93,10 @@ internal static partial class Program
         if (mode == "init")
         {
             Check(state.Identity is null && state.Messages.Count == 0 && state.PendingEnvelopes.Count == 0, "initial state");
-            var id = native.RecoverIdentity("Net01", native.GenerateRecoveryPhrase());
+            var phrase = native.GenerateRecoveryPhrase();
+            if (cfg.TryGetProperty("files", out var files) && files.GetBoolean())
+                await vault.SaveRecoveryPhraseAsync(phrase);
+            var id = native.RecoverIdentity("Net01", phrase);
             state.Identity = SecureIdentityRecord.FromSummary(id);
             state.Settings = state.Settings with { AutoSyncEnabled = false };
             await store.SaveAsync(state);
@@ -112,6 +124,11 @@ internal static partial class Program
         var trust = new HaDeploymentTrust(Field("admin"), ["https://127.0.0.1:1/"], cluster);
         var lab = new LabHttp(cfg);
         using var http = new HttpClient(lab) { Timeout = TimeSpan.FromSeconds(10) };
+        if (mode == "groups")
+        {
+            await RunGroups(cfg, native, paths, diagnostics, store, state, trust, http, root);
+            return;
+        }
         var watched = new Observed(store);
         if (mode != "resume")
         {
@@ -182,7 +199,7 @@ internal static partial class Program
     {
         int p = cfg.GetProperty(port).GetInt32();
         var host = cfg.GetProperty("host").GetString()!;
-        Check(host is "192.168.30.26" or "127.0.0.1" or "192.168.20.38" or "192.168.20.41"
+        Check(host is "192.168.30.26" or "127.0.0.1" or "192.168.20.60" or "192.168.20.35"
             && p is >=1024 and <=65535,"fixed lab peer");
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         return new EnvelopeP2pTicket(device,[host],p,now,now+600000).Encode();
@@ -236,6 +253,7 @@ internal static partial class Program
 
     sealed class LabHttp : DelegatingHandler
     {
+        public Action? BeforePage { get; set; }
         readonly Uri destination;
         readonly bool outage;
         readonly string? primary;
@@ -274,10 +292,34 @@ internal static partial class Program
                 Emit(new { blocked=path,target });
                 throw new HttpRequestException("Lab mailbox unavailable");
             }
-            request.RequestUri=new Uri(destination,uri.PathAndQuery);
-            var response=await base.SendAsync(request,token);
+            var mapped=new Uri(destination,uri.PathAndQuery);
+            Check(mapped.Scheme==destination.Scheme && mapped.Authority==destination.Authority &&
+                mapped.PathAndQuery==uri.PathAndQuery,"lab mapping");
+            var page = BeforePage != null && path.EndsWith("/pull",StringComparison.Ordinal);
+            if (page) BeforePage!();
+            HttpResponseMessage response;
+            request.RequestUri=mapped;
+            try
+            {
+                response=await base.SendAsync(request,token);
+                // The engine checks that a signed roster did not change endpoints.
+                // Validate the actual transport first, then undo only our own mapping.
+                if (!ReferenceEquals(response.RequestMessage,request) || request.RequestUri!=mapped)
+                {
+                    response.Dispose();
+                    throw new InvalidDataException("Unexpected lab response endpoint");
+                }
+            }
+            finally { request.RequestUri=uri; }
             var body=await response.Content.ReadAsStringAsync(token);
             Emit(new { http=path,target,status=(int)response.StatusCode, sha256=Hash(body) });
+            if (page && response.IsSuccessStatusCode)
+            {
+                using var doc=JsonDocument.Parse(body);
+                var root=doc.RootElement;
+                Emit(new {page_count=root.GetProperty("items").GetArrayLength(),
+                    next_cursor=root.TryGetProperty("next_cursor",out var cursor)?cursor.GetString():null});
+            }
             return response;
         }
     }

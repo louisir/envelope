@@ -40,7 +40,178 @@ class AndroidDbStore {
 
   AndroidRelayHaStore get relayHa => AndroidRelayHaStore(_getDb());
 
+  // Partial data stays in SQLCipher. A part is acknowledged only after it
+  // and the replay keys commit. Never publish an unverified intermediate file.
+  Future<Uint8List?> _collectDeviceFile(DatabaseExecutor txn,Map<String,Object?> event,String sender) async {
+    final p=multiDeviceMap(event['payload']);
+    final transfer=p['transfer'] as String;
+    final size=p['size'] as int;
+    final i=p['index'] as int;
+    const unit=512*1024;
+    final count=max(1,(size+unit-1)~/unit);
+    final key='device-file:${event['sender_account_id']}:$transfer:';
+    final data=base64.decode(p['data'] as String);
+    if(!RegExp(r'^[0-9a-f]{32}$').hasMatch(transfer)||size<0||size>64*1024*1024||
+        i<0||i>=count||event['logical_message_id']!=(i==0?transfer:'$transfer-$i')||
+        data.length!=min(unit,size-i*unit)||crypto.sha256.convert(data).toString()!=p['part_hash']){
+      throw const FormatException('Invalid file part');
+    }
+    final header=jsonEncode([sender,event['recipient_account_id'],p['name'],p['mime'],size,p['sha256']]);
+    final keys={for(var j=0;j<count;j++)'$key$j','$key-header'};
+    // A 64 MiB file has 128 parts. Returning every prior base64 payload
+    // through the Android platform channel on each insert exhausts the
+    // Java heap. Inspect keys only until the complete set is present.
+    final existing = await txn.query(
+      'metadata',
+      columns: ['key'],
+      where: _metadataKeysWhere(keys.length),
+      whereArgs: keys.toList(),
+    );
+    if (existing.any((row) => row['key'] == '$key$i') ||
+        (existing.isNotEmpty &&
+            (await _readMetadata(txn, {'$key-header'}))['$key-header'] != header)) {
+      throw const FormatException('Inconsistent file parts');
+    }
+    if(count>1 && existing.length!=count){
+      final used=Sqflite.firstIntValue(await txn.rawQuery("SELECT coalesce(sum(length(value)),0) FROM metadata WHERE key LIKE 'device-file:%'"))!;
+      final added = (p['data'] as String).length +
+          (existing.isEmpty ? header.runes.length : 0);
+      if (used + added > 128 * 1024 * 1024) {
+        throw const FormatException('Partial file storage full');
+      }
+      await _writeMetadata(txn,'$key-header',header);
+      await _writeMetadata(txn,'$key$i',p['data'] as String);
+      return null;
+    }
+    final all = Uint8List(size);
+    for (var j = 0; j < count; j++) {
+      final part = j == i
+          ? data
+          : base64.decode((await _readMetadata(txn, {'$key$j'}))['$key$j']!);
+      final offset = j * unit;
+      if (part.length != min(unit, size - offset)) {
+        throw const FormatException('Invalid stored part length');
+      }
+      all.setRange(offset, offset + part.length, part);
+    }
+    if (crypto.sha256.convert(all).toString() != p['sha256']) {
+      throw const FormatException('Invalid file digest');
+    }
+    await txn.delete('metadata',where:_metadataKeysWhere(keys.length),whereArgs:keys.toList());
+    return all;
+  }
+
+  // Persist the replayed controls, materialized UI rows and the device proof
+  // inside one SQLite transaction. Local trust is never imported from the wire.
+  Future<List<dynamic>> deviceGroupLog(String id) async {
+    final data=await _readMetadata(_getDb(),{'device-group:$id'});
+    return jsonDecode(data['device-group:$id']??'[]') as List;
+  }
+
+  Future<bool> hasDeviceEvent(String id) async =>
+    (await _readMetadata(_getDb(),{'multi-device-event:$id'})).isNotEmpty;
+
+  Future<void> _commitDeviceGroup(DatabaseExecutor txn,Map<String,Object?> step,{bool merge=false}) async {
+    final s=multiDeviceMap(step['state']);
+    final id=s['group'] as String;
+    final key='device-group:$id';
+    final log=step['log'] as List;
+    final previous=jsonDecode((await _readMetadata(txn,{key}))[key]??'[]') as List;
+    if(!merge && previous.length!=step['base'])throw StateError('群状态已更新，请重试。');
+    for(var i=0;i<min(previous.length,log.length);i++){
+      if(multiDeviceCanonical(previous[i])!=multiDeviceCanonical(log[i]))throw const FormatException('群历史冲突。');
+    }
+    if(previous.length>=log.length)return;
+    final self=multiDeviceMap(step['self']);
+    final group=AndroidGroupRecord(groupId:id,name:s['name'] as String,ownerKeyId:s['owner'] as String,
+      policy:s['policy'] as String,epoch:s['epoch'] as int,createdAtUnixMs:s['created'] as int,
+      updatedAtUnixMs:s['updated'] as int,avatarSeed:s['avatar'] as String,isActive:s['active'] as bool);
+    final old={for(final row in await txn.query('group_members',where:'group_id = ?',whereArgs:[id]))
+      row['key_id']:AndroidGroupMemberRecord.fromJson(row)};
+    await txn.insert('groups',group.toJson(),conflictAlgorithm:ConflictAlgorithm.replace);
+    for(final entry in multiDeviceMap(s['members']).entries){
+      final k=entry.key;
+      final prior=old[k];
+      final me=k==self['key_id'];
+      final row=(await txn.query('contacts',where:'key_id = ?',whereArgs:[k])).firstOrNull;
+      final peer=row==null?null:AndroidContactRecord.fromJson(row);
+      final active=entry.value=='active';
+      final member=AndroidGroupMemberRecord(groupId:id,keyId:k,
+        displayName:me?self['display_name'] as String:peer?.displayLabel??prior?.displayName??k,
+        contactJson:me?jsonEncode(self):peer?.contactJson??prior?.contactJson??'',
+        role:k==group.ownerKeyId?'owner':'member',status:entry.value as String,
+        trustState:me?'verified':group.policy=='consensus'?(active?'consensus_admitted':'consensus_pending'):
+          prior?.trustState??'unverified',invitedByKeyId:k==group.ownerKeyId?null:group.ownerKeyId,
+        updatedAtUnixMs:group.updatedAtUnixMs,joinedAtUnixMs:active?(prior?.joinedAtUnixMs??group.updatedAtUnixMs):null);
+      await txn.insert('group_members',member.toJson(),conflictAlgorithm:ConflictAlgorithm.replace);
+    }
+    for(final item in log.skip(previous.length).map(multiDeviceMap)){
+      final record=AndroidGroupEventRecord(eventId:item['id'] as String,groupId:id,epoch:(item['epoch'] as int)+1,
+        actorKeyId:item['actor'] as String,type:'account_group_v1',createdAtUnixMs:item['time'] as int,payloadJson:jsonEncode(item));
+      await txn.insert('group_events',record.toJson());
+    }
+    await _writeMetadata(txn,key,jsonEncode(log));
+  }
+
+  Future<({List<AndroidContactRecord> contacts,List<AndroidMessageRecord> messages,Map<String,String> events,List<List<dynamic>> groups})> deviceHistory() =>
+    _getDb().transaction((txn)async{
+      if((await txn.query('metadata',where:"key LIKE 'device-file:%'",columns:['key'],limit:1)).isNotEmpty){
+        throw StateError('存在未收齐的文件，请补收后再归档。');
+      }
+      const prefix='multi-device-event:';
+      final groups=<List<dynamic>>[];
+      for(final row in await txn.query('groups',columns:['group_id'])){
+        final key='device-group:${row['group_id']}';
+        groups.add(jsonDecode((await _readMetadata(txn,{key}))[key]!) as List);
+      }
+      return (groups:groups,contacts:(await txn.query('contacts')).map(AndroidContactRecord.fromJson).toList(),
+        messages:(await txn.query('messages')).map(AndroidMessageRecord.fromJson).toList(),
+        events:{for(final e in await txn.query('metadata',where:"key LIKE 'multi-device-event:%'"))
+          (e['key'] as String).substring(prefix.length):e['value'] as String});
+    });
+
+  Future<void> mergeDeviceHistory(List<AndroidContactRecord> contacts,Map<String,String> events,
+      List<Map<String,Object?>> rows,Future<AndroidMessageRecord> Function(Map<String,Object?>) materialize,
+      {List<Map<String,Object?>> groups=const []}) =>
+    _getDb().transaction((txn)async{
+      for(final c in contacts){
+        final stamp='multi-device-contact:${c.keyId}';
+        if((await _readMetadata(txn,{stamp})).isEmpty){
+          await txn.insert('contacts',c.toJson(),conflictAlgorithm:ConflictAlgorithm.ignore);
+        }
+      }
+      for(final g in groups){await _commitDeviceGroup(txn,g,merge:true);}
+      final ids=<String>{};
+      for(final row in rows){
+        if(row['group']!=null && (await txn.query('group_members',columns:['key_id'],where:'group_id = ? AND key_id = ?',whereArgs:[row['group'],row['peer']])).isEmpty)throw const FormatException('Unknown historical member');
+        final id=row['id'] as String;
+        if(!ids.add(id)||!events.containsKey(id))throw const FormatException('Invalid history id');
+        if((await _readMetadata(txn,{'multi-device-event:$id'})).isNotEmpty)continue;
+        final message=await materialize(row);
+        await txn.insert('messages',message.toJson());
+      }
+      for(final item in events.entries){
+        final key='multi-device-event:${item.key}';
+        final old=(await _readMetadata(txn,{key}))[key];
+        if(!RegExp(r'^[a-f0-9]{64}$').hasMatch(item.value)||(old!=null&&old!=item.value)){
+          throw const FormatException('Conflicting history proof');
+        }
+        if(old==null)await _writeMetadata(txn,key,item.value);
+      }
+    });
+
+  Future<void> addDeviceSeal(AndroidMessageRecord message,String hash,String counterKey,String eid) =>
+    _getDb().transaction((txn)async{
+      final key='multi-device-event:${message.envelopeId}';
+      if((await _readMetadata(txn,{key,counterKey})).isNotEmpty)throw const FormatException('离线信封已拆封。');
+      await txn.insert('messages',message.toJson());
+      await _writeMetadata(txn,key,hash);
+      await _writeMetadata(txn,counterKey,eid);
+    });
+
   Future<void> stageMultiDeviceOutgoing({
+    Map<String,Object?>? groupStep,
+    List<Map<String,Object?>>? fileEvents,
     required AndroidMessageRecord? message,
     required Map<String, Object?> event,
     required List<RelayOutgoingEnvelope> envelopes,
@@ -52,9 +223,30 @@ class AndroidDbStore {
       persistBusiness: (txn) async {
         // Commit the proof keys and device-to-account links with the complete
         // fanout. This avoids two extra SQLCipher commits per recipient.
+        final isGroup = event['event_kind'] == 'account_group_v1';
+        if (isGroup != (groupStep != null)) {
+          throw StateError('Missing or unexpected group authorization');
+        }
+        final authorizedAccounts = <String>{
+          event['sender_account_id'] as String,
+          if (groupStep != null)
+            ...(groupStep['targets'] as List).cast<String>()
+          else
+            event['recipient_account_id'] as String,
+        };
+        if (groupStep != null) {
+          final targets = (groupStep['targets'] as List).cast<String>();
+          final owners = recipients?.values.map((v) => v.account).toSet();
+          if (owners == null || !owners.containsAll(targets) || targets.isEmpty ||
+              event['sender_account_id'] != event['recipient_account_id'] ||
+              event['sender_account_id'] != multiDeviceMap(groupStep['self'])['key_id']) {
+            throw StateError('Incomplete group fanout');
+          }
+        }
         if (recipients != null) {
           final ids = envelopes.map((e) => e.recipientKeyId).toSet();
-          if (ids.length != envelopes.length || recipients.length != ids.length) {
+          if (ids.length * (fileEvents?.length ?? 1) != envelopes.length || recipients.length != ids.length ||
+              (fileEvents!=null && ids.any((id)=>envelopes.where((e)=>e.recipientKeyId==id).length!=fileEvents.length))) {
             throw StateError('Unexpected device fanout');
           }
           final previous = await _readMetadata(txn, {
@@ -64,12 +256,13 @@ class AndroidDbStore {
               'multi-device-binding:$id',
             ],
           });
+          final bound=<String>{};
           for (final envelope in envelopes) {
             final id = envelope.recipientKeyId;
+            if(!bound.add(id))continue;
             final owner = recipients[id];
             if (owner == null || owner.account.isEmpty || owner.binding.isEmpty ||
-                (event['sender_account_id'] != owner.account &&
-                    event['recipient_account_id'] != owner.account) ||
+                !authorizedAccounts.contains(owner.account) ||
                 multiDeviceMap(jsonDecode(owner.contact))['key_id'] != id) {
               throw StateError('Missing authorized recipient metadata');
             }
@@ -100,7 +293,10 @@ class AndroidDbStore {
             }
           }
         }
-        await _rememberMultiDeviceEvent(txn, event);
+        if(groupStep!=null)await _commitDeviceGroup(txn,groupStep);
+        for(final value in fileEvents ?? [event]){
+          if(!await _rememberMultiDeviceEvent(txn,value) && fileEvents!=null)throw StateError('Duplicate outgoing file event');
+        }
         if (event['event_kind'] == 'read_sync') {
           await _finishReadSync(txn, multiDeviceReadIds(
             event, event['sender_account_id'] as String,
@@ -182,6 +378,9 @@ class AndroidDbStore {
   /// Device transport replay, logical deduplication, business effects and the
   /// HA delivery descriptor commit together before any delivery signature.
   Future<bool> commitMultiDeviceIncoming({
+    Map<String,Object?>? groupStep,
+    Future<AndroidMessageRecord> Function()? saveGroupMessage,
+    Future<AndroidMessageRecord> Function(Uint8List)? saveFile,
     required Map<String, Object?> opened,
     required String envelopeBase64,
     AndroidMessageRecord? message,
@@ -213,7 +412,7 @@ class AndroidDbStore {
       };
       final ordinaryChat =
           recordRelayReceipt &&
-          event['event_kind'] == 'chat_text' &&
+          (event['event_kind'] == 'chat_text' || event['event_kind']=='chat_file') &&
           provisionalContact == null &&
           contacts.isEmpty;
       RelayPriorOutcome? priorOutcome;
@@ -287,13 +486,23 @@ class AndroidDbStore {
         batch: business,
       );
       if (fresh) {
+        if(event['event_kind']=='account_group_v1'){
+          if(groupStep==null)throw const FormatException('Missing group checks');
+          await _commitDeviceGroup(txn,groupStep);
+          if(saveGroupMessage!=null)storedMessage=await saveGroupMessage();
+        }
+        if(event['event_kind']=='chat_file') {
+          if(saveFile==null)throw const FormatException('Missing file sink');
+          final bytes=await _collectDeviceFile(txn,event,sender);
+          storedMessage=bytes==null ? null : await saveFile(bytes);
+        }
         if (event['event_kind'] == 'read_sync') {
           final ids = multiDeviceReadIds(event, event['recipient_account_id'] as String);
           final existing = await _readMetadata(txn, {
             for (final id in ids) 'multi-device-event:$id',
           });
           for (final id in ids) {
-            if (existing.containsKey('multi-device-event:$id')) {
+            if (existing.containsKey('multi-device-event:$id') && (await txn.query('messages',columns:['envelope_id'],where:'envelope_id = ?',whereArgs:[id])).isNotEmpty) {
               business.update('messages', {'is_read': 1},
                   where: 'envelope_id = ? AND direction = ?',
                   whereArgs: [id, 'incoming']);
@@ -312,7 +521,7 @@ class AndroidDbStore {
           business.insert(
             'messages',
             storedMessage.toJson(),
-            conflictAlgorithm: ConflictAlgorithm.ignore,
+            conflictAlgorithm: saveFile==null ? ConflictAlgorithm.ignore : ConflictAlgorithm.abort,
           );
         }
         // A mirror can supply a display contact but has no authoritative
@@ -415,6 +624,7 @@ class AndroidDbStore {
       // earlier outcome, provisional contact, sync, offline and legacy row.
       final combineWrites =
           ordinaryChat &&
+          event['event_kind'] == 'chat_text' &&
           fresh &&
           prior[counterKey] == null &&
           priorOutcome?.isNew == true &&
@@ -428,21 +638,37 @@ class AndroidDbStore {
         final receivedAt = DateTime.now().millisecondsSinceEpoch;
         _checkDeliveryDeadline(receivedAt, deadline);
         final delivery = combineWrites ? business : txn.batch();
-        await AndroidRelayHaStore.recordOutcomeInTransaction(
-          txn,
-          batch: delivery,
-          priorOutcome: priorOutcome,
-          stampAfterBusinessWrites: combineWrites,
-          senderKeyId: sender,
-          recipientKeyId: opened['recipient_key_id'] as String,
-          envelopeId: id,
-          envelopeBase64: envelopeBase64,
-          receivedAt: receivedAt,
-          onPreviouslyRejected: () => throw const AndroidMultiDeviceRejected(
-            'previously_rejected',
-            'Envelope was already rejected by this device',
-          ),
-        );
+        if (event['event_kind'] == 'chat_file') {
+          // A part and its replay marker have committed to this transaction.
+          // Only the verified, persisted file can promote earlier receipts.
+          final transfer = multiDeviceMap(event['payload'])['transfer'] as String;
+          await AndroidRelayHaStore.recordDeviceFilePart(
+            txn,
+            senderKeyId: sender,
+            recipientKeyId: opened['recipient_key_id'] as String,
+            envelopeId: id,
+            envelopeBase64: envelopeBase64,
+            transferId: 'device-file:${event['sender_account_id']}:$transfer',
+            receivedAt: receivedAt,
+            complete: fresh && storedMessage != null,
+          );
+        } else {
+          await AndroidRelayHaStore.recordOutcomeInTransaction(
+            txn,
+            batch: delivery,
+            priorOutcome: priorOutcome,
+            stampAfterBusinessWrites: combineWrites,
+            senderKeyId: sender,
+            recipientKeyId: opened['recipient_key_id'] as String,
+            envelopeId: id,
+            envelopeBase64: envelopeBase64,
+            receivedAt: receivedAt,
+            onPreviouslyRejected: () => throw const AndroidMultiDeviceRejected(
+              'previously_rejected',
+              'Envelope was already rejected by this device',
+            ),
+          );
+        }
         await _removeMultiDeviceInboxItem(
           txn,
           opened,
@@ -561,7 +787,7 @@ class AndroidDbStore {
           envelopeBase64: body,
           receivedAt: now,
           outcome: 'rejected',
-          reasonCode: error.reasonCode,
+          reasonCode: error.reasonCode.toUpperCase(),
         );
       }
       await txn.rawDelete(
@@ -585,19 +811,34 @@ class AndroidDbStore {
   static const _inboxPrefixCondition =
       "$_inboxPrefixExpression = '$_inboxPrefix'";
 
-  Future<List<Map<String, Object?>>> pendingMultiDeviceIncoming() async {
-    final rows = await _getDb().query(
-      'metadata',
-      columns: ['value'],
-      where: 'key LIKE ? AND $_inboxPrefixCondition',
-      whereArgs: ['$_inboxPrefix%'],
-      orderBy: 'rowid ASC',
-    );
-    return [
-      for (final row in rows)
-        multiDeviceMap(jsonDecode(row['value'] as String)),
-    ];
-  }
+  // Snapshot the order once. Bound each native result by encoded size
+  // rather than returning an entire file's ciphertext in a channel reply.
+  Future<List<Map<String, Object?>>> pendingMultiDeviceIncoming() =>
+      _getDb().transaction((txn) async {
+        final index = await txn.rawQuery(
+          'SELECT key, length(CAST(value AS BLOB)) AS bytes FROM metadata '
+          'WHERE key LIKE ? AND $_inboxPrefixCondition ORDER BY rowid ASC',
+          ['$_inboxPrefix%'],
+        );
+        final pending = <Map<String, Object?>>[];
+        for (var start = 0; start < index.length;) {
+          final keys = <String>{};
+          var bytes = 0;
+          while (start < index.length && keys.length < 256) {
+            final row = index[start];
+            final next = row['bytes'] as int;
+            if (keys.isNotEmpty && bytes + next > 2 * 1024 * 1024) break;
+            keys.add(row['key'] as String);
+            bytes += next;
+            start++;
+          }
+          final page = await _readMetadata(txn, keys);
+          for (final key in keys) {
+            pending.add(multiDeviceMap(jsonDecode(page[key]!)));
+          }
+        }
+        return pending;
+      }, exclusive: false);
 
   Future<Map<String, int>> processMultiDeviceInbox({
     required String recipientKeyId,
@@ -1028,10 +1269,15 @@ class AndroidDbStore {
             ON metadata($_inboxPrefixExpression)
             WHERE $_inboxPrefixCondition
           ''');
+          // Every recipient result recomputes the peer status for all
+          // children of this logical file. Keep that read off the pages
+          // containing the large per-recipient ciphertexts.
           await db.execute('''
-            CREATE INDEX IF NOT EXISTS idx_relay_ha_outbox_logical
-            ON relay_ha_outbox(logical_message_id, sender_key_id)
+            CREATE INDEX IF NOT EXISTS idx_ha_delivery_projection
+            ON relay_ha_outbox(logical_message_id, sender_key_id,
+                               recipient_key_id, delivery_state, storage_state)
           ''');
+          await db.execute('DROP INDEX IF EXISTS idx_relay_ha_outbox_logical');
           // Install after any legacy counter backfill, also on existing v15
           // stores. Keep the two status indexes small as history grows.
           await db.execute('''
@@ -3253,6 +3499,8 @@ class AndroidDbStore {
     final db = _getDb();
     final maps = await db.query(
       'group_events',
+      where: 'TRIM(event_type) <> ?',
+      whereArgs: const ['group_message'],
       orderBy: 'group_id ASC, epoch ASC, created_at_unix_ms ASC, event_id ASC',
       limit: androidMaximumPortableGroupEvents + 1,
     );
@@ -3294,9 +3542,11 @@ class AndroidDbStore {
 
   Future<void> verifyGroupMember(
     AndroidGroupRecord group,
-    AndroidGroupMemberRecord member,
-  ) async {
+    AndroidGroupMemberRecord member, {
+    bool trusted = true,
+  }) async {
     if (member.groupId != group.groupId ||
+        (!trusted && group.policy != AndroidGroupPolicy.verified) ||
         !group.isActive ||
         group.policy == AndroidGroupPolicy.consensus ||
         _departed(member) ||
@@ -3308,8 +3558,9 @@ class AndroidDbStore {
     final changed = await _getDb().update(
       'group_members',
       {
-        'trust_state': AndroidGroupTrustState.verified,
-        'updated_at_unix_ms': DateTime.now().millisecondsSinceEpoch,
+        'trust_state': trusted
+            ? AndroidGroupTrustState.verified
+            : AndroidGroupTrustState.unverified,
       },
       where: '''
         group_id = ? AND key_id = ? AND status = ? AND contact_json = ?

@@ -82,6 +82,11 @@ class _ProbeResponse extends StreamView<List<int>> implements HttpClientResponse
         headers = _Headers(),
         super(Stream.value(utf8.encode(jsonEncode(data))));
 
+  _ProbeResponse.unavailable(super.stream, String retryAfter)
+      : statusCode = HttpStatus.serviceUnavailable,
+        contentLength = -1,
+        headers = _Headers(retryAfter);
+
   _ProbeResponse.busy(super.stream, this.contentLength, String retryAfter)
       : statusCode = HttpStatus.tooManyRequests,
         headers = _Headers(retryAfter);
@@ -205,6 +210,7 @@ void main() {
     'ready': role == 'leader',
     'leader_term': term,
     'nonce': Uri.parse(path).queryParameters['nonce'],
+    'capabilities': ['account-devices', 'intro', 'mailbox', 'route'],
     'expires_at': '5000',
   };
   setUp(() async {
@@ -844,6 +850,113 @@ void main() {
         containsPair('leader_term', '43'));
   });
 
+  for (final scenario in ['short skew', 'bad status', 'large skew']) {
+    test('status verification never advances local time for $scenario', () async {
+      var now = 1000;
+      final attempts = <String, int>{};
+      final inputs = <String, Object?>{};
+      client = AndroidRelayHaClient(
+        adminPublic: 'pinned',
+        clusterId: 'cluster',
+        bootstrapUrls: ['https://primary.test/'],
+        store: db.relayHa,
+        now: () => now,
+        native: (command) {
+          if (command['op'] == 'verify_status') {
+            final nonce = command['nonce'] as String;
+            final count = attempts.update(nonce, (c) => c + 1, ifAbsent: () => 1);
+            expect(command['now'], '$now');
+            expect(command['status'], same(inputs.putIfAbsent(nonce, () => command['status'])));
+            if (count == 1 || scenario != 'short skew') {
+              if (scenario == 'short skew') now += 100;
+              throw const FormatException('unverified');
+            }
+          }
+          return verify(command);
+        },
+        transport: (endpoint, method, path, body) async {
+          if (path.endsWith('/config')) return config;
+          return {
+            ...status(endpoint, path),
+            'issued_at': scenario == 'large skew' ? '4001' : '2001',
+          };
+        },
+      );
+      if (scenario == 'short skew') {
+        expect((await client.discover())['ready'], isTrue);
+      } else {
+        await expectLater(client.discover(), throwsA(isA<RelayHaException>()));
+        expect((await db.relayHa.clusterState('cluster'))?['active_base_uri'], isNull);
+      }
+      expect(attempts, isNotEmpty);
+      expect(attempts.values, everyElement(scenario == 'large skew' ? 1 : 2));
+    });
+  }
+
+  test('old relay declines roster operations before signing and keeps basic service', () async {
+    var sends = 0;
+    client = makeClient((endpoint, method, path, body) async {
+      if (path.endsWith('/config')) return config;
+      if (path.contains('/status?')) {
+        return {...status(endpoint, path), 'capabilities': ['intro', 'mailbox', 'route']};
+      }
+      sends++;
+      return {'ok': true};
+    });
+    for (final kind in ['lookup_device_roster', 'publish_device_roster']) {
+      await expectLater(
+        client.request(
+          path: 'v2/accounts/devices', requestKind: kind, actorId: 'device',
+          operationId: 'test', identityJson: '{}', body: {},
+        ),
+        throwsA(isA<RelayHaException>().having(
+          (e) => e.code, 'code', 'ACCOUNT_DEVICES_UNAVAILABLE',
+        )),
+      );
+    }
+    expect(sends, 0);
+    expect(client.activeBaseUri, Uri.parse('https://primary.test/'));
+  });
+
+  for (final delay in ['30', HttpDate.format(DateTime.fromMillisecondsSinceEpoch(31000, isUtc: true))]) {
+    test('roster 503 honors $delay without reading a stalled body', () async {
+      final stalled = StreamController<List<int>>();
+      addTearDown(stalled.close);
+      var lookups = 0;
+      client = HttpOverrides.runZoned(
+        () => AndroidRelayHaClient(
+          adminPublic: 'pinned', clusterId: 'cluster',
+          bootstrapUrls: ['https://primary.test/'],
+          native: verify, store: db.relayHa, now: () => 1000,
+        ),
+        createHttpClient: (_) => _ProbeHttp((uri) async {
+          if (uri.path.endsWith('/config')) return _ProbeResponse.ok(config);
+          if (uri.path.endsWith('/status')) {
+            return _ProbeResponse.ok(status(uri, uri.toString()));
+          }
+          if (uri.path.endsWith('/lookup')) {
+            lookups++;
+            return _ProbeResponse.unavailable(stalled.stream, delay);
+          }
+          return _ProbeResponse.ok({'items': []});
+        }, allowPost: true),
+      );
+      for (var i = 0; i < 2; i++) {
+        await expectLater(client.request(
+          path: 'v2/accounts/devices/lookup', requestKind: 'lookup_device_roster',
+          actorId: 'sender', operationId: 'retry-$i', identityJson: '{}', body: {},
+        ), throwsA(isA<RelayHaException>()
+            .having((e) => e.code, 'code', 'HTTP_503')
+            .having((e) => e.retryAfter, 'delay', greaterThan(const Duration(seconds: 20)))));
+      }
+      expect(lookups, 1);
+      expect(await client.request(
+        path: 'v2/mailbox/pull', requestKind: 'mailbox_pull',
+        actorId: 'sender', operationId: 'pull', identityJson: '{}', body: {},
+      ), {'items': []});
+    });
+  }
+
   for (final (code, body) in [(502, ''), (503, '<html>offline</html>'), (504, '{}')]) {
     test('gateway $code requires fresh discovery before a single retry', () async {
       final writes = <String>[];
@@ -929,6 +1042,47 @@ void main() {
       expect(sent[0]['body_b64'], sent[1]['body_b64']);
     },
   );
+
+  for (final seconds in [1, 30]) {
+    test('store respects replica Retry-After of $seconds seconds', () async {
+      final sent = <Map<String, Object?>>[];
+      final elapsed = Stopwatch();
+      client = makeClient((node, method, path, body) async {
+        if (path == 'v2/cluster/config') return config;
+        if (method == 'GET') return status(node, path);
+        sent.add(body!);
+        if (sent.length == 1) {
+          elapsed.start();
+          throw RelayHaException(
+            'REPLICA_UNAVAILABLE',
+            retryAfter: Duration(seconds: seconds),
+          );
+        }
+        elapsed.stop();
+        return {'status': 'ok'};
+      });
+      final work = client.request(
+        path: 'v2/envelopes',
+        requestKind: 'store_envelope',
+        actorId: 'actor',
+        operationId: 'store-retry',
+        identityJson: '{}',
+        body: {'sample': 1},
+      );
+      if (seconds > 2) {
+        await expectLater(work, throwsA(isA<RelayHaException>().having(
+          (e) => e.retryAfter, 'retryAfter', Duration(seconds: seconds),
+        )));
+        expect(sent, hasLength(1));
+      } else {
+        expect((await work)['status'], 'ok');
+        expect(elapsed.elapsedMilliseconds, greaterThanOrEqualTo(990));
+        expect(sent, hasLength(2));
+        expect(sent.first['body_b64'], sent.last['body_b64']);
+        expect((sent.last['auth'] as Map)['operation_id'], 'store-retry');
+      }
+    });
+  }
 
   test(
     'persistent busy stays bounded and is not reported as quorum loss',

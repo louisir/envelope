@@ -18,7 +18,6 @@ public sealed class ChatViewModel : PageViewModel
     private bool _isReading;
     private string _filter = "all";
     private ChatDrafts _drafts = new(null);
-    private bool _isMultiDevice;
     private readonly HashSet<string> _markingRead = new(StringComparer.Ordinal);
     private string? _messageConversationId;
 
@@ -158,7 +157,7 @@ public sealed class ChatViewModel : PageViewModel
 
     public bool HasSelection => SelectedConversation is not null;
 
-    public bool CanSeal => HasSelection && !_isMultiDevice;
+    public bool CanSeal => HasSelection;
 
     public bool CanSend => HasSelection && !string.IsNullOrWhiteSpace(MessageText);
 
@@ -199,7 +198,6 @@ public sealed class ChatViewModel : PageViewModel
             SetFilter("all");
             SearchText = string.Empty;
         }
-        _isMultiDevice = snapshot.Identity?.IsMultiDevice == true;
         var selectedId = _pendingConversationId ?? SelectedConversation?.Id;
         Conversations.Clear();
         foreach (var item in snapshot.Conversations.OrderByDescending(item => item.LastActivity))

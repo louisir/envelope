@@ -9,6 +9,10 @@
     <UseAppHost>false</UseAppHost>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../groups/Groups.cs" />
+    <Compile Include="../sync/Sync.cs" />
+    <Compile Include="../files/Files.cs" />
+    <Compile Include="../history/History.cs" />
     <ProjectReference Include="../../../apps/envelope_windows/Envelope.Windows/Envelope.Windows.csproj" />
     <Using Include="System.IO" />
     <Using Include="System.Net.Http" />

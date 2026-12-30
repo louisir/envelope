@@ -1574,7 +1574,7 @@ class MainActivity : FlutterFragmentActivity() {
             ?: error("prefix is required")
         val keep = ((args["keep"] as? Number)?.toInt() ?: 1).coerceAtLeast(0)
         try {
-            result.success(pruneSavedFilesUnder(childDir, prefix, keep))
+            result.success(pruneSavedFilesUnder(childDir, prefix, keep, args["preserve"] as? String))
         } catch (error: Throwable) {
             result.error("ENVELOPE_SECURE_STORE", error.message, null)
         }
@@ -1587,7 +1587,7 @@ class MainActivity : FlutterFragmentActivity() {
         val name: String,
     )
 
-    private fun pruneSavedFilesUnder(childDir: String, prefix: String, keep: Int): Int {
+    private fun pruneSavedFilesUnder(childDir: String, prefix: String, keep: Int, preserve: String? = null): Int {
         val normalizedChildDir = sanitizePathSegment(childDir)
         val normalizedPrefix = sanitizeFileName(prefix)
         if (normalizedPrefix.isBlank()) {
@@ -1615,9 +1615,19 @@ class MainActivity : FlutterFragmentActivity() {
             }
             ?: emptyList()
 
-        val candidates = (mediaStoreCandidates + fileCandidates)
+        // Downloads can appear through both ContentResolver and File.
+        // Count each name once, retaining the just-completed archive even
+        // with coarse timestamps or a clock adjustment.
+        val account = normalizedPrefix.startsWith("account-auto-")
+        val matching = (mediaStoreCandidates + fileCandidates)
+            .filter { !account || (it.name.startsWith(normalizedPrefix) &&
+                it.name.removePrefix(normalizedPrefix).matches(Regex("[0-9a-f]{32}[.]json"))) }
+            .distinctBy { it.name }
+        if (preserve != null && matching.none { it.name == preserve }) return 0
+        val candidates = matching
             .sortedWith(
-                compareByDescending<SavedFileCandidate> { it.modifiedAt }
+                compareByDescending<SavedFileCandidate> { it.name == preserve }
+                    .thenByDescending { it.modifiedAt }
                     .thenByDescending { it.name },
             )
         var deleted = 0

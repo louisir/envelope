@@ -185,8 +185,12 @@ async fn foreground_wake_latency() -> Result<()> {
     exercise_devices(DeviceCase::WakeLatency).await
 }
 
+#[path = "roster_recovery.rs"]
+mod roster_recovery;
+
 #[derive(PartialEq)]
 enum DeviceCase {
+    RosterRace,
     Delivery,
     ConcurrentReceipts,
     FirstContact,
@@ -334,6 +338,9 @@ async fn exercise_devices(case: DeviceCase) -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(12))
         .build()?;
+    if case == DeviceCase::RosterRace {
+        return roster_recovery::exercise(&http, &s1, &s2, &config, &etcd.root).await;
+    }
     let now = now_ms();
     let alice = Identity::generate("Alice");
     let bob = Identity::generate("Bob");
@@ -777,10 +784,49 @@ async fn exercise_devices(case: DeviceCase) -> Result<()> {
         .await?
         .context("standby directory missing")?;
     ensure!(replicated.version == 2, "standby missed device revocation");
+
+    // Hand over only after both replicas have applied the revocation. Check
+    // the same membership decisions on both stores and continue live traffic.
+    s1.coordinator.control.release(&session).await?;
+    let next = Arc::new(
+        s2.coordinator.control
+            .try_acquire("S2", "S2-disk-1", "devices-session-000000002")
+            .await?
+            .context("standby did not acquire leadership")?,
+    );
+    ensure!(next.term > session.term, "handover did not advance term");
+    *s2.coordinator.session.write().await = Some(next.clone());
+    ensure!(s2.coordinator.control.publish_ready(&next, head, ServiceMode::Normal).await?);
+    for node in [&s1, &s2] {
+        let store = &node.coordinator.store;
+        let former = envelope_server::ha::multi_device::device_contact(
+            store, &alice_w.0.public.key_id, now_ms(),
+        ).await;
+        ensure!(matches!(former, Err(ref e) if e.to_string().contains("device revoked")));
+        let active = envelope_server::ha::multi_device::device_contact(
+            store, &alice_a.0.public.key_id, now_ms(),
+        ).await?;
+        ensure!(active.as_ref() == Some(&alice_a.0.public));
+    }
+    let pending = pull(&http, &s2, &config, &alice_a.0).await?;
+    ensure!(pending.items.iter().filter(|item| item.binding == live_binding).count() == 1);
+    delivered(&http, &s2, &config, &alice_a.0, &live_binding).await?;
+    queued.logical_message_id = "healthy-after-handover".into();
+    let fresh = store_event(
+        &http, &s2, &bob_w, &bob_roster, RosterEntry(&alice_a.1, &revoked), &queued, 303,
+    ).await?;
+    let inbox = pull(&http, &s2, &config, &alice_a.0).await?;
+    ensure!(inbox.items.iter().all(|item| item.binding != live_binding));
+    ensure!(inbox.items.iter().filter(|item| item.binding == fresh).count() == 1);
+    delivered(&http, &s2, &config, &alice_a.0, &fresh).await?;
+    let final_head = finish_replication(&s2, &s1).await?;
+    ensure!(final_head > head, "no post-handover commits");
+    println!("Device revocation retained on both replicas, pending and fresh deliveries completed after handover {head}->{final_head}");
     std::fs::write(
         etcd.root.join("multi-device-verified.json"),
         serde_json::to_vec_pretty(&json!({
-        "both_applied_head":head,"independent_device_mailboxes":true,"mailbox_without_route":true,
+        "both_applied_head":final_head,"before_handover":head,"revocation_after_handover":true,
+        "independent_device_mailboxes":true,"mailbox_without_route":true,
         "android_ack_preserves_windows_delivery":true,"self_mirror_logical_id":true,
         "windows_sends_with_only_own_key":true,"revocation_denied":true,"route_certificate_bound":true,"route_refresh_after_roster_change":true,"revocation_replicated":true,
         "queued_revoked_sender_and_recipient_forbidden":true,"queued_active_sibling_replicated":true,

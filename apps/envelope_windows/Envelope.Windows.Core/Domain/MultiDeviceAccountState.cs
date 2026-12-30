@@ -23,6 +23,8 @@ public sealed class MultiDeviceAccountState
     public Dictionary<string, MultiDeviceContactStamp> ContactStamps { get; init; } = new(StringComparer.Ordinal);
     public Dictionary<string, StoredContact> ContactTombstones { get; init; } = new(StringComparer.Ordinal);
     public Dictionary<string, string> AppliedEvents { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, Dictionary<int, string>> FileParts { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> FileHeaders { get; init; } = new(StringComparer.Ordinal);
 }
 
 public sealed record PendingDeviceLinkState(

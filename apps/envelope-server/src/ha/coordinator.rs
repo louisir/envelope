@@ -58,6 +58,7 @@ pub(super) mod replicas;
 
 pub struct Coordinator {
     pub(super) mailbox_wake: super::mailbox_wake::WakeRegistry,
+    applied_change: tokio::sync::Notify,
     pub capacity: CapacityLimits,
     quota_cursor: Mutex<Option<String>>,
     pub config: ClusterConfigV2,
@@ -96,6 +97,7 @@ impl Coordinator {
         let config_history=BTreeMap::from([((config.control_generation.0,config.config_epoch.0),config.clone())]);
         Ok(Self {capacity:CapacityLimits::default(),quota_cursor:Mutex::new(Some(String::new())),config,node_id,store,control,peer,peer_url,peer_urls:peer_urls.into(),signing_secret,config_history,administrator_public:None,session:RwLock::new(None),commit:Mutex::new(()),apply:Mutex::new(()),
             mailbox_wake:super::mailbox_wake::WakeRegistry::new(),
+            applied_change: tokio::sync::Notify::new(),
             first_sender_hash:RandomState::new(),first_sender_gates:std::array::from_fn(|_|Mutex::new(())),
             result_gates:std::array::from_fn(|_|Mutex::new(())),
             preparations:Semaphore::new(4),prepare_bytes:Semaphore::new(32*1024*1024),reconcile_cursors:Mutex::new((None,None)),expiry_cursor:Mutex::new(String::new())})
@@ -213,6 +215,7 @@ impl Coordinator {
             self.store.apply(&CommitDecision {cluster_id:self.config.cluster_id.clone(),control_generation:self.config.control_generation.0,
                 commit_index:decided.index,attempt_id:decided.attempt_id.clone(),payload_hash:decided.payload_hash.clone(),evidence:entry.value.clone()}).await?;
             applied+=1;
+            self.applied_change.notify_waiters();
         }
         Ok(())
     }
@@ -246,6 +249,25 @@ impl Coordinator {
     pub async fn finish_read(&self,session:&LeaderSession)->Result<()> { self.control.check_authority(session,true).await?; Ok(()) }
 
     pub async fn status(&self,nonce:String)->Result<ClusterStatus> {
+        // Subscribe before either read. A control commit may land between
+        // reading SQLite and reading the head. Wait only for an actual apply,
+        // never hold the commit or apply gate, and never advance a sampled index.
+        let changed = self.applied_change.notified();
+        let mut status = self.status_snapshot(nonce.clone()).await?;
+        if status.role == NodeRole::Leader && status.reason_code == "OK" && !status.ready
+            && status.applied_index.0.checked_add(1) == Some(status.commit_index.0)
+            && tokio::time::timeout(Duration::from_millis(60), changed).await.is_ok()
+        {
+            // Notification is not a readiness proof. A changed lease, term,
+            // or another concurrent commit must be reflected in the reply.
+            status = self.status_snapshot(nonce).await?;
+        }
+        ensure!(now_ms()<status.expires_at.0,"status read exceeded freshness window");
+        self.sign(&mut status)?;
+        Ok(status)
+    }
+
+    async fn status_snapshot(&self,nonce:String)->Result<ClusterStatus> {
         let issued=now_ms();
         let applied=self.store.applied_index().await?;
         let snapshot=self.control.snapshot(&[]).await?;
@@ -255,7 +277,7 @@ impl Coordinator {
         let valid_ready=ready.as_ref().zip(leader.as_ref()).is_some_and(|(r,l)|r.leader_token==l.session_token)
             && snapshot.ready.as_ref().zip(snapshot.leader.as_ref()).is_some_and(|(r,l)|r.lease_id==l.lease_id);
         let node_ready=self_is_leader && valid_ready && applied==snapshot.head_index;
-        let mut status=ClusterStatus {protocol_version:2,cluster_id:self.config.cluster_id.clone(),control_generation:self.config.control_generation,
+        let status=ClusterStatus {protocol_version:2,cluster_id:self.config.cluster_id.clone(),control_generation:self.config.control_generation,
             config_epoch:self.config.config_epoch,node_id:self.node_id.clone(),node_incarnation:self.config.node(&self.node_id)?.node_incarnation.clone(),nonce,
             role:if self_is_leader {NodeRole::Leader} else if applied<snapshot.head_index {NodeRole::Recovering} else {NodeRole::Follower},
             mode:if node_ready {ready.as_ref().unwrap().mode} else {ServiceMode::Unavailable},leader_node_id:leader.map(|l|l.node_id),
@@ -265,7 +287,6 @@ impl Coordinator {
             capabilities:vec!["account-devices".into(),"intro".into(),"mailbox".into(),"route".into()],node_signature:String::new()};
         ensure!(now_ms()<status.expires_at.0,"status read exceeded freshness window");
         // Do not restamp an old control read after a long scheduler pause.
-        self.sign(&mut status)?;
         Ok(status)
     }
 
@@ -456,6 +477,21 @@ impl Coordinator {
     }
 
     pub async fn record_result(&self,request:&SignedRequest)->Result<serde_json::Value> {
+        match self.record_result_once(request).await {
+            Err(first) if first.is::<super::control::RpcExhausted>() => {
+                // A transaction may have committed before its response was lost.
+                // Drop all first-attempt locks, then replay the original signed
+                // operation once through fresh authority, roster and inbox checks.
+                // Keep the original RPC deadline and never infer success locally.
+                tracing::warn!("recipient result control RPC exhausted, rechecking original operation");
+                tokio::time::timeout(Duration::from_secs(3),self.record_result_once(request))
+                    .await.unwrap_or(Err(first))
+            }
+            result => result,
+        }
+    }
+
+    async fn record_result_once(&self,request:&SignedRequest)->Result<serde_json::Value> {
         let body=request.decoded_body(16*1024)?;
         let result_body:RecordResultBody=serde_json::from_slice(&body)?;
         let (session,_)=self.barrier().await?;

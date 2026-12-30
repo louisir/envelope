@@ -20,7 +20,9 @@ public sealed record HaDeploymentTrust(string AdminPublic, IReadOnlyList<string>
 }
 
 public sealed class EnvelopeHaServerException(string code, HttpStatusCode status, TimeSpan? retryAfter = null, string? reason = null)
-    : IOException($"HA 服务返回 {code} ({(int)status})。")
+    : IOException(code == "ACCOUNT_DEVICES_UNAVAILABLE"
+        ? "当前中继尚未支持多设备账户，请等待中继升级后重试。"
+        : $"HA 服务返回 {code} ({(int)status})。")
 {
     public string Code { get; } = code;
     public HttpStatusCode StatusCode { get; } = status;
@@ -216,8 +218,21 @@ public sealed class EnvelopeHaServerClient : IDisposable
             ? await RequestOnceAtAsync(uri, path, null, timeout, statusProbe: true).ConfigureAwait(false)
             : await RequestAtAsync(uri, path, null, token, onBusy, onHeaders).ConfigureAwait(false);
         var config = _config!;
-        var status = _protocol.VerifyStatus(_configJson!, json, nonce, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            StatusWatermark(config));
+        // A small clock lead can exceed the verifier's one-second window.
+        // Bound the wait and recheck the same signed reply against real time.
+        HaClusterStatus Verify() => _protocol.VerifyStatus(_configJson!, json, nonce,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), StatusWatermark(config));
+        HaClusterStatus status;
+        try { status = Verify(); }
+        catch (EnvelopeNativeException)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var element = EnvelopeHaProtocol.Element(json);
+            if (!element.TryGetProperty("issued_at", out var value) || value.ValueKind != JsonValueKind.String ||
+                !long.TryParse(value.GetString(), out var issued) || issued <= now || issued > now + 3000) throw;
+            await Task.Delay((int)Math.Max(25, issued - now - 950), probe ?? token).ConfigureAwait(false);
+            status = Verify();
+        }
         if (status.NodeId != node.NodeId) throw new InvalidDataException("状态响应节点与访问地址不一致。");
         var next = new HaClusterWatermark(status.ClusterId, status.ControlGeneration, status.ConfigEpoch,
             status.LeaderTerm, status.Role == "leader" && status.Ready ? uri.AbsoluteUri :
@@ -383,6 +398,9 @@ public sealed class EnvelopeHaServerClient : IDisposable
     private string SignRequest(HaClusterConfig config, string kind, object body, string identityJson,
         string actorId, string operationId)
     {
+        if (kind is RosterKind or "publish_device_roster" &&
+            _status?.Capabilities?.Contains("account-devices", StringComparer.Ordinal) != true)
+            throw new EnvelopeHaServerException("ACCOUNT_DEVICES_UNAVAILABLE", HttpStatusCode.NotImplemented);
         var bodyBytes = Encoding.UTF8.GetBytes(EnvelopeHaProtocol.Serialize(body));
         var auth = new
         {
@@ -417,7 +435,7 @@ public sealed class EnvelopeHaServerClient : IDisposable
     // long Retry-After even when its response belonged to a discarded sibling.
     private void NoteRosterLimit(EnvelopeHaServerException error)
     {
-        if (error.StatusCode != HttpStatusCode.TooManyRequests ||
+        if (error.StatusCode is not (HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable) ||
             error.RetryAfter is not { } delay || delay <= TimeSpan.Zero) return;
         var until = Environment.TickCount64 + (long)Math.Ceiling(delay.TotalMilliseconds);
         _rosterRetryAt = Math.Max(_rosterRetryAt, until);
@@ -519,7 +537,20 @@ public sealed class EnvelopeHaServerClient : IDisposable
             }
             try { return await response.ConfigureAwait(false); }
             catch (EnvelopeHaServerException error) when (error.CanRediscover && attempt == 0)
-            { TimingForVerification?.Invoke("rediscover", 0, (int)error.StatusCode); _status = null; State = HaConnectionState.Suspect; rediscover = true; }
+            {
+                // A busy replica can require rediscovery and a minimum delay.
+                // Keep long waits on the durable retry queue, as for 429.
+                if (path == "v2/envelopes" && error.StatusCode == HttpStatusCode.ServiceUnavailable &&
+                    error.Code == "REPLICA_UNAVAILABLE" && error.RetryAfter is { } delay && delay > TimeSpan.Zero)
+                {
+                    if (delay > TimeSpan.FromSeconds(2)) throw;
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                }
+                TimingForVerification?.Invoke("rediscover", 0, (int)error.StatusCode);
+                _status = null;
+                State = HaConnectionState.Suspect;
+                rediscover = true;
+            }
             catch (EnvelopeHaServerException error) when (attempt == 0 && CanRetryBusy(error))
             {
                 // The operation ID and business body remain unchanged on retry.
@@ -542,7 +573,8 @@ public sealed class EnvelopeHaServerClient : IDisposable
                 if (State != HaConnectionState.UpgradeRequired) State = HaConnectionState.Suspect;
                 throw;
             }
-            catch (EnvelopeHaServerException error) when (path == RosterPath && error.StatusCode == HttpStatusCode.TooManyRequests)
+            catch (EnvelopeHaServerException error) when (path == RosterPath &&
+                error.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable)
             {
                 NoteRosterLimit(error);
                 throw;
@@ -695,6 +727,11 @@ public sealed class EnvelopeHaServerClient : IDisposable
         // probe timeout followed by a second discovery before Retry-After.
         if ((statusProbe || path == RosterPath) && response.StatusCode == HttpStatusCode.TooManyRequests)
             throw new EnvelopeHaServerException("RATE_LIMITED", response.StatusCode, RetryAfter(response));
+        // Explicit backoff overrides rediscovery, including for a slow or
+        // non-JSON proxy response. Only this lookup is deferred.
+        if (path == RosterPath && response.StatusCode == HttpStatusCode.ServiceUnavailable &&
+            RetryAfter(response) is { } defer && defer > TimeSpan.Zero)
+            throw new EnvelopeHaServerException("HTTP_ERROR", response.StatusCode, defer);
         if (path == RosterPath && response.StatusCode == HttpStatusCode.UpgradeRequired)
         {
             if (!inboxRead) State = HaConnectionState.UpgradeRequired;

@@ -326,6 +326,54 @@ void main() {
     expect((await read(other)).contactJson, member(other).contactJson);
     await expectUnsent();
   });
+  test('later group invite requires the signed pending recipient and a viable prior group', () {
+    final g = group(AndroidGroupPolicy.consensus, epoch: 4);
+    final pending = AndroidGroupMemberRecord(
+      groupId: id, keyId: me, displayName: me, contactJson: jsonEncode({'key_id': me}),
+      role: AndroidGroupMemberRole.member, status: AndroidGroupMemberStatus.pending,
+      trustState: AndroidGroupTrustState.consensusPending,
+      invitedByKeyId: owner, updatedAtUnixMs: g.updatedAtUnixMs,
+    );
+    final prior = [
+      member(owner),
+      for (final key in [other, 'third']) member(key).copyWith(invitedByKeyId: owner),
+    ];
+    final proposal = {
+      'type': 'group_invite', 'actor_key_id': owner,
+      'created_at_unix_ms': g.updatedAtUnixMs, 'invited_key_ids': [me],
+    };
+    final roster = [...prior, pending];
+    expect(validLaterGroupInvite(g, roster, proposal, me), isTrue);
+    for (final wrong in [
+      {...proposal, 'actor_key_id': other},
+      {...proposal, 'invited_key_ids': [other]},
+      {...proposal, 'invited_key_ids': [me, me]},
+      {...proposal, 'invited_key_ids': [me, 'missing']},
+      {...proposal, 'created_at_unix_ms': 100},
+    ]) {
+      expect(validLaterGroupInvite(g, roster, wrong, me), isFalse);
+    }
+    expect(validLaterGroupInvite(g, [...prior.take(2), pending], proposal, me), isFalse);
+    expect(validLaterGroupInvite(g, [...prior, pending.copyWith(
+      status: AndroidGroupMemberStatus.active,
+    )], proposal, me), isFalse);
+  });
+
+  test('verified trust can be revoked locally and stale approval remains invalid', () async {
+    await seed(AndroidGroupPolicy.verified);
+    final selected = await select();
+    final before = await read(owner);
+    await db.verifyGroupMember(selected.group, before, trusted: false);
+    await db.close();
+    await open();
+    expect((await read(owner)).trustState, unverified);
+    expect((await read(owner)).updatedAtUnixMs, before.updatedAtUnixMs);
+    await expectLater(db.verifyGroupMember(selected.group, before), throwsStateError);
+    await expectLater(stage(selected, 1), throwsStateError);
+    await db.verifyGroupMember(selected.group, await read(owner));
+    expect((await read(owner)).trustState, verified);
+  });
+
   test('verification prompt cannot resurrect a removed member', () async {
     await seed(AndroidGroupPolicy.verified);
     final selected = await select();

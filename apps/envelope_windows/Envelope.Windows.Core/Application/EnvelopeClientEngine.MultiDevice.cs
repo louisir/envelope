@@ -563,7 +563,8 @@ public sealed partial class EnvelopeClientEngine
             author_device_id = RequireMultiDeviceAccount().ContactStamps[entry.Contact.KeyId].AuthorDeviceId,
         }).ToArray() });
 
-    private async Task<ChatMessageRecord> SendMultiDeviceTextCoreAsync(string recipientKeyId, string text, CancellationToken cancellationToken)
+    private async Task<ChatMessageRecord> SendMultiDeviceTextCoreAsync(string recipientKeyId, string text, CancellationToken cancellationToken,
+        DeviceFile? attachment = null)
     {
         var phase = DeviceSendPhaseForVerification;
         phase?.Invoke("engine");
@@ -577,35 +578,38 @@ public sealed partial class EnvelopeClientEngine
         phase?.Invoke("peer_roster");
         if (peerRoster.GetProperty("devices").GetArrayLength() == 0) throw new InvalidOperationException("对方没有可接收的有效设备。");
         var ownRoster = Wire(account.OwnRosterJson);
-        var eventValue = MultiDeviceEventCore("chat_text", Guid.NewGuid().ToString("N"), peer.KeyId,
-            new { text = text.Trim(), peer_account_contact = Wire(peer.ContactJson) });
+        var events = attachment is null
+            ? new[] { MultiDeviceEventCore("chat_text", Guid.NewGuid().ToString("N"), peer.KeyId,
+                new { text = text.Trim(), peer_account_contact = Wire(peer.ContactJson) }) }
+            : DeviceFileEvents(peer, attachment);
+        var eventValue = events[0];
         var targets = peerRoster.GetProperty("devices").EnumerateArray().Select(certificate => (certificate, peerRoster))
             .Concat(ownRoster.GetProperty("devices").EnumerateArray().Where(certificate =>
                 certificate.GetProperty("device_contact").GetProperty("key_id").GetString() != RequireIdentity().KeyId)
                 .Select(certificate => (certificate, ownRoster))).ToArray();
-        var counters = await ReserveMessageCountersCoreAsync(targets.Length, cancellationToken).ConfigureAwait(false);
+        var counters = await ReserveMessageCountersCoreAsync(targets.Length * events.Length, cancellationToken).ConfigureAwait(false);
         phase?.Invoke("counters");
         var ownCertificate = OwnDeviceCertificateCore();
-        var work = new OutboundWorkItem[targets.Length];
+        var work = new OutboundWorkItem[counters.Count];
         var logicalId = MultiDeviceLogicalId(eventValue);
         void SealTarget(int index)
         {
-            var (certificate, roster) = targets[index];
-            var sealedEvent = SealMultiDeviceCore(eventValue, ownCertificate, ownRoster, certificate, roster, counters[index]);
+            var (certificate, roster) = targets[index % targets.Length];
+            var sealedEvent = SealMultiDeviceCore(events[index / targets.Length], ownCertificate, ownRoster, certificate, roster, counters[index]);
             var contact = _native.ParseContact(certificate.GetProperty("device_contact").GetRawText());
             work[index] = new(new StoredContact(contact.KeyId, contact.DisplayName, contact.ContactJson),
-                sealedEvent.GetProperty("envelope_id").GetString()!, sealedEvent.GetProperty("envelope_b64").GetString()!, logicalId, index, targets.Length,
+                sealedEvent.GetProperty("envelope_id").GetString()!, sealedEvent.GetProperty("envelope_b64").GetString()!, logicalId, index, work.Length,
                 roster.GetProperty("root_contact").GetProperty("key_id").GetString(), BindDevicePair(ownCertificate, certificate));
         }
         // Each device uses its own reserved counter and independent native
         // request. Keep _gate, stable target order, and one atomic batch save.
         if (targets.Length == 1 || Environment.ProcessorCount == 1 || _native is not Native.EnvelopeNativeClient)
-            for (var i = 0; i < targets.Length; i++) SealTarget(i);
+            for (var i = 0; i < work.Length; i++) SealTarget(i);
         else
         {
             try
             {
-                Parallel.For(0, targets.Length, new ParallelOptions
+                Parallel.For(0, work.Length, new ParallelOptions
                 {
                     MaxDegreeOfParallelism = Math.Min(3, Environment.ProcessorCount), CancellationToken = cancellationToken,
                 }, SealTarget);
@@ -619,17 +623,28 @@ public sealed partial class EnvelopeClientEngine
         phase?.Invoke("sealed");
         var message = new ChatMessageRecord(work[0].EnvelopeId, peer.KeyId, MessageDirection.Outgoing, peer.KeyId,
             peer.DisplayLabel, eventValue.GetProperty("created_at_unix_ms").GetInt64(), counters[0], text.Trim(),
-            work[0].EnvelopeBase64, DeliveryState.Pending, LogicalMessageId: logicalId, DeliveryDetail: "已保存全部设备的独立待发信封。");
-        var eventHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CanonicalJson(eventValue))));
-        account.AppliedEvents[logicalId] = eventHash;
+            work[0].EnvelopeBase64, DeliveryState.Pending, attachment?.Path, attachment?.Mime, attachment?.Name,
+            LogicalMessageId: logicalId, DeliveryDetail: "已保存全部设备的独立待发信封。");
+        foreach (var evt in events)
+            account.AppliedEvents[MultiDeviceLogicalId(evt)] = DeviceHash(Encoding.UTF8.GetBytes(CanonicalJson(evt)));
         try { await StageOutboundBatchCoreAsync(work, cancellationToken, message).ConfigureAwait(false); }
-        catch { account.AppliedEvents.Remove(logicalId); throw; }
+        catch { foreach (var evt in events) account.AppliedEvents.Remove(MultiDeviceLogicalId(evt)); throw; }
         phase?.Invoke("staged");
+        // The complete encrypted outbox is already durable. For large files
+        // keep at most three HTTP stores in flight, but collect completed
+        // responses before applying them to the state. A crash can replay
+        // only the original, durably staged operations. Route checks still
+        // run independently. Direct deliveries never enter this window.
+        var fileWindow = attachment is not null && work.Length >= 48 &&
+            _haServer is not null && DeviceEnvelopeDeliveryForVerification is null;
         var firstBatch = true;
-        foreach (var batch in work.Chunk(3))
+        for (var offset = 0; offset < work.Length;)
         {
+            var batch = work[offset..Math.Min(work.Length, offset + (fileWindow ? 48 : 3))];
             var started = new (object Body, Task<string> Request)?[batch.Length];
             var firstToDeliver = 0;
+            var routedBatch = batch.Length > 1 && DeviceEnvelopeDeliveryForVerification is null &&
+                HasDeviceRoutes && _haServer is not null;
             try
             {
                 if (batch.Length > 1 && DeviceEnvelopeDeliveryForVerification is null &&
@@ -644,7 +659,14 @@ public sealed partial class EnvelopeClientEngine
                         var request = server.TryStartStore(body, identity.IdentityJson, identity.KeyId, ha.OperationId, cancellationToken, out var expired);
                         // Only the first child can move its ordinary discovery
                         // ahead of dispatch. Never rebind around in-flight I/O.
-                        var refreshFirst = firstBatch && i == 0 && expired;
+                        if (fileWindow && i > 0 && request is null)
+                        {
+                            // Commit the completed prefix before refreshing a
+                            // stale endpoint. Resume from the first unsent ID.
+                            Array.Resize(ref batch, i);
+                            break;
+                        }
+                        var refreshFirst = (firstBatch || fileWindow) && i == 0 && expired;
                         if (refreshFirst)
                         {
                             Timing("store_refresh_start");
@@ -672,11 +694,54 @@ public sealed partial class EnvelopeClientEngine
                         }
                         if (request is not null) started[i] = (body, request);
                         if (refreshFirst) Timing("store_refresh_dispatched");
+                        if (fileWindow && ((i + 1) % 3 == 0 || i + 1 == batch.Length))
+                        {
+                            var ok = await AwaitFileStoresAsync(started, i - i % 3, i + 1, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (!ok)
+                            {
+                                Array.Resize(ref batch, i + 1);
+                                fileWindow = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (routedBatch)
+                {
+                    // Route each child exactly once under the engine gate. A direct
+                    // receipt, a local rejection or synchronous fallback is final
+                    // for this attempt. Only deferred slots require a second pass.
+                    for (var i = 0; i < batch.Length; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var slot = i;
+                        await DeliverHaEnvelopeCoreAsync(batch[i].Contact, batch[i].EnvelopeId, cancellationToken,
+                            deferMailbox: (body, transfer) => started[slot] = (body, transfer)).ConfigureAwait(false);
+                        if (started[i] is null)
+                        {
+                            phase?.Invoke("target");
+                            if (fileWindow)
+                            {
+                                // Settle any earlier deferred replies before
+                                // continuing past a direct or synchronous result.
+                                Array.Resize(ref batch, i + 1);
+                                break;
+                            }
+                        }
+                        else if (fileWindow && ((i + 1) % 3 == 0 || i + 1 == batch.Length) &&
+                            !await AwaitFileStoresAsync(started, i - i % 3, i + 1, cancellationToken).ConfigureAwait(false))
+                        {
+                            Array.Resize(ref batch, i + 1);
+                            fileWindow = false;
+                            break;
+                        }
                     }
                 }
                 var allowBatch = true;
                 for (var i = firstToDeliver; i < batch.Length; i++)
                 {
+                    if (routedBatch && started[i] is null) continue;
                     // The next request in order owns its normal completion
                     // and retry path. Only observe its siblings' readiness.
                     if (allowBatch && i + 1 < batch.Length && started[i] is { } first && started[i + 1] is not null)
@@ -718,6 +783,7 @@ public sealed partial class EnvelopeClientEngine
                     if (attempt is { } active)
                         try { await active.Request.ConfigureAwait(false); } catch { /* handled on the serial path */ }
             }
+            offset += batch.Length;
             firstBatch = false;
         }
         // Each transport outcome has already recomputed and persisted the
@@ -728,6 +794,19 @@ public sealed partial class EnvelopeClientEngine
         if (current != before)
             await PersistCoreAsync(cancellationToken).ConfigureAwait(false);
         return current;
+    }
+
+    private static async Task<bool> AwaitFileStoresAsync(
+        (object Body, Task<string> Request)?[] started, int start, int end, CancellationToken token)
+    {
+        for (var i = start; i < end; i++)
+        {
+            if (started[i] is not { } active) return false;
+            try { await active.Request.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch { return false; } // ordered path consumes the original failed task
+        }
+        return true;
     }
 
     // Only the first successful store in the first chunk can open a window.
@@ -815,12 +894,12 @@ public sealed partial class EnvelopeClientEngine
         var payload = eventValue.GetProperty("payload");
         if (freshBatchRoster.HasValue && kind != "chat_text") throw new SingleImportRequiredException();
         if (bindingSnapshot && kind != "contact_sync") throw new InvalidDataException("绑定联系人快照的事件类型无效。");
-        if (kind is not ("chat_text" or "contact_sync" or "read_sync")) throw new InvalidDataException("当前多设备版本不支持此事件类型。");
+        if (kind is not (GroupDeviceKind or "chat_text" or "chat_file" or "contact_sync" or "read_sync")) throw new InvalidDataException("当前多设备版本不支持此事件类型。");
         if (kind == "read_sync" && (!fromOwnDevice || peerId != account.AccountKeyId))
             throw new EnvelopeCiphertextRejectedException("已读同步只允许本账户设备之间交换。");
         if (kind == "contact_sync" && (!fromOwnDevice || peerId != account.AccountKeyId)) throw new EnvelopeCiphertextRejectedException("联系人同步必须来自本账户设备。");
         if (payload.ValueKind != JsonValueKind.Object) throw new InvalidDataException("设备事件 payload 必须是对象。");
-        if (kind == "chat_text")
+        if (kind is "chat_text" or "chat_file")
         {
             if (!payload.TryGetProperty("text", out var textValue) || textValue.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(textValue.GetString()) ||
                 !payload.TryGetProperty("peer_account_contact", out var peerContactValue) || peerContactValue.ValueKind != JsonValueKind.Object)
@@ -835,6 +914,12 @@ public sealed partial class EnvelopeClientEngine
         if (eventValue.GetProperty("conversation_id").GetString() != expectedConversation)
             throw new EnvelopeCiphertextRejectedException("设备消息的账户会话不匹配。");
         if (needsApply) EnsureFreshCounter(transportSender, opened.GetProperty("message_counter").GetUInt64());
+        if (kind == GroupDeviceKind)
+            return await ReceiveGroupDeviceCoreAsync(opened,eventValue,transportSender,opaque,eventHash,
+                priorHash is not null,needsApply,cancellationToken).ConfigureAwait(false);
+        if (kind == "chat_file")
+            return await ReceiveDeviceFileAsync(opened, eventValue, transportSender, peerId, fromOwnDevice, opaque,
+                eventHash, priorHash is not null, needsApply, cancellationToken).ConfigureAwait(false);
         if (priorHash is null)
         {
             if (kind == "contact_sync") ApplyContactSyncCore(payload);
@@ -996,7 +1081,11 @@ public sealed partial class EnvelopeClientEngine
         var accountId = RequireMultiDeviceAccount().AccountKeyId;
         var children = _state.PendingEnvelopes.Where(item => item.LogicalMessageId == logicalId && item.RecipientAccountKeyId != accountId).ToArray();
         if (children.Length == 0) return;
-        var delivered = children.Where(item => item.Ha?.DeliveryState == HaDeliveryState.Delivered).ToArray();
+        var delivered = children.GroupBy(item => item.RecipientKeyId)
+            .Where(group => group.All(item => item.Ha?.DeliveryState == HaDeliveryState.Delivered))
+            .SelectMany(group => group).ToArray();
+        if (_state.Messages.Any(m=>m.LogicalMessageId==logicalId && m.ConversationId.StartsWith("grp-",StringComparison.Ordinal))
+            && delivered.Length != children.Length) delivered = [];
         var live = children.Where(item => item.Ha?.DeliveryState is not (HaDeliveryState.Expired or HaDeliveryState.Rejected)).ToArray();
         var verified = delivered.Length > 0 ? HaDeliveryState.Delivered :
             children.All(item => item.Ha?.DeliveryState == HaDeliveryState.Rejected) ? HaDeliveryState.Rejected :

@@ -29,15 +29,51 @@ internal static class VaultWriteVerification
 
     public static async Task RunAsync()
     {
+        await VerifyDiagnosticsAsync();
         VerifyScratchBuffers();
         var scratch = Directory.CreateTempSubdirectory("Envelope-WriteTest-");
         try
         {
             using var store = new WindowsSecureStore(scratch.FullName);
             var path = Path.Combine(scratch.FullName, "state-lab.vault.json");
+            var large = new string('x', 16 * 1024 * 1024 + 1);
+            await store.SaveStateAsync("lab", large);
+            var legacyLarge = JsonSerializer.Deserialize<LegacyEnvelope>(await File.ReadAllBytesAsync(path), Web)!;
+            Require(Convert.FromBase64String(legacyLarge.Ciphertext).Length == large.Length + 2,
+                "large v1 ciphertext length");
+            Require(await store.LoadStateAsync<string>("lab") == large, "large direct encoding round trip");
+            // Exercise all padding lengths and reject malformed large ciphertext
+            // through the normal authenticated reader, including after a restart.
+            foreach (var extra in new[] { "a", "ab" })
+            {
+                await store.SaveStateAsync("lab", large + extra);
+                using var restart = new WindowsSecureStore(scratch.FullName);
+                Require(await restart.LoadStateAsync<string>("lab") == large + extra, "large vault padding");
+            }
+            var malformed = await File.ReadAllBytesAsync(path);
+            Require(malformed[^2] == '"', "unexpected outer vault layout");
+            malformed[^5] = (byte)'!';
+            await File.WriteAllBytesAsync(path, malformed);
+            await MustRejectAsync(() => store.LoadStateAsync<string>("lab"));
+            await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(legacyLarge, Web));
+            Require(await store.LoadStateAsync<string>("lab") == large, "large legacy escaped base64");
+            Console.WriteLine("[PASS] Large vault direct encoding and legacy reader");
             var sample = "合成消息-🔒" + new string('A', 65537);
             await store.SaveStateAsync("lab", sample);
             var first = await File.ReadAllBytesAsync(path);
+            var prefix = Path.Combine(scratch.FullName, ".state-lab.vault.json.");
+            var keep = new[] {
+                prefix + $"writer-{Environment.ProcessId}.{Guid.NewGuid():N}.tmp",
+                prefix + $"writer-2147483647.unknown.tmp",
+                prefix + $"{Guid.NewGuid():N}.tmp",
+                Path.Combine(scratch.FullName, $".other.writer-2147483647.{Guid.NewGuid():N}.tmp"),
+            };
+            var orphan = prefix + $"writer-2147483647.{Guid.NewGuid():N}.tmp";
+            foreach (var file in keep.Append(orphan)) File.WriteAllBytes(file, first);
+            WindowsSecureStore.CollectInterruptedWrites(path);
+            Require(!File.Exists(orphan) && keep.All(File.Exists) && File.ReadAllBytes(path).SequenceEqual(first),
+                "interrupted write isolation");
+            foreach (var file in keep) File.Delete(file);
             var decoded = JsonSerializer.Deserialize<LegacyEnvelope>(first, Web)!;
             Require(decoded.Version == 1 && decoded.Algorithm == "AES-256-GCM" &&
                 Convert.FromBase64String(decoded.Nonce).Length == 12 &&
@@ -77,6 +113,40 @@ internal static class VaultWriteVerification
         await VerifyPrivateEncodingAsync();
     }
 
+    private static async Task VerifyDiagnosticsAsync()
+    {
+        var scratch = Directory.CreateTempSubdirectory("Envelope-Diagnostics-");
+        try
+        {
+            const string marker = "D7-private-sample";
+            var service = new DiagnosticLogService(scratch.FullName);
+            await service.WriteAsync("warn", "storage", new Dictionary<string, object?>
+            {
+                ["error"] = "FormatException: " + marker, ["attempt"] = 3,
+                ["nested"] = new[] { new { tag = 4, stackTrace = marker, mnemonic = marker } },
+            });
+            var current = scratch.GetFiles("*.jsonl").Single();
+            Require(!File.ReadAllText(current.FullName).Contains(marker), "diagnostic write");
+            var old = Path.Combine(scratch.FullName, "envelope-prior.jsonl");
+            File.WriteAllText(old, "{\"event\":\"prior\",\"detail\":\"" + marker + "\"}\ninvalid-" + marker);
+            var export = service.ExportTo(Path.Combine(scratch.FullName, "export"));
+            var lines = Directory.GetFiles(export, "*.jsonl").SelectMany(File.ReadAllLines).ToArray();
+            Require(!lines.Any(l => l.Contains(marker)) && lines.Any(l => l.Contains("\"attempt\":3"))
+                && lines.Any(l => l.Contains("\"event\":\"prior\"")) && File.ReadAllText(old).Contains(marker),
+                "diagnostic export");
+        }
+        finally
+        {
+            var output = new DirectoryInfo(Path.Combine(scratch.FullName, "export"));
+            if (output.Exists)
+            {
+                foreach (var subdir in output.EnumerateDirectories("envelope-diagnostics-*")) DeleteScratch(subdir);
+                output.Delete();
+            }
+            DeleteScratch(scratch);
+        }
+    }
+
     private sealed class CheckedPool : ArrayPool<byte>
     {
         public int Active { get; private set; }
@@ -97,6 +167,46 @@ internal static class VaultWriteVerification
         }
     }
 
+    // Opt-in stress regression. Keep the initial snapshot live while the engine
+    // saves and the verifier independently rereads the same authenticated slot.
+    public static async Task VerifyPendingWritesAsync()
+    {
+        var scratch = Directory.CreateTempSubdirectory("Envelope-PendingTest-");
+        try
+        {
+            using var vault = new WindowsSecureStore(scratch.FullName);
+            var store = new SecureClientStateStore(vault);
+            var initial = new WindowsClientState();
+            for (var i = 0; i < 384; i++)
+            {
+                var body = new string((char)('A' + i % 26), 966656);
+                initial.PendingEnvelopes.Add(new PendingEnvelopeRecord(i.ToString(), "peer", body, 1));
+            }
+            await store.SaveAsync(initial);
+            using var restarted = new WindowsSecureStore(scratch.FullName);
+            var reopened = new SecureClientStateStore(restarted);
+            var current = await reopened.LoadAsync();
+            var capacity = restarted.ClientStateCapacity(current);
+            var rows = new List<VaultSaveTiming>();
+            restarted.SaveTimingForVerification = rows.Add;
+            for (var n = 1; n <= 5; n++)
+            {
+                var pending = current.PendingEnvelopes;
+                pending[^1] = pending[^1] with { AttemptCount = n };
+                await reopened.SaveAsync(current);
+                var check = await reopened.LoadAsync();
+                Require(check.PendingEnvelopes.SequenceEqual(pending), "changed pending records");
+                Require(rows.Count == n && rows[^1].FileBytes <= capacity &&
+                    rows[^1].PlaintextBytes > 350 * 1024 * 1024, "size or save count mismatch");
+            }
+            GC.KeepAlive(initial);
+            Console.WriteLine($"[PASS] Pending saves={rows.Count} bytes={rows[^1].FileBytes} " +
+                $"capacity={capacity} heapLimit={GC.GetGCMemoryInfo().TotalAvailableMemoryBytes} " +
+                $"peakWorkingSet={Process.GetCurrentProcess().PeakWorkingSet64}");
+        }
+        finally { scratch.Delete(recursive: true); }
+    }
+
     private static void VerifyScratchBuffers()
     {
         const int previousLimit = 32 * 1024 * 1024;
@@ -105,6 +215,25 @@ internal static class VaultWriteVerification
             Require(WindowsSecureStore.NextClientStateBufferHint(length) == length, "unexpected vault sizing hint");
         foreach (var length in new[] { limit + 1, int.MaxValue })
             Require(WindowsSecureStore.NextClientStateBufferHint(length) == limit, "vault sizing hint exceeded cap");
+
+        // Reuse a single string to check the sizing policy without allocating
+        // hundreds of MiB in a unit test. Only the current payload matters.
+        using (var vault = new WindowsSecureStore(Path.Combine(Path.GetTempPath(), "Envelope-Hint-Only")))
+        {
+            const int mib = 1024 * 1024;
+            var state = new WindowsClientState();
+            var chunk = new PendingEnvelopeRecord("id", "recipient", new string('A', mib), 1);
+            state.PendingEnvelopes.AddRange(Enumerable.Repeat(chunk, 64));
+            Require(vault.ClientStateCapacity(state) == vault.ClientStateBufferHint, "small payload sizing");
+            state.PendingEnvelopes.Add(chunk);
+            Require(vault.ClientStateCapacity(state) > (65 + 7) * mib * 4 / 3, "outer envelope sizing");
+            state.PendingEnvelopes.AddRange(Enumerable.Repeat(chunk, 290));
+            Require(vault.ClientStateCapacity(state) >= 472 * mib, "large retry would have to grow");
+            state.PendingEnvelopes.AddRange(Enumerable.Repeat(chunk, 1800));
+            Require(vault.ClientStateCapacity(state) == 512 * mib, "large save estimate must be bounded");
+            state.PendingEnvelopes.Clear();
+            Require(vault.ClientStateCapacity(state) == vault.ClientStateBufferHint, "stale payload sizing");
+        }
 
         // Exact-size pool: the old cap would need a second rent and a 32 MiB
         // copy on the very last byte, independently of shared-pool rounding.

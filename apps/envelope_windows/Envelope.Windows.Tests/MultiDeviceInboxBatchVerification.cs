@@ -27,7 +27,7 @@ internal static partial class MultiDeviceAccountVerification
         var counter = 2000UL;
         foreach (var test in new[]
         {
-            "five", "six", "twenty-one", "write-failure", "invalid-member", "unknown-device", "busy", "yield", "cancel",
+            "five", "six", "twenty-one", "automatic-tail", "write-failure", "invalid-member", "unknown-device", "busy", "yield", "cancel",
             "http-full", "http-short", "http-advance", "http-revoked", "http-retry", "http-switch",
             "http-cancel", "http-write-failure", "http-yield", "http-busy",
             "http-first-retry", "http-stale-limit", "http-stale-upgrade",
@@ -47,7 +47,7 @@ internal static partial class MultiDeviceAccountVerification
             Require(prior.SignedResultJson is not null, "the seed message has already been signed");
             initial.RecipientResultOutbox[0] = prior with { Replicated = true };
             await store.SaveAsync(initial);
-            var size = scenario switch { "twenty-one" => 21, "short" => 4, "yield" when transport => 5, "yield" or "six" => 6, _ => 5 };
+            var size = scenario switch { "twenty-one" or "automatic-tail" => 21, "short" => 4, "yield" when transport => 5, "yield" or "six" => 6, _ => 5 };
             var page = Enumerable.Range(1, size).Select(index =>
             {
                 var invalid = scenario == "invalid-member" && index == 3;
@@ -154,7 +154,7 @@ internal static partial class MultiDeviceAccountVerification
                     return Reply(probe.Status(testConfig, uri, now));
                 if (uri.AbsolutePath == "/v2/cluster/status")
                     return Reply(new HaClusterStatus(2, config.ClusterId, "1", "1", "S1", "disk", Uri.UnescapeDataString(uri.Query[7..]),
-                        "leader", "normal", "S1", "1", "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["ha-v2"], "offline"));
+                        "leader", "normal", "S1", "1", "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["account-devices","ha-v2"], "offline"));
                 if (uri.AbsolutePath.EndsWith("/pull") && scenario == "busy" && !busy)
                     return Reply(new { protocol_version = 2, items = Array.Empty<object>() });
                 if (uri.AbsolutePath.EndsWith("/pull"))
@@ -326,7 +326,8 @@ internal static partial class MultiDeviceAccountVerification
                 uploaded.Clear();
                 busy = false;
             }
-            var synced = await engine.SynchronizeAsync();
+            var synced = scenario == "automatic-tail" ? await engine.SynchronizeAutomaticallyAsync()
+                : await engine.SynchronizeAsync();
             var durable = store.Read();
             if (scenario != "busy") probe?.CheckFinished(durable);
             if (transport) Require(lookups == 0, "HTTP cases cannot use the roster lookup delegate");
@@ -367,7 +368,7 @@ internal static partial class MultiDeviceAccountVerification
                     "after directory recovery the retained ciphertext resolves each deferred proof with a new signature");
                 continue;
             }
-            Require(writes.SequenceEqual(scenario == "six" ? [5, 6] : [size]) &&
+            Require(writes.SequenceEqual(scenario == "automatic-tail" ? [5, 10, 15, 20, 21] : scenario == "six" ? [5, 6] : [size]) &&
                 (transport || lookups == valid) && synced.Imported == valid && notices.All(n => n.Disk >= Math.Min(5, size)), "one durable transaction for at most five independently authenticated messages");
             var priorNotices = notices.Count;
             var saves = store.Saves;

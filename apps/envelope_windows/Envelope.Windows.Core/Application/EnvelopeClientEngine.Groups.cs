@@ -44,7 +44,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            EnsureMultiDeviceFeatureAvailable("群组");
+            if (HasMultiDeviceAccount) return await ChangeDeviceGroupAsync("grp-"+Guid.NewGuid().ToString("N"),"create",cancellationToken,name.Trim(),inviteeKeyIds.Distinct().ToArray(),policy.ToString().ToLowerInvariant()).ConfigureAwait(false);
             var identity = RequireIdentity();
             var invitees = inviteeKeyIds.Distinct(StringComparer.Ordinal)
                 .Where(key => key != identity.KeyId)
@@ -98,6 +98,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (HasMultiDeviceAccount) return await ChangeDeviceGroupAsync(groupId,"invite",cancellationToken,users:inviteeKeyIds.Distinct().ToArray()).ConfigureAwait(false);
             var identity = RequireIdentity();
             var group = _state.RequireGroup(groupId);
             if (!group.IsActive) throw new InvalidOperationException("群组已解散。");
@@ -127,7 +128,8 @@ public sealed partial class EnvelopeClientEngine
 
             var members = existing.Concat(newMembers).ToArray();
             var updatedGroup = group with { Epoch = group.Epoch + 1, UpdatedAtUnixMs = now };
-            var payload = CreateSignedGroupPayload("group_invite", updatedGroup, members, now);
+            var payload = CreateSignedGroupPayload("group_invite", updatedGroup, members, now,
+                new Dictionary<string, object?> { ["invited_key_ids"] = newMembers.Select(m => m.KeyId).ToArray() });
             var recipients = GroupControlRecipients(members, identity.KeyId)
                 .GroupBy(member => member.KeyId, StringComparer.Ordinal)
                 .Select(items => items.First())
@@ -166,6 +168,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (HasMultiDeviceAccount) return await SendGroupEventCoreAsync(GroupAction(groupId,"message",""),text.Trim(),null,cancellationToken).ConfigureAwait(false);
             var identity = RequireIdentity();
             var group = _state.RequireGroup(groupId);
             if (!group.IsActive) throw new InvalidOperationException("群组已解散。");
@@ -229,6 +232,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (HasMultiDeviceAccount) return await ChangeDeviceGroupAsync(groupId,"endorse",cancellationToken,candidateKeyId).ConfigureAwait(false);
             var identity = RequireIdentity();
             var group = _state.RequireGroup(groupId);
             if (!group.IsActive) throw new InvalidOperationException("群组已解散。");
@@ -272,7 +276,7 @@ public sealed partial class EnvelopeClientEngine
                     ? member with { TrustState = GroupTrustState.Verified }
                     : member)
                 .ToArray();
-            var admittedMembers = ApplyConsensusAdmissions(updatedGroup, locallyVerified);
+            var admittedMembers = ApplyConsensusAdmissions(updatedGroup, locallyVerified, now);
             ReplaceGroupAndMembers(updatedGroup, admittedMembers);
             var delivery = await StageAndDeliverGroupBroadcastCoreAsync(
                     prepared,
@@ -301,7 +305,7 @@ public sealed partial class EnvelopeClientEngine
             var group = _state.RequireGroup(groupId);
             if (group.Policy != GroupPolicy.Verified)
                 throw new InvalidOperationException("只有指纹验证群支持本机成员信任设置。");
-            if (memberKeyId == identity.KeyId)
+            if (memberKeyId == (_state.MultiDeviceAccount?.AccountKeyId ?? identity.KeyId))
                 throw new InvalidOperationException("本机身份始终由本机信任，不能修改。");
             var index = _state.GroupMembers.FindIndex(item =>
                 item.GroupId == groupId && item.KeyId == memberKeyId);
@@ -340,6 +344,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (HasMultiDeviceAccount) return await ChangeDeviceGroupAsync(groupId,accept?"accept":"leave",cancellationToken).ConfigureAwait(false);
             var identity = RequireIdentity();
             var group = _state.RequireGroup(groupId);
             if (accept && !group.IsActive) throw new InvalidOperationException("群邀请已失效，群组不再处于活动状态。");
@@ -388,7 +393,7 @@ public sealed partial class EnvelopeClientEngine
             _state.GroupEvents.Add(ToGroupEvent(updatedGroup, payload));
             if (accept && updatedGroup.Policy == GroupPolicy.Consensus)
             {
-                var admittedMembers = ApplyConsensusAdmissions(updatedGroup, members);
+                var admittedMembers = ApplyConsensusAdmissions(updatedGroup, members, now);
                 ReplaceGroupAndMembers(updatedGroup, admittedMembers);
             }
             var details = await StageAndDeliverGroupBroadcastCoreAsync(
@@ -430,6 +435,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (HasMultiDeviceAccount) return await ChangeDeviceGroupAsync(groupId,"remove",cancellationToken,memberKeyId).ConfigureAwait(false);
             var identity = RequireIdentity();
             var group = _state.RequireGroup(groupId);
             if (group.OwnerKeyId != identity.KeyId) throw new InvalidOperationException("只有群主可以移除成员。");
@@ -484,6 +490,13 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (HasMultiDeviceAccount)
+            {
+                var updatedGroup = mutate(_state.RequireGroup(groupId));
+                var avatar = eventType == "group_avatar_updated";
+                return await ChangeDeviceGroupAsync(groupId,avatar?"avatar":"rename",cancellationToken,
+                    avatar?updatedGroup.AvatarSeed:updatedGroup.Name).ConfigureAwait(false);
+            }
             var identity = RequireIdentity();
             var group = _state.RequireGroup(groupId);
             if (group.OwnerKeyId != identity.KeyId) throw new InvalidOperationException("只有群主可以修改群组。");
@@ -618,7 +631,8 @@ public sealed partial class EnvelopeClientEngine
 
     private IReadOnlyList<GroupMemberRecord> ApplyConsensusAdmissions(
         GroupRecord group,
-        IEnumerable<GroupMemberRecord> members)
+        IEnumerable<GroupMemberRecord> members,
+        long eventCreatedAt)
     {
         var updated = members.ToList();
         if (group.Policy != GroupPolicy.Consensus) return updated;
@@ -635,7 +649,8 @@ public sealed partial class EnvelopeClientEngine
             if (threshold <= 0) continue;
             var endorsers = ConsensusEndorsersForCandidate(group, candidate, updated, events);
             if (endorsers.Count < threshold) continue;
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // The group display timestamp is a cross-device maximum. A prior
+            // actor's fast clock must not change this signed admission time.
             var trustState = candidate.KeyId == identityKeyId
                 ? GroupTrustState.Verified
                 : candidate.TrustState is GroupTrustState.Verified or GroupTrustState.Inviter or GroupTrustState.ConsensusAdmitted
@@ -645,8 +660,8 @@ public sealed partial class EnvelopeClientEngine
             {
                 Status = GroupMemberStatus.Active,
                 TrustState = trustState,
-                JoinedAtUnixMs = candidate.JoinedAtUnixMs ?? now,
-                UpdatedAtUnixMs = now,
+                JoinedAtUnixMs = candidate.JoinedAtUnixMs ?? eventCreatedAt,
+                UpdatedAtUnixMs = eventCreatedAt,
             };
         }
         return updated;
@@ -890,7 +905,7 @@ public sealed partial class EnvelopeClientEngine
 
         if (storedGroup.Policy == GroupPolicy.Consensus && type != "group_message")
         {
-            storedMembers = ApplyConsensusAdmissions(storedGroup, storedMembers);
+            storedMembers = ApplyConsensusAdmissions(storedGroup, storedMembers, eventCreatedAt);
             ReplaceGroupAndMembers(storedGroup, storedMembers);
         }
 
@@ -1454,6 +1469,35 @@ public sealed partial class EnvelopeClientEngine
         {
             if (type != "group_invite" || sender.KeyId != incomingGroup.OwnerKeyId || !incomingOwner.IsActive)
                 throw new InvalidDataException("只有活跃群主发送的 group_invite 才能创建本地群组。");
+            // A newly invited device has no earlier epochs. It may only join a
+            // later snapshot as a pending member explicitly named by its owner.
+            if (incomingGroup.Epoch > 1)
+            {
+                if (!incomingGroup.IsActive || string.IsNullOrWhiteSpace(incomingGroup.Name) ||
+                    incomingGroup.CreatedAtUnixMs <= 0 || incomingGroup.CreatedAtUnixMs > eventCreatedAt ||
+                    incomingGroup.UpdatedAtUnixMs != eventCreatedAt || GroupRules.ShouldDissolve(incomingMembers) ||
+                    incomingOwner.InvitedByKeyId != null || incomingOwner.JoinedAtUnixMs != incomingGroup.CreatedAtUnixMs ||
+                    !root.TryGetProperty("invited_key_ids", out var added) || added.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException("后续邀请缺少有效的群主快照。");
+                var keys = added.EnumerateArray().Select(k => k.ValueKind == JsonValueKind.String ? k.GetString() : null).ToHashSet();
+                if (keys.Count != added.GetArrayLength() || !keys.Contains(RequireIdentity().KeyId) ||
+                    GroupRules.ShouldDissolve(incomingMembers.Where(m => !keys.Contains(m.KeyId))))
+                    throw new InvalidDataException("本机不是该次群邀请的新增成员。");
+                foreach (var m in incomingMembers)
+                {
+                    ValidateMemberContactIdentity(m);
+                    if (m.KeyId != incomingGroup.OwnerKeyId && m.InvitedByKeyId != incomingGroup.OwnerKeyId)
+                        throw new InvalidDataException("成员缺少群主邀请。");
+                    if (!keys.Remove(m.KeyId)) continue;
+                    var initialTrust = incomingGroup.Policy == GroupPolicy.Consensus
+                        ? GroupTrustState.ConsensusPending : GroupTrustState.Inviter;
+                    if (m.Role != GroupRole.Member || m.Status != GroupMemberStatus.Pending ||
+                        m.JoinedAtUnixMs != null || m.UpdatedAtUnixMs != eventCreatedAt || m.TrustState != initialTrust)
+                        throw new InvalidDataException("新增受邀成员状态无效。");
+                }
+                if (keys.Count != 0) throw new InvalidDataException("受邀成员不在签名名单内。");
+                return;
+            }
             if (incomingGroup.Epoch != 1 || !incomingGroup.IsActive || string.IsNullOrWhiteSpace(incomingGroup.Name) ||
                 incomingGroup.CreatedAtUnixMs != eventCreatedAt || incomingGroup.UpdatedAtUnixMs != eventCreatedAt ||
                 incomingMembers.Count < GroupRules.MinimumGroupMembers)

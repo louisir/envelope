@@ -62,7 +62,8 @@ The current protocol is not an implementation of Signal Protocol, Double Ratchet
 - 当前开发分支已接入根账户授权的独立 A/W 设备、文本多端投递和联系人同步；首阶段范围、协议与验证见 [多设备实现记录](docs/multi-device-implementation.md)。该阶段使用新开发数据，不兼容旧客户端或旧本地状态。 / The development branch implements root-authorized independent Android/Windows devices, text fan-out, and contact synchronization. See the [implementation record](docs/multi-device-implementation.md) for scope and validation. This stage uses fresh development state without legacy-client or local-state compatibility.
 - 群消息不是 MLS，也不使用共享群密钥。 / Group messaging is not MLS and does not use shared group keys.
 - 群组离线密封会随成员数放大密文文件，不使用共享群密钥。 / Group offline sealing expands the ciphertext file with recipient count and does not use a shared group key.
-- 多设备群聊、文件、已读和历史归档尚未接入；WebSocket relay、TURN 和音视频尚未实现。 / Multi-device groups, files, read state, and history archives are not integrated yet; WebSocket relay, TURN, and audio/video are not implemented.
+- Android 和 Windows 开发版已接入多设备群聊、文件、已读同步及加密历史归档。单设备备份不含聊天记录。多设备归档包含导出端的私聊、群聊和可用附件，导入时导出设备仍须获得授权。第一阶段验收仍在进行。 / Android and Windows development builds support multi-device groups, files, read synchronization and encrypted history archives. Single-device backups omit chat history. Linked-account archives include local chats, groups and available attachments. The exporting device must still be authorized when importing. First-stage acceptance is ongoing.
+- WebSocket relay、TURN 和音视频尚未实现。 / WebSocket relay, TURN and audio/video are not implemented.
 
 ## 仓库结构 / Repository Layout
 

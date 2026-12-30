@@ -514,6 +514,7 @@ class AndroidChatStore {
       'groups': groups.map((item) => item.toJson()).toList(),
       'group_members': groupMembers.map((item) => item.toJson()).toList(),
       'group_events': groupEvents
+          .where((event) => event.type.trim() != 'group_message')
           .map((item) => item.toPortableBackupJson())
           .toList(),
       'next_message_counter': nextMessageCounter,
@@ -1356,6 +1357,9 @@ List<AndroidGroupEventRecord> androidNormalizePortableGroupEvents(
   var inputCount = 0;
   var payloadBytes = 0;
   for (final event in events) {
+    // Older Android backups can contain signed chat text in payload_json.
+    // Keep membership proofs only, before applying the portable event limits.
+    if (event.type.trim() == 'group_message') continue;
     inputCount += 1;
     if (inputCount > androidMaximumPortableGroupEvents) {
       throw const FormatException('portable backup has too many group events');

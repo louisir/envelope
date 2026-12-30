@@ -72,7 +72,7 @@ public sealed class SettingsViewModel : PageViewModel
             _ => !string.IsNullOrWhiteSpace(IdentityKeyId));
         ExportBackupCommand = new AsyncRelayCommand(
             _ => ExecuteAsync(UiAction.ExportBackup),
-            _ => IsIdentityReady && !IsMultiDevice);
+            _ => IsIdentityReady);
         RestoreBackupCommand = new AsyncRelayCommand(
             _ => ExecuteAsync(UiAction.RestoreBackup, text: RecoveryPhrase),
             _ => HasCompleteRecoveryPhrase());

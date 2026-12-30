@@ -27,6 +27,7 @@ internal static class GroupEngineVerification
         await VerifyGroupFanoutOutboxAsync();
         await VerifyGroupStageFailureRollsBackAsync();
         await VerifyControlDeltaInjectionRejectedAsync();
+        await VerifyDistinctGroupEventScopesAsync();
         await VerifyConcurrentMembershipForksConvergeAsync();
         await VerifyCausalStaleEventsAsync();
         await VerifyAndroidUnicodeSignatureCanonicalizationAsync();
@@ -185,6 +186,47 @@ internal static class GroupEngineVerification
             "additional invite durably stages the event for an existing pending member");
         Equal(1, state.GroupEvents.Count(item => item.GroupId == group.GroupId && item.Type == "group_invite"),
             "additional group_invite event persisted");
+    }
+
+    private static async Task VerifyDistinctGroupEventScopesAsync()
+    {
+        foreach (var policy in new[] { GroupPolicy.Normal, GroupPolicy.Verified, GroupPolicy.Consensus })
+        {
+            await using var fixture = await GroupFixture.CreateAsync("dave");
+            var first = fixture.AddGroup(policy, 1,
+                Member("owner", GroupRole.Owner, GroupMemberStatus.Active, GroupTrustState.Verified),
+                Member("dave", GroupRole.Member, GroupMemberStatus.Active, GroupTrustState.Verified));
+            var state = fixture.Engine.State;
+            var second = first with { GroupId = "grp-second", Name = "Second" };
+            state.Groups.Add(second);
+            var left = state.GroupMembers.ToArray();
+            var right = left.Select(m => m with { GroupId = second.GroupId }).ToArray();
+            state.GroupMembers.AddRange(right);
+            state.Contacts.Add(Contact("owner"));
+            var original = first with { Name = "One", Epoch = 2, UpdatedAtUnixMs = 2000 };
+            var next = second with { Name = "Two", Epoch = 2, UpdatedAtUnixMs = 2000 };
+            fixture.Native.RegisterInbound("one",
+                InboundGroupControl(original, left, "group_renamed", "owner", 100, eventId: "first-event"));
+            await fixture.ImportEnvelopeAsync("one", "owner");
+            string Snapshot()
+            {
+                var current = fixture.Engine.State;
+                return JsonSerializer.Serialize(new { current.Groups, current.GroupMembers, current.GroupEvents,
+                    current.Messages, current.ReceivedCounters });
+            }
+            var snapshot = Snapshot();
+            fixture.Native.RegisterInbound("conflict",
+                InboundGroupControl(next, right, "group_renamed", "owner", 101, eventId: "first-event"));
+            await ExpectAsync<InvalidDataException>(() => fixture.ImportEnvelopeAsync("conflict", "owner"),
+                "an event ID already committed in another group cannot be rebound");
+            Equal(snapshot, Snapshot(), "cross-group conflict is atomic");
+            fixture.Native.RegisterInbound("two",
+                InboundGroupControl(next, right, "group_renamed", "owner", 101, eventId: "second-event"));
+            await fixture.ImportEnvelopeAsync("two", "owner");
+            Equal("One", fixture.Engine.State.RequireGroup(first.GroupId).Name, "first group preserved");
+            Equal("Two", fixture.Engine.State.RequireGroup(second.GroupId).Name, "second group usable");
+            Console.WriteLine($"[PASS] {policy} independent group event scopes and counters");
+        }
     }
 
     private static async Task VerifyControlDeltaInjectionRejectedAsync()

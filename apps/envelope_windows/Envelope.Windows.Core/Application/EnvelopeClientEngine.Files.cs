@@ -33,7 +33,7 @@ public sealed partial class EnvelopeClientEngine
         string mime = "application/octet-stream",
         CancellationToken cancellationToken = default)
     {
-        EnsureMultiDeviceFeatureAvailable("文件投递");
+        if (HasMultiDeviceAccount) return await SendDeviceFileAsync(recipientKeyId, path, mime, cancellationToken).ConfigureAwait(false);
         var transferService = new FileTransferService();
         var manifest = await transferService.ScanAsync(path, mime, cancellationToken).ConfigureAwait(false);
         var verifiedChunks = await transferService.ReadVerifiedChunksAsync(
@@ -152,6 +152,13 @@ public sealed partial class EnvelopeClientEngine
         string mime = "application/octet-stream",
         CancellationToken cancellationToken = default)
     {
+        if (HasMultiDeviceAccount)
+        {
+            var file = await ReadDeviceFileAsync(path,mime,cancellationToken).ConfigureAwait(false);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try { return await SendGroupEventCoreAsync(GroupAction(groupId,"message",""),"文件："+file.Name,file,cancellationToken).ConfigureAwait(false); }
+            finally { _gate.Release(); }
+        }
         var transferService = new FileTransferService();
         var manifest = await transferService.ScanAsync(path, mime, cancellationToken).ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1051,7 +1058,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            EnsureMultiDeviceFeatureAvailable("离线密封");
+            if (HasMultiDeviceAccount) return await SealDevicePackageAsync(recipientKeyId, text, null, cancellationToken).ConfigureAwait(false);
             var identity = RequireIdentity();
             var contact = _state.RequireContact(recipientKeyId);
             var messageCounter = await ReserveMessageCounterCoreAsync(cancellationToken).ConfigureAwait(false);
@@ -1080,7 +1087,13 @@ public sealed partial class EnvelopeClientEngine
         string mime = "application/octet-stream",
         CancellationToken cancellationToken = default)
     {
-        EnsureMultiDeviceFeatureAvailable("离线文件密封");
+        if (HasMultiDeviceAccount)
+        {
+            var file = await ReadDeviceFileAsync(sourcePath, mime, cancellationToken).ConfigureAwait(false);
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try { return await SealDevicePackageAsync(recipientKeyId, file.Name, file, cancellationToken).ConfigureAwait(false); }
+            finally { _gate.Release(); }
+        }
         var scan = await ScanAnySizeAsync(sourcePath, mime, cancellationToken).ConfigureAwait(false);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -1205,6 +1218,7 @@ public sealed partial class EnvelopeClientEngine
         CancellationToken cancellationToken = default)
     {
         await using var input = File.OpenRead(path);
+        if (HasMultiDeviceAccount) return await OpenDevicePackageAsync(input, cancellationToken).ConfigureAwait(false);
         var prefixLength = Math.Max(OfflineStreamMagic.Length, OfflineGroupStreamMagic.Length) + 2;
         var prefix = new byte[Math.Min(prefixLength, checked((int)Math.Min(input.Length, int.MaxValue)))];
         await input.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false);
@@ -1369,7 +1383,7 @@ public sealed partial class EnvelopeClientEngine
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            EnsureMultiDeviceFeatureAvailable("旧身份格式备份");
+            if (HasMultiDeviceAccount) return await ExportDeviceHistoryCoreAsync(cancellationToken).ConfigureAwait(false);
             var identity = RequireIdentity();
             var messageCounter = await ReserveMessageCounterCoreAsync(cancellationToken).ConfigureAwait(false);
             var plaintext = Encoding.UTF8.GetBytes(CreatePortableBackupJson(identity));
@@ -1427,6 +1441,11 @@ public sealed partial class EnvelopeClientEngine
         string backupPath,
         CancellationToken cancellationToken = default)
     {
+        if (HasMultiDeviceAccount)
+        {
+            await ImportDeviceHistoryAsync(recoveryPhrase, backupPath, cancellationToken).ConfigureAwait(false);
+            return;
+        }
         EnsureMultiDeviceFeatureAvailable("旧身份格式恢复");
         var phrase = RecoveryPhrase.Parse(recoveryPhrase);
         var encrypted = await File.ReadAllTextAsync(backupPath, cancellationToken).ConfigureAwait(false);

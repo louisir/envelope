@@ -203,8 +203,8 @@ class EnvelopeLocalizations {
   String get messageSyncNow => _zh ? '立即同步' : 'Sync now';
   String get localBackupSection => _zh ? '本地备份' : 'Local backup';
   String get localBackupDescription => _zh
-      ? '备份身份显示名、联系人、群组和同步入口；新备份使用本机身份自加密，不保存恢复词。'
-      : 'Backs up display name, contacts, groups, and sync entry. New backups are self-encrypted with the local identity; the recovery phrase is not stored.';
+      ? '单设备备份包含身份显示名、联系人、群组和同步入口，不含恢复词、聊天记录或文件缓存。'
+      : 'Single-device backups include the display name, contacts, groups and sync entry. Recovery words, chats and cached files are excluded.';
   String get exportLocalBackup => _zh ? '导出本地备份' : 'Export local backup';
   String get restoreAccountFromPhrase =>
       _zh ? '使用恢复词恢复账户' : 'Recover account with phrase';
@@ -241,6 +241,12 @@ class EnvelopeLocalizations {
   String get pasteAddContact =>
       _zh ? '从剪贴板添加 contact' : 'Add contact from clipboard';
   String get add => _zh ? '添加' : 'Add';
+  String get linkedDeviceScope => _zh
+      ? '绑定后可独立收发私聊、群聊和文件。已有聊天记录可用同账户的加密归档导入。'
+      : 'Linked devices can send and receive direct messages, group chats and files independently. Import earlier chats from an encrypted archive of the same account.';
+  String get securityScope => _zh
+      ? '本项目尚未经过独立安全审计，不承诺前向保密或入侵后安全性。请勿向他人提供恢复词和解锁凭据。'
+      : 'The project has not undergone an independent security audit. It makes no claim of forward secrecy or post-compromise security. Keep recovery words and unlock credentials private.';
   String get aboutSection => _zh ? '关于' : 'About';
   String get aboutProductName => _zh ? 'Envelope / 信封' : 'Envelope';
   String get aboutDescription =>

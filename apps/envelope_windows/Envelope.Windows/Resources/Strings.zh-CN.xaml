@@ -51,9 +51,9 @@
     <sys:String x:Key="About.Source">源代码</sys:String>
     <sys:String x:Key="About.License">AGPL-3.0 许可证</sys:String>
     <sys:String x:Key="About.PrincipleTitle">安全原则</sys:String>
-    <sys:String x:Key="About.Principle1">密钥和恢复词不上传到同步服务。</sys:String>
+    <sys:String x:Key="About.Principle1">私钥和恢复词不上传到同步服务。项目尚未经过独立安全审计，不承诺前向保密或入侵后安全性。</sys:String>
     <sys:String x:Key="About.Principle2">添加联系人前应通过可信渠道核对指纹。</sys:String>
-    <sys:String x:Key="About.Principle3">本地备份不包含恢复词和聊天记录。</sys:String>
+    <sys:String x:Key="About.Principle3">备份不含恢复词。多设备账户的加密归档包含本机聊天记录。</sys:String>
 
     <sys:String x:Key="Contacts.Title">联系人</sys:String>
     <sys:String x:Key="Contacts.Subtitle">联系人和群组是经过签名的通信入口</sys:String>
@@ -141,7 +141,7 @@
     <sys:String x:Key="Settings.Title">设置</sys:String>
     <sys:String x:Key="Settings.Subtitle">身份、安全、同步、备份和诊断</sys:String>
     <sys:String x:Key="Settings.Devices">同账户设备</sys:String>
-    <sys:String x:Key="Settings.DevicesHelp">Windows 使用独立设备密钥；绑定后可在手机关机时独立收发私聊文本。当前同步联系人和文本，群组、文件和历史导入尚未接入。</sys:String>
+    <sys:String x:Key="Settings.DevicesHelp">绑定后，手机关机时 Windows 也能独立收发私聊、群聊和文件。已有聊天记录可用同账户的加密归档导入。</sys:String>
     <sys:String x:Key="Settings.LinkRequest">生成本机绑定请求</sys:String>
     <sys:String x:Key="Settings.LinkComplete">导入绑定完成包</sys:String>
     <sys:String x:Key="Settings.LinkApprove">批准另一台设备</sys:String>
@@ -159,7 +159,7 @@
     <sys:String x:Key="Settings.ClearIdentity">清除本机身份</sys:String>
     <sys:String x:Key="Settings.CopyKeyId">复制 Key ID</sys:String>
     <sys:String x:Key="Settings.BackupSection">本地备份</sys:String>
-    <sys:String x:Key="Settings.MultiDeviceBackup">多设备账户暂不支持本地备份。请离线保存 24 词恢复词。恢复会添加一台新设备，不会恢复本机聊天记录。</sys:String>
+    <sys:String x:Key="Settings.MultiDeviceBackup">加密归档包含本机私聊、群聊历史、附件和联系人。换机后请重新确认验证群成员的指纹。先绑定或恢复账户，再输入 24 词恢复词并导入备份。导出设备仍须获得授权。附件合计上限 64 MiB。</sys:String>
     <sys:String x:Key="Settings.ManagedRelay">使用应用随附的高可用中继配置。</sys:String>
     <sys:String x:Key="Settings.BackupText">备份显示名、联系人、群组、同步入口和自动备份策略；不保存恢复词和聊天记录。</sys:String>
     <sys:String x:Key="Settings.ExportBackup">导出本地备份</sys:String>

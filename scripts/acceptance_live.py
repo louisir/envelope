@@ -70,7 +70,8 @@ def call(command, data=None, timeout=20):
 
 HOST = '192.168.30.26'
 VM_HOST = '192.168.30.27'
-PHONE_IPS = {'192.168.20.38', '192.168.20.41'}
+PHONE_ROUTES = {'U-A': '192.168.20.60', 'V-A': '192.168.20.35'}
+PHONE_IPS = set(PHONE_ROUTES.values())
 
 
 def vm_package(root, binary):
@@ -745,7 +746,7 @@ def check_network(profile, d, seconds):
     guard_phone(profile, d, seconds)
     route = adb(profile, d, 'shell', 'ip route get '+HOST).decode()
     ip = re.search(r'\bsrc\s+(\d+\.\d+\.\d+\.\d+)', route)
-    if not ip or 'dev wlan' not in route or ip[1] not in PHONE_IPS:
+    if not ip or 'dev wlan' not in route or ip[1] != PHONE_ROUTES.get(d):
         raise lab.Blocked('unexpected_phone_network')
     return ip[1]
 

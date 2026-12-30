@@ -606,6 +606,39 @@ impl FaultCluster {
 }
 
 #[tokio::test]
+#[ignore = "requires ETCD_BIN; uses three disposable loopback nodes"]
+async fn etcd_exhausted_commit_rechecks_original_operation() {
+    let cluster = FaultCluster::start();
+    let control = Control::connect(&cluster.endpoints, &test_config(), None).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while control.initialize().await.is_err() {
+        assert!(tokio::time::Instant::now() < deadline, "cluster startup");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let key = control.key("head").unwrap();
+    let write = Txn::new()
+        .when(vec![Compare::value(key.clone(), CompareOp::Equal, b"0".to_vec())])
+        .and_then(vec![TxnOp::put(key, b"1".to_vec(), None)]);
+    let lost = control.pool.call(|mut client| {
+        let txn = write.clone();
+        async move {
+            let _ = client.txn(txn).await?;
+            // Even the last endpoint's response is lost after the real CAS.
+            Err::<(), _>(etcd_client::Error::IoError(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            )))
+        }
+    }).await.context("etcd transaction failed").unwrap_err();
+    assert!(lost.is::<RpcExhausted>());
+    assert!(!control.txn(write).await.unwrap().succeeded());
+    assert_eq!(control.snapshot(&[]).await.unwrap().head_index, 1);
+    let rejected = control.pool.call(|_| async {
+        Err::<(), _>(etcd_client::Error::WatchError("denied".to_owned()))
+    }).await.unwrap_err();
+    assert!(!rejected.is::<RpcExhausted>());
+}
+
+#[tokio::test]
 #[ignore = "requires ETCD_BIN; starts and kills only its own isolated etcd processes"]
 async fn etcd_lost_majority_rejects_cached_leader_reads_and_writes() {
     let mut cluster = FaultCluster::start();

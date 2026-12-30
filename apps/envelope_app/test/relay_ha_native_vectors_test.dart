@@ -29,7 +29,7 @@ void main() {
       );
       final page = List<AndroidMailboxProof>.filled(50, valid);
       Future<void> verify() => verifyAndroidReceiptBatch(
-        libraryRoot: Directory('../..').absolute.path,
+        libraryRoot: File(path!).absolute.parent.path,
         adminPublic: fixture['administrator_public'] as String,
         config: Map.unmodifiable(document('cluster_config')),
         proofs: page,

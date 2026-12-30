@@ -20,6 +20,19 @@ public sealed partial class EnvelopeClientEngine
     private long _haRegisteredRouteRenewAfterUnixMs;
     private string? _haRegisteredRouteTicket;
     private const int ResultBatchSize = 20;
+    private const int MaxAutomaticResults = 5 * ResultBatchSize;
+    private const int AutomaticResultBudgetMs = 2000;
+
+    // A full successful pass may leave a long queue of durable, unsent
+    // receipts. Allow at most one short follow-up without downloading the
+    // same bodies again. The next pass must pull, even under continuous load.
+    private (string Actor, long CompletedAt)? _receiptContinuation;
+
+    internal static bool CanContinueResults((string Actor, long CompletedAt)? previous,
+        long now, string actor, bool automatic, bool atEnd, IEnumerable<HaRecipientResultDescriptor> outbox) =>
+        automatic && atEnd && previous is { } last && last.Actor == actor &&
+        now - last.CompletedAt is >= 0 and < AutomaticResultBudgetMs &&
+        outbox.Any(item => item.RecipientKeyId == actor && !item.Replicated && item.LastSentAtUnixMs is null);
 
     public async Task WaitForNextAutomaticSyncAsync(MailboxSyncResult? lastSync, CancellationToken cancellationToken)
     {
@@ -48,7 +61,7 @@ public sealed partial class EnvelopeClientEngine
     }
 
     internal static bool HasMoreHaResults(MailboxSyncResult lastSync, IEnumerable<HaRecipientResultDescriptor> outbox, string actorId) =>
-        lastSync.Acknowledged == ResultBatchSize &&
+        lastSync.Acknowledged >= ResultBatchSize &&
         outbox.Any(item => item.RecipientKeyId == actorId && !item.Replicated && item.LastSentAtUnixMs is null);
 
     internal static bool AlreadyAppliedToAccount(MultiDeviceAccountState account, IEnumerable<HaRecipientResultDescriptor> outbox,
@@ -249,7 +262,8 @@ public sealed partial class EnvelopeClientEngine
     };
 
     private async Task<DeliveryResult> DeliverHaEnvelopeCoreAsync(Models.StoredContact contact, string envelopeId,
-        CancellationToken cancellationToken, (object Body, Task<string> Request)? started = null, bool retry = false)
+        CancellationToken cancellationToken, (object Body, Task<string> Request)? started = null, bool retry = false,
+        Action<object, Task<string>>? deferMailbox = null)
     {
         var pending = _state.PendingEnvelopes.Single(item => item.EnvelopeId == envelopeId);
         var ha = pending.Ha ?? throw new InvalidDataException("待发项没有固定 v2 身份。");
@@ -276,6 +290,20 @@ public sealed partial class EnvelopeClientEngine
             }
             var server = RequireHaServerCore();
             var identity = RequireIdentity();
+            // The normal direct path and both roster fences run before dispatch.
+            // Only the HTTP transfer can overlap the next child's route lookup.
+            // No completion is reported or persisted until the response is verified.
+            if (deferMailbox is not null && started is null && !retry)
+            {
+                var body = StoreBody(pending, identity.IdentityJson);
+                if (server.TryStartStore(body, identity.IdentityJson, identity.KeyId, ha.OperationId,
+                    cancellationToken, out _) is { } transfer)
+                {
+                    deferMailbox(body, transfer);
+                    Timing("routed_store_dispatched");
+                    return new("pending", DeliveryState.Pending, "等待中继返回当前设备的存储回执。");
+                }
+            }
             var response = started is { } prior
                 ? await server.FinishStoreAsync(prior.Request, prior.Body, identity.IdentityJson, identity.KeyId, ha.OperationId, cancellationToken).ConfigureAwait(false)
                 : await SendHaAuthorizedCoreAsync("v2/envelopes", "store_envelope", StoreBody(pending, identity.IdentityJson),
@@ -661,9 +689,14 @@ public sealed partial class EnvelopeClientEngine
             await StageMultiDeviceReadSyncCoreAsync(cancellationToken).ConfigureAwait(false);
         }
         else await RegisterHaRouteCoreAsync(cancellationToken).ConfigureAwait(false);
+        var continuing = CanContinueResults(_receiptContinuation, Environment.TickCount64, identity.KeyId,
+            allowSendYield && _state.MultiDeviceAccount is not null, _state.HaMailboxCursor is null,
+            _state.RecipientResultOutbox);
+        _receiptContinuation = null;
+        if (continuing) Timing("sync_receipt_continuation");
         // Server caps page bytes. Cursor advances past deferred entries and is
         // durable so a large transfer cannot block later causal prerequisites.
-        for (var page = 0; page < 50; page++)
+        for (var page = 0; !continuing && page < 50; page++)
         {
         if (ShouldYield()) return YieldForSend();
         var response = EnvelopeHaProtocol.Element(await SendHaAuthorizedCoreAsync($"v2/mailbox/{Uri.EscapeDataString(identity.KeyId)}/pull",
@@ -757,13 +790,21 @@ public sealed partial class EnvelopeClientEngine
         var deferred = await RetryDeferredMailboxCoreAsync(cancellationToken).ConfigureAwait(false);
         imported += deferred.Imported; duplicates += deferred.Duplicates; quarantined += deferred.Quarantined;
         var retryResultBefore = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 30_000;
+        // Re-pulling an entire backlog for every 20 confirmations is quadratic.
+        // Let a fast automatic pass drain several groups. A slow link keeps the
+        // original first group, and a queued send still yields between requests.
+        var resultLimit = allowSendYield && _state.MultiDeviceAccount is not null && (continuing || fetched > ResultBatchSize)
+            ? MaxAutomaticResults : ResultBatchSize;
         var due = _state.RecipientResultOutbox.Where(item => !item.Replicated && item.RecipientKeyId == identity.KeyId &&
                          (item.LastSentAtUnixMs is null || item.LastSentAtUnixMs <= retryResultBefore))
-                     .OrderBy(item => item.LastSentAtUnixMs ?? 0).Take(ResultBatchSize).ToArray();
+                     .OrderBy(item => item.LastSentAtUnixMs ?? 0).Take(resultLimit).ToArray();
+        var resultStart = Environment.TickCount64;
         for (var next = 0; next < due.Length; next++)
         {
             if (ShouldYield()) return YieldForSend();
             cancellationToken.ThrowIfCancellationRequested();
+            if (next >= ResultBatchSize && (resultFailure is not null ||
+                Environment.TickCount64 - resultStart >= AutomaticResultBudgetMs)) break;
             // Retry an already durable prefix before preparing any new results.
             if (_state.MultiDeviceAccount is not null && due[next].SignedResultJson is null && next + 1 < due.Length)
             {
@@ -863,6 +904,9 @@ public sealed partial class EnvelopeClientEngine
         }
         RaiseStateChanged();
         if (resultFailure is not null) throw new IOException("部分接收结果提交失败，已保留原签名结果供重试。", resultFailure);
+        if (allowSendYield && !continuing && fetched > ResultBatchSize && resultsSent >= ResultBatchSize &&
+            _state.HaMailboxCursor is null && _state.MultiDeviceAccount is not null)
+            _receiptContinuation = (identity.KeyId, Environment.TickCount64);
         return new(fetched, imported, duplicates, resultsSent, deliveredUpdated, quarantined);
     }
 
@@ -952,7 +996,9 @@ public sealed partial class EnvelopeClientEngine
                     Outcome = HaDeliveryState.Delivered, ReasonCode = "", ReceivedAtUnixMs = now,
                     ResultId = Guid.NewGuid().ToString("N"),
                     ResultSequence = (HaSequence.Parse(prior.ResultSequence) + 1).ToString(CultureInfo.InvariantCulture),
-                    SignedResultJson = null, Replicated = false,
+                    // This is a new result. The deferred receipt's retry delay
+                    // must not postpone the first submission of the final one.
+                    SignedResultJson = null, Replicated = false, LastSentAtUnixMs = null,
                 };
             }
         }
@@ -977,7 +1023,8 @@ public sealed partial class EnvelopeClientEngine
         var identity = RequireIdentity();
         var outbox = _state.RecipientResultOutbox;
         var changes = new List<(int Position, int Index, HaRecipientResultDescriptor Signed)>();
-        for (var i = start; i < due.Length; i++)
+        var end = Math.Min(due.Length, start + ResultBatchSize);
+        for (var i = start; i < end; i++)
         {
             token.ThrowIfCancellationRequested();
             if (shouldYield()) return false;

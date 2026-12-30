@@ -558,12 +558,14 @@ class AndroidSecureIdentityStore {
     required String childDir,
     required String prefix,
     required int keep,
+    String? preserve,
   }) async {
     if (!isSupported) return 0;
     return await _channel.invokeMethod<int>('pruneSavedFiles', {
           'childDir': childDir,
           'prefix': prefix,
           'keep': keep,
+          'preserve': ?preserve,
         }) ??
         0;
   }

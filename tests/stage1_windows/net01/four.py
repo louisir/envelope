@@ -144,11 +144,12 @@ class Four(Mixed):
         print(self.direction,case,'all devices reopened',flush=True)
 
 
-def bundle(work):
+def bundle(work, *, release_relay=False):
     win=work/'win'
     worker={name:sha(win/'worker'/name) for name in run.FILES}
     require(worker['envelope_ffi.dll']==sha(win/'rust/release/envelope_ffi.dll'),'native library')
-    binary,=(win/'rust/debug/deps').glob('ha_runtime-*.exe')
+    profile='release' if release_relay else 'debug'
+    binary,=(win/'rust'/profile/'deps').glob('ha_runtime-*.exe')
     etcd=ROOT/'target/tools/etcd-v3.6.14-windows-amd64/etcd.exe'
     return worker,binary,etcd
 

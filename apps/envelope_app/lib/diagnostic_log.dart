@@ -68,11 +68,21 @@ class DiagnosticLogService {
     final files = await _logFiles();
     final buffer = StringBuffer();
     for (final file in files) {
-      final text = await file.readAsString();
-      if (text.isEmpty) continue;
-      buffer.write(text);
-      if (!text.endsWith('\n')) {
-        buffer.writeln();
+      // Reapply the current policy to older files. Never export a raw
+      // partial line after an interrupted append.
+      final text = utf8.decode(await file.readAsBytes(), allowMalformed: true);
+      for (final line in const LineSplitter().convert(text)) {
+        if (line.trim().isEmpty) continue;
+        try {
+          final record = jsonDecode(line);
+          if (record is Map<String, dynamic>) {
+            buffer.writeln(jsonEncode(_sanitizeMap(record)));
+            continue;
+          }
+        } on FormatException {
+          // Only the parse failure is safe to report.
+        }
+        buffer.writeln('{"event":"invalid_diagnostic_record"}');
       }
     }
     return utf8.encode(buffer.toString());
@@ -196,12 +206,28 @@ Object? _sanitizeValue(Object? value) {
 
 bool _isSensitiveKey(String key) {
   final normalized = key.toLowerCase();
-  if (normalized == 'bytes' || normalized == 'payload') {
+  if (const {
+    'bytes',
+    'payload',
+    'error',
+    'detail',
+    'details',
+    'reason',
+    'exception',
+    'stack',
+  }.contains(normalized)) {
     return true;
   }
   return const [
     'base64',
     'body',
+    'content',
+    'mnemonic',
+    'private',
+    'recovery',
+    'stacktrace',
+    'stack_trace',
+    'token',
     'contact',
     'envelope',
     'file_name',

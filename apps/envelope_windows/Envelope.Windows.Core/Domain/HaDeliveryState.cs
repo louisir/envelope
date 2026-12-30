@@ -44,7 +44,16 @@ public sealed record HaOutboundState(
             throw new InvalidDataException("服务端到期状态缺少正式提交证据。");
     }
 
-    public static string Hash(string opaqueBase64)
+    // The immutable ciphertext is validated on every save. Reuse only the
+    // digest of this exact string instance. Reloaded or replaced bodies are
+    // checked from scratch, and the cache never keeps an envelope alive.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, string> BodyHashes = new();
+
+    public static string Hash(string opaqueBase64) => opaqueBase64.Length < 64 * 1024
+        ? ComputeHash(opaqueBase64)
+        : BodyHashes.GetValue(opaqueBase64, static value => ComputeHash(value));
+
+    private static string ComputeHash(string opaqueBase64)
     {
         var normalized = opaqueBase64.Replace('-', '+').Replace('_', '/');
         normalized = normalized.PadRight((normalized.Length + 3) / 4 * 4, '=');

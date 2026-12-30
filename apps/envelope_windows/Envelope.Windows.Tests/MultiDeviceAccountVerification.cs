@@ -45,6 +45,16 @@ internal static partial class MultiDeviceAccountVerification
             var request = await secondary.CreateDeviceLinkRequestAsync();
             var challenge = Element(request).GetProperty("challenge").GetString()!;
             var completion = await primary.ApproveDeviceLinkAsync(request, challenge);
+            var alternate = await NewEngine("pending-" + Guid.NewGuid().ToString("N"));
+            var alternateRequest = await alternate.CreateDeviceLinkRequestAsync();
+            var alternateChallenge = Element(alternateRequest).GetProperty("challenge").GetString()!;
+            var pending = alternate.State.PendingDeviceLink;
+            Require(pending is not null && alternateRequest != request, "independent pending request");
+            await MustThrow<System.Security.Cryptography.CryptographicException>(
+                () => alternate.CompleteDeviceLinkAsync(completion));
+            Require(!alternate.HasIdentity && alternate.State.PendingDeviceLink == pending &&
+                    alternate.State.Contacts.Count == 0 && alternate.State.Messages.Count == 0,
+                "unrelated completion leaves pending request and directory intact");
             var incomplete = JsonNode.Parse(completion)!.AsObject();
             incomplete.Remove("contacts_envelope_b64");
             await MustThrow<InvalidDataException>(() => secondary.CompleteDeviceLinkAsync(incomplete.ToJsonString()));
@@ -55,6 +65,13 @@ internal static partial class MultiDeviceAccountVerification
                 "incomplete snapshot and mismatched pairing request leave device unbound");
             await secondary.CompleteDeviceLinkAsync(completion);
             Require(secondary.State.MultiDeviceAccount!.RootIdentityJson is null, "linked device has no root secret");
+            var roster = secondary.State.MultiDeviceAccount.OwnRosterJson;
+            await MustThrow<InvalidOperationException>(() =>
+                secondary.ApproveDeviceLinkAsync(alternateRequest, alternateChallenge));
+            await MustThrow<InvalidOperationException>(() => secondary.RevokeAccountDeviceAsync(primary.State.DeviceId));
+            Require(secondary.State.MultiDeviceAccount.OwnRosterJson == roster &&
+                    primary.State.MultiDeviceAccount!.OwnRosterJson == roster,
+                "linked management refusals preserve both rosters");
             Require(secondary.State.Identity!.KeyId != primary.State.Identity!.KeyId, "independent device signing identities");
             Require(secondary.State.MultiDeviceAccount.AccountKeyId == primary.State.MultiDeviceAccount!.AccountKeyId, "same visible root account");
             Require(secondary.State.RecipientResultOutbox.Count == 0, "binding snapshot does not invent a relay receipt");
@@ -85,12 +102,46 @@ internal static partial class MultiDeviceAccountVerification
             var alice1 = await NewEngine("alice-primary");
             var aliceCreated = await alice1.CreateMultiDeviceAccountAsync("Alice");
             await MustThrow<NotSupportedException>(() => alice1.CreateIdentityAsync("legacy"));
-            await MustThrow<NotSupportedException>(() => alice1.ExportLocalBackupAsync());
-            await MustThrow<NotSupportedException>(() => alice1.SealGroupTextAsync("grp-old", "legacy"));
+            var emptyArchive = await alice1.ExportLocalBackupAsync();
+            using (var archive = JsonDocument.Parse(await File.ReadAllBytesAsync(emptyArchive)))
+                Require(archive.RootElement.GetProperty("kind").GetString() == "device-history-v1",
+                    "a bound account exports its encrypted history");
+            var originalSettings = alice1.State.Settings;
+            var scheduled = originalSettings with
+            {
+                AutoBackupIntervalHours = 1,
+                AutoBackupRetentionCount = 1,
+                AutoBackupLastAtUnixMs = null
+            };
+            await alice1.UpdateSettingsAsync(scheduled with { AutoBackupIntervalHours = 0 });
+            Require(await alice1.RunDueAccountBackupAsync() is null, "disabled auto backup");
+            await alice1.UpdateSettingsAsync(scheduled);
+            var concurrent = await Task.WhenAll(alice1.RunDueAccountBackupAsync(), alice1.RunDueAccountBackupAsync());
+            var automatic = concurrent.Single(p => p != null)!;
+            Require(File.Exists(automatic) && alice1.State.Settings.AutoBackupLastAtUnixMs > 0,
+                "only one automatic archive per interval");
+            var folder = Path.GetDirectoryName(automatic)!;
+            var unrelated = Path.Combine(folder, $"account-auto-unrelated-{Guid.NewGuid():N}.json");
+            File.WriteAllText(unrelated, "{}");
+            await alice1.UpdateSettingsAsync(scheduled);
+            stores[alice1].FailWhen = state => state.Settings.AutoBackupLastAtUnixMs.HasValue;
+            try { await MustThrow<IOException>(() => alice1.RunDueAccountBackupAsync()); }
+            finally { stores[alice1].FailWhen = null; }
+            Require(File.Exists(automatic) && alice1.State.Settings.AutoBackupLastAtUnixMs == null &&
+                stores[alice1].Read().Settings.AutoBackupLastAtUnixMs == null,
+                "failed save keeps last known archive and leaves schedule due");
+            var rotated = await alice1.RunDueAccountBackupAsync();
+            Require(File.Exists(rotated) && !File.Exists(automatic) && File.Exists(emptyArchive) && File.Exists(unrelated),
+                "rotate only this device's automatic archives");
+            await alice1.UpdateSettingsAsync(originalSettings);
+            await MustThrow<EnvelopeNativeException>(() => alice1.SealGroupTextAsync("grp-old", "legacy"));
             var bob1 = await NewEngine("bob-primary");
             await bob1.CreateMultiDeviceAccountAsync("Bob");
             var legacyIntro = native.CreateIntroBundle(bob1.State.Identity!.IdentityJson, bob1.State.DeviceId, "ticket", 600);
             await MustThrow<NotSupportedException>(() => alice1.ImportContactAsync(legacyIntro.BundleJson));
+            var invalidCard = JsonNode.Parse(bob1.ExportOwnContactJson())!.AsObject();
+            invalidCard["agreement_public"] = "invalid";
+            await MustThrow<EnvelopeNativeException>(() => alice1.ImportContactAsync(invalidCard.ToJsonString()));
             Require(alice1.State.Contacts.Count == 0, "a legacy device invitation cannot become a root account contact or a P2P retry route");
             await alice1.ImportContactAsync(bob1.ExportOwnContactJson(), "Bob remark");
             await bob1.ImportContactAsync(alice1.ExportOwnContactJson());
@@ -189,6 +240,9 @@ internal static partial class MultiDeviceAccountVerification
             var conflict = Seal(native, alice2, alice1, "shared-id", "chat_text", new { text = "conflicting same sender", peer_account_contact = Element(bob1.ExportOwnContactJson()) }, 912, bob1.State.MultiDeviceAccount.AccountKeyId);
             await MustThrow<System.Security.Cryptography.CryptographicException>(() => alice1.ImportEnvelopeAsync(conflict.GetProperty("envelope_b64").GetString()!, alice2.State.Identity.KeyId));
 
+            var extra = await NewEngine("contact-isolation");
+            await extra.CreateMultiDeviceAccountAsync("Separate contact");
+            await VerifyContactRecoveryAsync(native, alice1, stores[alice2], bob1, extra, relay, root);
             var contact = Element(bob1.ExportOwnContactJson());
             var high = Seal(native, alice1, alice2, "contact-high", "contact_sync", new { contacts = new[] { new { contact, remark = "new revision", revision = 100, author_device_id = alice1.State.DeviceId } } }, 920);
             var low = Seal(native, alice1, alice2, "contact-low", "contact_sync", new { contacts = new[] { new { contact, remark = "old snapshot", revision = 99, author_device_id = alice1.State.DeviceId } } }, 921);
@@ -585,6 +639,17 @@ internal static partial class MultiDeviceAccountVerification
             !Drain(descriptor with { LastSentAtUnixMs = descriptor.ReceivedAtUnixMs }) &&
             !EnvelopeClientEngine.HasMoreHaResults(batch with { Acknowledged = 0 }, [descriptor], binding.RecipientKeyId),
             "quick catch-up requires a full successful batch and remaining unsent results for the same device");
+        var actor = binding.RecipientKeyId;
+        bool Continue(HaRecipientResultDescriptor item, long now = 300, bool auto = true, bool atEnd = true) =>
+            EnvelopeClientEngine.CanContinueResults((actor, 100), now, actor, auto, atEnd, [item]);
+        Require(Continue(descriptor) && Continue(descriptor, 2099) && !Continue(descriptor, 2100) &&
+            !Continue(descriptor, 99) && !Continue(descriptor, auto: false) && !Continue(descriptor, atEnd: false) &&
+            !Continue(descriptor with { Replicated = true }) &&
+            !Continue(descriptor with { LastSentAtUnixMs = descriptor.ReceivedAtUnixMs }) &&
+            !Continue(descriptor with { RecipientKeyId = "different" }) &&
+            !EnvelopeClientEngine.CanContinueResults(null, 300, actor, true, true, [descriptor]) &&
+            !EnvelopeClientEngine.CanContinueResults(("another", 100), 300, actor, true, true, [descriptor]),
+            "a receipt continuation never crosses a device, cursor, manual pull, or expired budget");
     }
 
     private static async Task VerifySendPriorityAsync(EnvelopeNativeClient native, Store original,
@@ -628,7 +693,7 @@ internal static partial class MultiDeviceAccountVerification
                 if (uri.AbsolutePath == "/v2/cluster/config") return Reply(config);
                 if (uri.AbsolutePath == "/v2/cluster/status")
                     return Reply(new HaClusterStatus(2, config.ClusterId, "1", "1", "S1", "disk", Uri.UnescapeDataString(uri.Query[7..]),
-                        "leader", "normal", "S1", "1", "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["ha-v2"], "offline"));
+                        "leader", "normal", "S1", "1", "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["account-devices","ha-v2"], "offline"));
                 var auth = Element(await request.Content!.ReadAsStringAsync(token)).GetProperty("auth");
                 Require(nonces.Add(auth.GetProperty("nonce").GetString()!), "resume signs fresh requests");
                 if (uri.AbsolutePath.EndsWith("/pull"))
@@ -819,11 +884,16 @@ internal static partial class MultiDeviceAccountVerification
         var config = new HaClusterConfig(2, "ready-replies", "1", "1",
             [new("S1", "https://relay.test/", "key", "disk")], ["S1", "S2", "Q"],
             (now - 1000).ToString(), (now + 60000).ToString(), "offline");
-        foreach (var scenario in new[] { "ready", "fast-siblings", "slow-last", "slow-second", "fast-then-slow", "bad-proof",
+        foreach (var name in new[] { "routed-ready", "routed-bad-proof", "routed-cancel", "routed-write-once",
+                     "ready", "fast-siblings", "slow-last", "slow-second", "fast-then-slow", "bad-proof",
                      "busy", "busy-first", "busy-during-wait", "write-once", "write-always", "cancel", "cancel-during-wait",
                      "expired", "expired-busy", "expired-conflict", "expired-discovery-busy", "expired-invalid",
                      "expired-cancel", "expired-long-busy", "expired-sign-failure", "expired-save-failure", "mid-expiry" })
         {
+            var routed = name.StartsWith("routed-", StringComparison.Ordinal);
+            var scenario = routed ? name["routed-".Length..] : name;
+            var lookups = 0;
+            var forwarded = 0;
             var blocked = scenario is "slow-last" or "slow-second" or "fast-then-slow";
             var busyChild = scenario switch { "busy-first" or "expired-busy" => 0, "busy" or "busy-during-wait" => 1, _ => -1 };
             var expired = scenario.StartsWith("expired", StringComparison.Ordinal);
@@ -912,7 +982,12 @@ internal static partial class MultiDeviceAccountVerification
                     if (statusReads == 2 && scenario == "expired-cancel") cancel.Cancel();
                     var term = statusReads == 2 && scenario == "expired-save-failure" ? "2" : "1";
                     return Reply(new HaClusterStatus(2, config.ClusterId, "1", "1", "S1", "disk", Uri.UnescapeDataString(uri.Query[7..]),
-                        "leader", "normal", "S1", term, "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["ha-v2"], "offline"));
+                        "leader", "normal", "S1", term, "1", "1", true, "OK", now.ToString(), (now + 60000).ToString(), ["account-devices","ha-v2"], "offline"));
+                }
+                if (routed && uri.AbsolutePath == "/v2/routes/lookup")
+                {
+                    lookups++;
+                    return Reply(new { endpoint = (object?)null, object_version = "0" });
                 }
                 Require(uri.AbsolutePath == "/v2/envelopes", "only in-process store requests expected");
                 var auth = Element(await request.Content!.ReadAsStringAsync(token)).GetProperty("auth");
@@ -923,7 +998,7 @@ internal static partial class MultiDeviceAccountVerification
                 attempts.Add(operation);
                 Require(nonces.Add(auth.GetProperty("nonce").GetString()!), "each store attempt is freshly signed");
                 if (scenario == "mid-expiry" && child.ChildIndex == 0) ExpireProof();
-                if (scenario == "expired")
+                if (scenario == "expired" || routed)
                 {
                     if (child.ChildIndex == 2) allStarted.TrySetResult();
                     if (child.ChildIndex == 0) await allStarted.Task.WaitAsync(TimeSpan.FromSeconds(2), token);
@@ -962,6 +1037,7 @@ internal static partial class MultiDeviceAccountVerification
             {
                 TimingForVerification = (stage, _, _) =>
                 {
+                    if (stage == "routed_store_dispatched") forwarded++;
                     if (stage.StartsWith("store_refresh_", StringComparison.Ordinal)) refreshStages.Add(stage);
                     if (stage == "store_batch_wait")
                     {
@@ -979,6 +1055,7 @@ internal static partial class MultiDeviceAccountVerification
                 },
             };
             engine.DeviceRosterLookupForVerification = relay.Lookup;
+            if (routed) engine.DeviceRouteLoopbackPortForVerification = 19238;
             engine.DeviceSendPhaseForVerification = stage =>
             {
                 if (stage == "staged" && expired)
@@ -1026,6 +1103,8 @@ internal static partial class MultiDeviceAccountVerification
             // The timeout marker, blocked child and prefix commit are primary.
             if (blocked) Require(elapsed.ElapsedMilliseconds is >= 10 and < 250, "store wait exceeded scheduling tolerance");
             var durable = store.Read();
+            if (routed) Require(lookups == 3 && forwarded == 3 && allStarted.Task.IsCompletedSuccessfully,
+                "all three independently authorized routes must overlap in " + name);
             var initial = Children(staged!);
             var children = Children(durable);
             var ids = initial.Select(item => item.Ha!.OperationId).ToList();

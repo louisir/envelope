@@ -70,6 +70,7 @@ void main() {
     String? target,
     String? sender,
     String key = 'rename',
+    String? envelope,
     int counter = 2,
     List<AndroidGroupMemberRecord>? stored,
   }) {
@@ -89,7 +90,7 @@ void main() {
       members: stored ?? signed,
       event: AndroidGroupEventRecord(
         eventId: key,
-        groupId: id,
+        groupId: group.groupId,
         epoch: group.epoch,
         type: type,
         actorKeyId: actor,
@@ -98,8 +99,8 @@ void main() {
         signature: 'signed-$key',
       ),
       message: AndroidMessageRecord(
-        envelopeId: 'envelope-$key',
-        conversationId: id,
+        envelopeId: envelope ?? 'envelope-$key',
+        conversationId: group.groupId,
         direction: 'incoming',
         peerKeyId: sender ?? actor,
         peerDisplayName: actor,
@@ -191,6 +192,36 @@ void main() {
         ),
         isTrue,
       );
+    });
+    test('$policy event IDs stay bound to one group across restart', () async {
+      await seed(policy);
+      const other = 'group-two';
+      final second = AndroidGroupRecord.fromJson({
+        ...current(policy).toJson(),
+        'group_id': other,
+      });
+      final members = [
+        for (final m in roster)
+          AndroidGroupMemberRecord.fromJson({...m.toJson(), 'group_id': other}),
+      ];
+      await db.upsertGroup(second);
+      await db.upsertGroupMembers(members);
+      expect(await receive(group.copyWith(name: 'One'), roster), isTrue);
+      await db.close();
+      await open();
+      final next = second.copyWith(name: 'Two', epoch: 2, updatedAtUnixMs: 2);
+      await expectLater(
+        receive(next, members, counter: 3, envelope: 'conflict'),
+        invalid,
+      );
+      expect(await db.getMessage('conflict'), isNull);
+      expect(await db.getGroupEvents(groupId: other), isEmpty);
+      expect((await db.getGroup(other))!.epoch, 1);
+      expect(await db.relayHa.pendingResults(), hasLength(1));
+      expect(await receive(next, members, counter: 3, key: 'second'), isTrue);
+      expect((await db.getGroup(id))!.name, 'One');
+      expect((await db.getGroup(other))!.name, 'Two');
+      expect(await db.relayHa.pendingResults(), hasLength(2));
     });
     test('$policy owner departure is terminal', () async {
       await seed(policy);

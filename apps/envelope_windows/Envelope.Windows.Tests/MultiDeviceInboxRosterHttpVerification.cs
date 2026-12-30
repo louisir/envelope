@@ -192,7 +192,7 @@ internal static partial class MultiDeviceAccountVerification
                 return new(2, config.ClusterId, "1", "1", node.NodeId, node.NodeIncarnation,
                     Uri.UnescapeDataString(uri.Query[7..]), node.NodeId == leader ? "leader" : "follower",
                     "normal", leader, _rebind ? "2" : "1", "1", "1", true, "OK",
-                    now.ToString(), (now + 60000).ToString(), ["ha-v2"], "offline");
+                    now.ToString(), (now + 60000).ToString(), ["account-devices","ha-v2"], "offline");
             }
         }
 

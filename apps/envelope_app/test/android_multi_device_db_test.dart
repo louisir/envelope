@@ -1,5 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart' as crypto;
 
 import 'package:envelope_app/android_chat_store.dart';
 import 'package:envelope_app/android_db_store.dart';
@@ -9,6 +12,9 @@ import 'package:envelope_app/android_relay_ha_client.dart';
 import 'package:envelope_app/android_relay_ha_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+// Observe SQLite's first failure before automatic transaction rollback.
+// ignore: depend_on_referenced_packages
+import 'package:sqflite_common/sqflite_logger.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 // Count actual SQL calls made by the fresh dispatch only. Delegate to the
@@ -202,6 +208,117 @@ void main() {
   tearDown(() async {
     await db.close();
     await directory.delete(recursive: true);
+  });
+
+  test('identity cleanup removes pending sends, messages and unsent results on reopen', () async {
+    final old = intent('before-replacement');
+    await db.relayHa.stageOutgoing([old]);
+    final ev = event('peer', 'incoming');
+    await db.commitMultiDeviceIncoming(
+      opened: opened('incoming-envelope', 1, ev),
+      envelopeBase64: 'AQID',
+      message: message(ev),
+    );
+    await db.close();
+    await db.init('test-only-unencrypted');
+    expect(await db.relayHa.pendingOutgoing(includeExpired: true), hasLength(1));
+    expect(await db.relayHa.pendingResults(), hasLength(1));
+    expect(await db.getMessages(), hasLength(1));
+    await db.clearAll();
+    await db.close();
+    await db.init('test-only-unencrypted');
+    expect(await db.relayHa.pendingOutgoing(includeExpired: true), isEmpty);
+    expect(await db.relayHa.pendingResults(), isEmpty);
+    expect(await db.getMessages(), isEmpty);
+    expect(await db.pendingMultiDeviceIncoming(), isEmpty);
+  });
+
+  test('group fanout authorizes selected accounts and mirrors atomically', () async {
+    const gid = 'grp-test';
+    final action = {'group':gid,'actor':'local','id':'g1','kind':'create','epoch':0,'time':1};
+    final step = {
+      'self': {'key_id':'local','display_name':'Me'},
+      'targets':['first','second'],
+      'base':0,
+      'log':[action],
+      'state':{'group':gid,'name':'G','owner':'local','policy':'normal','epoch':1,
+        'active':true,'created':1,'updated':1,'avatar':'G',
+        'members':{'local':'active','first':'pending','second':'pending'}},
+    };
+    final ev={...event('local','g1'),'event_kind':'account_group_v1','payload':{'action':action}};
+    Future<void> stage(List<String> accounts) => db.stageMultiDeviceOutgoing(
+      event:ev,groupStep:step,message:null,
+      envelopes:[for(final k in accounts)intent('e-$k',recipient:'d-$k',logical:'local:g1')],
+      recipients:{for(final k in accounts)'d-$k':(
+        account:k,contact:jsonEncode({'key_id':'d-$k'}),binding:jsonEncode([k,'d-$k','dev',1]))},
+    );
+    await expectLater(stage(['local','first']),throwsStateError);
+    await expectLater(stage(['first','second','third','local']),throwsStateError);
+    expect(await db.getGroups(),isEmpty);
+    expect(await db.relayHa.pendingOutgoing(includeExpired:true),isEmpty);
+    await stage(['local','first','second']);
+    expect((await db.relayHa.pendingOutgoing(includeExpired:true)),hasLength(3));
+    expect((await db.getGroups()).single.groupId,gid);
+    expect((await db.deviceHistory()).groups.single,[action]);
+  });
+
+  test('file parts survive restart, bad digest rolls back and replay is inert', () async {
+    final bytes = Uint8List(512 * 1024 + 1)..last = 7;
+    final transfer = 'c' * 32;
+    final first = event('peer', transfer);
+    var saved = 0;
+    Future<bool> part(int index, {bool bad = false, bool badPart = false}) {
+      final data = index == 0 ? bytes.sublist(0, bytes.length - 1) : [7];
+      if (bad) data[0] = 1;
+      final ev = {
+        ...event('peer', index == 0 ? transfer : '$transfer-$index'),
+        'event_kind': 'chat_file',
+        'payload': {
+          'transfer': transfer,
+          'index': index,
+          'size': bytes.length,
+          'sha256': crypto.sha256.convert(bytes).toString(),
+          'data': base64Encode(data),
+          'part_hash': badPart ? '0' * 64 : crypto.sha256.convert(data).toString(),
+          'text': 'file',
+          'name': 'sample.bin',
+          'mime': 'application/octet-stream',
+        },
+      };
+      return db.commitMultiDeviceIncoming(
+        opened: opened('file-$index', index + 1, ev),
+        envelopeBase64: 'AQID',
+        message: message(ev),
+        saveFile: (complete) async {
+          expect(complete, orderedEquals(bytes));
+          saved++;
+          return message(first);
+        },
+      );
+    }
+
+    await part(1);
+    final partial = (await db.relayHa.pendingResults()).single;
+    expect(partial['outcome'], 'deferred');
+    expect(jsonDecode(partial['descriptor_json'] as String)['reason_code'], 'FILE_INCOMPLETE');
+    await db.close();
+    await db.init('test-only-unencrypted');
+    await expectLater(db.deviceHistory(), throwsStateError);
+    await expectLater(part(0, badPart: true), throwsFormatException);
+    await expectLater(part(0, bad: true), throwsFormatException);
+    expect(await part(1), isFalse);
+    expect((await db.relayHa.pendingResults()).single['result_id'], partial['result_id']);
+    expect(saved, 0);
+    await part(0);
+    await part(1);
+    final receipts = await db.relayHa.pendingResults();
+    expect(receipts, hasLength(2));
+    expect(receipts.map((r) => r['outcome']), everyElement('delivered'));
+    expect(receipts.singleWhere((r) => r['envelope_id'] == 'file-1')['result_sequence'], '2');
+    final archive = await db.deviceHistory();
+    expect(archive.events, hasLength(2));
+    expect(archive.messages.single.envelopeId, 'peer:$transfer');
+    expect(saved, 1);
   });
 
   test('read sync is self-only, exact, durable and handles read before body', () async {
@@ -474,6 +591,54 @@ void main() {
     );
   });
 
+  test('outbox delivery summary uses a covering index after upgrade', () async {
+    Future<Database> openRaw() => databaseFactoryFfi.openDatabase(
+      p.join(directory.path, 'envelope_chat_secure.db'),
+    );
+    final old = await openRaw();
+    await old.execute('DROP INDEX idx_ha_delivery_projection');
+    await old.execute(
+      'CREATE INDEX idx_relay_ha_outbox_logical '
+      'ON relay_ha_outbox(logical_message_id, sender_key_id)',
+    );
+    await db.close();
+    await db.init('test-only-unencrypted');
+    final raw = await openRaw();
+    final plan = await raw.rawQuery(
+      'EXPLAIN QUERY PLAN SELECT recipient_key_id, delivery_state, storage_state '
+      'FROM relay_ha_outbox WHERE sender_key_id = ? AND logical_message_id = ?',
+      ['sender', 'file'],
+    );
+    expect(plan.single['detail'], contains('COVERING INDEX idx_ha_delivery_projection'));
+    expect(
+      await raw.rawQuery(
+        "SELECT name FROM sqlite_master WHERE name = 'idx_relay_ha_outbox_logical'",
+      ),
+      isEmpty,
+    );
+  });
+
+  test('inbox pages preserve order across byte and key limits', () async {
+    final large = base64.encode(Uint8List(640 * 1024));
+    final batch = (await databaseFactoryFfi.openDatabase(
+      p.join(directory.path, 'envelope_chat_secure.db'),
+    )).batch();
+    for (var i = 0; i < 263; i++) {
+      await db.queueMultiDeviceIncoming(
+        envelopeId: 'id-${262 - i}',
+        senderKeyId: 'sender',
+        envelopeBase64: i < 3 ? large : 'AQID',
+        batch: batch,
+      );
+    }
+    await batch.commit(noResult: true);
+    final queue = await db.pendingMultiDeviceIncoming();
+    expect(queue.map((row) => row['envelope_id']),
+        List.generate(263, (i) => 'id-${262 - i}'));
+    expect(queue.take(3).every((row) => row['envelope_b64'] == large), isTrue);
+    expect(queue.skip(3).every((row) => row['envelope_b64'] == 'AQID'), isTrue);
+  });
+
   test('inbox index preserves legacy and composite rows in insertion order',
       () async {
     Future<Database> openRaw() => databaseFactoryFfi.openDatabase(
@@ -698,6 +863,16 @@ void main() {
       'local-device',
       const AndroidMultiDeviceRejected('unknown_sender', 'unknown'),
     );
+    final rejected = (await db.relayHa.nextResultBatch('local-device')).single;
+    final descriptor = jsonDecode(rejected['descriptor_json'] as String);
+    expect(descriptor['reason_code'], 'UNKNOWN_SENDER');
+    descriptor['reason_code'] = 'unknown_sender';
+    await raw.update('relay_ha_result_outbox',
+        {'descriptor_json': jsonEncode(descriptor)},
+        where: 'envelope_id = ?', whereArgs: ['blocked']);
+    final repaired = (await db.relayHa.nextResultBatch('local-device')).single;
+    expect(repaired['result_id'], rejected['result_id']);
+    expect(repaired['descriptor_json'], rejected['descriptor_json']);
     await raw.transaction((txn) async {
       final other = await snapshot(txn, 'other');
       for (final prior in [stale, other]) {
@@ -1768,6 +1943,158 @@ void main() {
     await commit('raw', 1, event('alice', 'received'));
     expect(await db.pendingMultiDeviceIncoming(), isEmpty);
   });
+
+  for (final operation in ['incoming', 'outgoing', 'contacts']) {
+    test('SQLITE_FULL leaves $operation retryable without partial commit', () async {
+      await db.close();
+      final errors = <String>[];
+      // Test-only, pinned sqflite_common 2.5.9. The ordinary transaction
+      // exception can expose only the second (rollback) error.
+      // ignore: experimental_member_use
+      final factory = SqfliteDatabaseFactoryLogger(
+        databaseFactoryFfi,
+        options: SqfliteLoggerOptions(
+          type: SqfliteDatabaseFactoryLoggerType.invoke,
+          log: (event) {
+            if (event.error != null) {
+              final detail = event.error.toString().toLowerCase();
+              errors.add(
+                detail.contains('sqlite_full') ||
+                        detail.contains('database or disk is full')
+                    ? 'full'
+                    : 'other',
+              );
+            }
+          },
+        ),
+      );
+      db = AndroidDbStore.forTesting(
+        databaseFactory: factory,
+        databaseDirectory: directory.path,
+      );
+      await db.init('test-only-unencrypted');
+      await applyContact('initial', contact(1, 'A', 'baseline'));
+      final before = (await db.relayHa.pendingResults()).length;
+      final text = 'w' * (128 * 1024);
+      final sent = event('local', 'sent', text: text);
+      final incoming = event('peer', 'in', text: text);
+      if (operation == 'incoming') {
+        await db.queueMultiDeviceIncoming(
+          envelopeId: 'in',
+          senderKeyId: 'device-peer',
+          envelopeBase64: 'AQID',
+        );
+      }
+      Future<void> write() async {
+        switch (operation) {
+          case 'incoming':
+            await commit('in', 77, incoming);
+          case 'outgoing':
+            await db.stageMultiDeviceOutgoing(
+              message: message(sent, direction: 'outgoing'),
+              event: sent,
+              envelopes: [intent('env', logical: 'sent')],
+            );
+          case 'contacts':
+            await applyContact('update', contact(2, 'A', text));
+        }
+      }
+
+      final raw = await factory.openDatabase(
+        p.join(directory.path, 'envelope_chat_secure.db'),
+      );
+      Future<int> pragma(String sql) async =>
+          (await raw.rawQuery('PRAGMA $sql')).single.values.single as int;
+      final limit = await pragma('max_page_count');
+      final current = await pragma('page_count');
+      try {
+        expect(await pragma('max_page_count=$current'), current);
+        errors.clear();
+        await expectLater(write(), throwsA(isA<DatabaseException>()));
+        expect(errors.first, 'full');
+      } finally {
+        expect(await pragma('max_page_count=$limit'), limit);
+      }
+      await db.close();
+      await db.init('test-only-unencrypted');
+      expect((await db.getContact('peer'))!.remark, 'baseline');
+      expect(await db.getMessages(), isEmpty);
+      expect(await db.relayHa.pendingOutgoing(includeExpired: true), isEmpty);
+      expect(await db.relayHa.pendingResults(), hasLength(before));
+      if (operation == 'incoming') {
+        expect((await db.pendingMultiDeviceIncoming()).single['envelope_id'], 'in');
+      }
+      await write();
+      await db.close();
+      await db.init('test-only-unencrypted');
+      if (operation == 'contacts') {
+        expect((await db.getContact('peer'))!.remark, text);
+      } else {
+        expect((await db.getMessages()).single.text, text);
+      }
+      if (operation == 'outgoing') {
+        expect(await db.relayHa.pendingOutgoing(includeExpired: true), hasLength(1));
+      } else {
+        expect(await db.relayHa.pendingResults(), hasLength(before + 1));
+      }
+    });
+  }
+
+  for (final winnerFirst in [true, false]) {
+    test('contact batch rollback, tombstone and reopen winnerFirst=$winnerFirst', () async {
+      var sequence = 0;
+      Future<void> receive(List<Map<String, Object?>> entries) async {
+        final id = 'sync-${++sequence}';
+        await db.commitMultiDeviceIncoming(
+          opened: opened(id, sequence, {
+            ...event('local', id),
+            'event_kind': 'contact_sync',
+            'conversation_id': 'local',
+            'payload': {'contacts': entries},
+          }),
+          envelopeBase64: 'AQID',
+          contacts: entries,
+        );
+      }
+
+      Future<void> reopen() async {
+        await db.close();
+        db = AndroidDbStore.forTesting(
+          databaseFactory: databaseFactoryFfi,
+          databaseDirectory: directory.path,
+        );
+        await db.init('test-only-unencrypted');
+      }
+
+      final high = contact(3, 'Z', 'winner');
+      final low = contact(3, 'A', 'loser');
+      await receive([contact(2, 'A', 'original')]);
+      await receive([winnerFirst ? high : low]);
+      await receive([winnerFirst ? low : high]);
+      expect((await db.getContact('peer'))!.remark, 'winner');
+      final deleted = {...contact(4, 'A', 'deleted'), 'deleted': true};
+      await receive([deleted]);
+      await reopen();
+      await receive([high]);
+      expect(await db.getContact('peer'), isNull);
+      final other = {
+        ...contact(8, 'A', 'other'),
+        'contact': {'key_id': 'second', 'display_name': 'Second'},
+      };
+      await expectLater(
+        receive([other, contact(4, 'A', 'conflict')]),
+        throwsA(isA<AndroidMultiDeviceRejected>()),
+      );
+      expect(await db.getContact('second'), isNull);
+      expect(await db.getContact('peer'), isNull);
+      expect((await db.multiDeviceContactSnapshot('A')).single['deleted'], true);
+      await receive([other, contact(5, 'A', 'restored')]);
+      await reopen();
+      await receive([deleted, low]);
+      expect((await db.getContact('peer'))!.remark, 'restored');
+      expect((await db.getContact('second'))!.remark, 'other');
+    });
+  }
 
   test('Lamport merge handles reverse order, concurrent authors and stale snapshots without clocks', () async {
     await applyContact('c3', contact(3, 'A', 'new'));
